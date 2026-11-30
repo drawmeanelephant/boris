@@ -349,11 +349,12 @@ Boris performance should be measured on a stated machine, toolchain, content
 tree, optimization mode, and worker count. A single fast run is not a
 benchmark.
 
-No committed benchmark harness exists yet (see the archived
-[`optimization audit`](docs/archived/audits/optimization-audit.md));
-until one lands, numbers in issues and audits should name the machine,
-toolchain, content tree, optimization mode, and worker count they were
-measured with.
+The opt-in [benchmark harness](tools/benchmark/README.md) generates deterministic
+50-, 500-, and 2,000-page corpora and records cold builds, edited incremental
+builds, peak RSS, and `watch --serve` freshness and request TTFB. Reports include
+raw samples, warmup, median and spread, machine details, build mode, worker
+count, and binary provenance. It runs outside the normal build and CI gates.
+Cross-generator comparisons and publishable performance claims remain pending.
 
 ## Migration
 
