@@ -217,15 +217,52 @@ expect_profile_refusal() {
   fi
 }
 expect_profile_refusal "name" --html
+grep -qF 'Explicit HTML selectors control this build.' "${PROFILE_LOG}"
+recovery_command="$(sed -n 's/^  Try: //p' "${PROFILE_LOG}")"
+[[ "${recovery_command}" == *" build --profile "* ]]
+bash -c "${recovery_command}"
+grep -q 'PROFILE-HOME' "${PROFILE_ROOT}/dist/home.html"
+grep -q 'nostr:naddr1' "${PROFILE_ROOT}/dist/home.html"
+cmp "${PROFILE_ROOT}/static/robots.txt" "${PROFILE_ROOT}/dist/robots.txt"
+rm -rf "${PROFILE_ROOT}/dist"
 expect_profile_refusal "theme" --target="public=${PROFILE_REL}/dist"
 expect_profile_refusal "layout_rules" --target="public=${PROFILE_REL}/dist" \
   --theme="${PROFILE_REL}/themes/custom"
 expect_profile_refusal "static" --target="public=${PROFILE_REL}/dist" \
   --theme="${PROFILE_REL}/themes/custom" \
   --layout-rule public id:home "${PROFILE_REL}/themes/custom/layouts/home.html"
+
+# An unsupported target feature can sit behind the first mismatched field.
+# The error still names the mismatch, without sending users to another refusal.
+sed 's/"static": { "dir": "static" }/"static": { "dir": "static" }, "llms": { "path": "llms.txt" }/' \
+  "${PROFILE_ROOT}/boris.json" >"${PROFILE_ROOT}/unsupported.json"
+set +e
+"${BORIS}" build --input="${PROFILE_REL}/content" --profile="${PROFILE_REL}/unsupported.json" \
+  --html --quiet >"${PROFILE_LOG}" 2>&1
+UNSUPPORTED_EC=$?
+set -e
+test "${UNSUPPORTED_EC}" -eq 2
+grep -q -- "--profile HTML target 'public' declares name" "${PROFILE_LOG}"
+if grep -q 'build --profile' "${PROFILE_LOG}"; then
+  printf 'unsupported profile target was given an HTML recovery command\n' >&2
+  cat "${PROFILE_LOG}" >&2
+  exit 1
+fi
+
 cat >"${PROFILE_ROOT}/edition.json" <<'EOF'
 {"format":"boris-publication-profile","schema_version":1,"editions":{"ir":{"output":".boris"}}}
 EOF
+set +e
+"${BORIS}" build --profile="${PROFILE_REL}/edition.json" --html --quiet >"${PROFILE_LOG}" 2>&1
+EXPLICIT_EDITION_EC=$?
+set -e
+test "${EXPLICIT_EDITION_EC}" -eq 2
+grep -q -- '--profile.*editions.ir' "${PROFILE_LOG}"
+if grep -q 'build --profile' "${PROFILE_LOG}"; then
+  printf 'unsupported profile edition was given an HTML recovery command\n' >&2
+  cat "${PROFILE_LOG}" >&2
+  exit 1
+fi
 set +e
 "${BORIS}" build --profile="${PROFILE_REL}/edition.json" --quiet >"${PROFILE_LOG}" 2>&1
 EDITION_EC=$?

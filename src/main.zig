@@ -546,8 +546,7 @@ pub fn runGraph(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timin
 }
 
 pub fn runInit(io: Io, gpa: std.mem.Allocator, opts: Options) ExitCode {
-    const target_dir = opts.init_dir orelse ".";
-    return @fromBackingInt(@intCast(init_mod.run(io, gpa, target_dir, opts.init_type, opts.quiet)));
+    return @fromBackingInt(@intCast(init_mod.run(io, gpa, opts)));
 }
 
 pub fn runPublicationPlan(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timings.Recorder) ExitCode {
@@ -1441,14 +1440,21 @@ fn loadHtmlVerification(
     if (mismatch) |field| {
         if (field.target_name) |name| {
             std.debug.print(
-                "error: --profile HTML target '{s}' declares {s} not selected by this build; --profile does not execute HTML targets (pass matching CLI flags)\n",
+                "error: --profile HTML target '{s}' declares {s} that conflicts with the selected configuration. Explicit HTML selectors control this build.\n",
                 .{ name, field.field },
             );
         } else {
             std.debug.print(
-                "error: --profile declares {s} not selected by this build; --profile does not execute publication targets or editions\n",
+                "error: --profile conflicts with the selected configuration on {s}. Explicit HTML selectors control this build.\n",
                 .{field.field},
             );
+        }
+        if (htmlProfileBuildRefusal(&request.plan) == null) {
+            std.debug.print("  Try: {f}\n", .{cli.ProfileCommand{
+                .executable = opts.executable,
+                .verb = .build,
+                .profile_path = profile_path,
+            }});
         }
         return .usage;
     }
@@ -2532,6 +2538,45 @@ fn checkPolicyFailed(opts: Options, findings: []const intelligence.Finding) bool
     return false;
 }
 
+const HtmlProfileBuildRefusal = struct {
+    declaration: []const u8,
+    target_name: ?[]const u8 = null,
+};
+
+/// The declaration checks shared by profile-driven builds and selector
+/// recovery hints. Watch and input overrides add their own constraints.
+fn htmlProfileBuildRefusal(plan: *const publication_profile.PublicationPlan) ?HtmlProfileBuildRefusal {
+    const editions_hint = ". This HTML coordinator executes only the declared HTML targets";
+    if (plan.ir != null) return .{ .declaration = "editions.ir" ++ editions_hint };
+    if (plan.rag != null) return .{ .declaration = "editions.rag" ++ editions_hint };
+    if (plan.context != null) return .{ .declaration = "editions.context" ++ editions_hint };
+
+    if (plan.targets.len == 0) return .{ .declaration = "no HTML targets" };
+    if (plan.targets.len > 1) {
+        for (plan.targets) |t| {
+            if (t.sitemap != null or t.static != null)
+                return .{ .declaration = "sitemap or static on a multi-target site. These settings currently require a single HTML target" };
+        }
+    }
+    for (plan.targets) |t| {
+        if (t.rss != null and (t.head == null or !t.head.?.value.enabled or plan.targets.len != 1))
+            return .{
+                .target_name = t.name,
+                .declaration = "rss. Single-target RSS requires the head declaration with enabled=true (docs/contracts/head-metadata.md)",
+            };
+        if (t.llms != null)
+            return .{ .target_name = t.name, .declaration = "llms. This HTML coordinator cannot execute llms exports" };
+    }
+    if (plan.publication != null and plan.targets.len > 1)
+        return .{ .declaration = "publication on a multi-target site. Publication metadata currently requires a single HTML target" };
+
+    for (plan.targets) |t| {
+        if (t.sitemap != null and (plan.site == null or plan.site.?.url == null))
+            return .{ .target_name = t.name, .declaration = "sitemap without site.url" };
+    }
+    return null;
+}
+
 /// Map normalized profile intent onto the existing HTML coordinator. Reject
 /// unsupported entries before any target is written; validation uses the same
 /// mapping and stops at the canonical zero-write prepublication boundary.
@@ -2550,47 +2595,12 @@ fn runHtmlProfile(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*tim
     defer request.deinit(gpa);
     const plan = &request.plan;
 
-    // Editions are real outputs with their own configuration; validating
-    // only the HTML targets while claiming profile coverage would be the
-    // same silent-subset lie this command exists to prevent.
-    if (plan.ir != null) {
-        errPrint("error: --profile declares editions.ir; this HTML coordinator executes only the declared HTML targets\n", .{});
-        return .usage;
-    }
-    if (plan.rag != null) {
-        errPrint("error: --profile declares editions.rag; this HTML coordinator executes only the declared HTML targets\n", .{});
-        return .usage;
-    }
-    if (plan.context != null) {
-        errPrint("error: --profile declares editions.context; this HTML coordinator executes only the declared HTML targets\n", .{});
-        return .usage;
-    }
-
-    if (plan.targets.len == 0) {
-        errPrint("error: --profile declares no HTML targets\n", .{});
-        return .usage;
-    }
-    if (plan.targets.len > 1 and
-        (blk: {
-            for (plan.targets) |t| if (t.sitemap != null or t.static != null) break :blk true;
-            break :blk false;
-        }))
-    {
-        errPrint("error: --profile declares sitemap or static on a multi-target site; these settings currently require a single HTML target\n", .{});
-        return .usage;
-    }
-    for (plan.targets) |t| {
-        if (t.rss != null and (t.head == null or !t.head.?.value.enabled or plan.targets.len != 1)) {
-            errPrint("error: --profile target '{s}' declares rss; this HTML coordinator does not execute feeds; single-target RSS requires the head declaration with enabled=true (docs/contracts/head-metadata.md)\n", .{t.name});
-            return .usage;
+    if (htmlProfileBuildRefusal(plan)) |refusal| {
+        if (refusal.target_name) |name| {
+            errPrint("error: --profile target '{s}' declares {s}\n", .{ name, refusal.declaration });
+        } else {
+            errPrint("error: --profile declares {s}\n", .{refusal.declaration});
         }
-        if (t.llms != null) {
-            errPrint("error: --profile target '{s}' declares llms; this HTML coordinator does not execute llms exports\n", .{t.name});
-            return .usage;
-        }
-    }
-    if (plan.publication != null and plan.targets.len > 1) {
-        errPrint("error: --profile declares publication on a multi-target site; publication metadata currently requires a single HTML target\n", .{});
         return .usage;
     }
     if (plan.publication) |publication| {
@@ -2605,21 +2615,6 @@ fn runHtmlProfile(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*tim
             return .usage;
         }
     }
-    // A sitemap declaration requires the site URL it would be built from;
-    // without it the declared path cannot be validated as written.
-    for (plan.targets) |t| {
-        if (t.sitemap != null) {
-            const site = plan.site orelse {
-                errPrint("error: --profile target '{s}' declares sitemap without site.url\n", .{t.name});
-                return .usage;
-            };
-            if (site.url == null) {
-                errPrint("error: --profile target '{s}' declares sitemap without site.url\n", .{t.name});
-                return .usage;
-            }
-        }
-    }
-
     // Resolve filesystem roots against the selected workspace. Layouts retain
     // their strict relative grammar and are opened through the workspace dir.
     const workspace = request.workspace.root;

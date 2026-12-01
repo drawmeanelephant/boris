@@ -151,12 +151,42 @@ grep -q "boris-init\.lock" "$OUT/claimed.stderr" || fail "claim refusal did not 
 [[ "$(ls -A "$OUT/claimed")" == ".boris-init.lock" ]] || fail "init modified the claimed directory"
 pass "claimed target refused and untouched"
 
-# --- nested targets: parents are created, not assumed ---------------------
-note "init creates missing parent directories for a nested target"
-"$ROOT/zig-out/bin/boris" init "$OUT/projects/site" >"$OUT/nested.stdout" 2>"$OUT/nested.stderr" \
-    || fail "nested init failed: $(head -3 "$OUT/nested.stderr")"
-[[ -f "$OUT/projects/site/boris.json" ]] || fail "nested init wrote no tree"
-pass "nested target materialized"
+# --- copy the first command from the directory where init ran -------------
+note "init advertises a working build for a nested target with spaces"
+(
+    cd "$OUT"
+    mkdir "bin dir"
+    cp "$ROOT/zig-out/bin/boris" "bin dir/boris"
+    "./bin dir/boris" init "projects/site with spaces" >nested.stdout 2>nested.stderr \
+        || fail "nested init failed: $(head -3 nested.stderr)"
+    [[ -f "projects/site with spaces/boris.json" ]] || fail "nested init wrote no tree"
+    build_command="$(sed -n '/^Build from this directory:/{n;p;q;}' nested.stderr)"
+    [[ "$build_command" == *" build --profile "* ]] \
+        || fail "first init instruction is not a profile build: $build_command"
+    bash -c "$build_command" >nested-build.stdout 2>nested-build.stderr \
+        || fail "advertised build failed: $(head -5 nested-build.stderr)"
+    [[ -f "projects/site with spaces/dist/index.html" ]] || fail "advertised build wrote no index.html"
+    preflight_command="$(sed -n '/^HTML preflight from the same directory:/{n;p;q;}' nested.stderr)"
+    [[ "$preflight_command" == *" validate --profile "* ]] || fail "init did not advertise HTML preflight"
+    bash -c "$preflight_command" >nested-validate.stdout 2>nested-validate.stderr \
+        || fail "advertised preflight failed: $(head -5 nested-validate.stderr)"
+)
+pass "advertised build works with a relative executable and nested destination"
+
+note "init . advertises a PATH-based build from the current directory"
+mkdir "$OUT/current-site"
+(
+    cd "$OUT/current-site"
+    export PATH="$OUT/bin dir:$PATH"
+    boris init . >"$OUT/current.stdout" 2>"$OUT/current.stderr" || fail "init . failed"
+    build_command="$(sed -n '/^Build from this directory:/{n;p;q;}' "$OUT/current.stderr")"
+    [[ "$build_command" == '  boris build --profile boris.json' ]] \
+        || fail "init . did not preserve the PATH invocation: $build_command"
+    bash -c "$build_command" >"$OUT/current-build.stdout" 2>"$OUT/current-build.stderr" \
+        || fail "advertised in-place build failed: $(head -5 "$OUT/current-build.stderr")"
+    [[ -f dist/index.html ]] || fail "advertised in-place build wrote no index.html"
+)
+pass "advertised build works for init . with boris on PATH"
 
 # --- quiet suppresses the success chatter ----------------------------------
 note "init --quiet prints nothing on success"
@@ -204,7 +234,9 @@ for t in "${ARCHETYPES[@]}"; do
     fi
     grep -q "refusing to overwrite" "$OUT/refuse-$t.stderr" || fail "init --type $t refusal message missing"
     [[ "$(ls -A "$OUT/occupied")" == "keep.txt" ]] || fail "init --type $t modified the occupied directory"
-    (cd "$OUT/arch-$t" && "$ROOT/zig-out/bin/boris" --profile boris.json --quiet) \
+    build_command="$(sed -n '/^Build from this directory:/{n;p;q;}' "$OUT/arch-$t.stderr")"
+    [[ "$build_command" == *" build --profile "* ]] || fail "init --type $t advertised no profile build"
+    bash -c "$build_command" \
         >"$OUT/arch-$t-build.stdout" 2>"$OUT/arch-$t-build.stderr" \
         || fail "archetype $t does not build through its own profile: $(head -3 "$OUT/arch-$t-build.stderr")"
     [[ -f "$OUT/arch-$t/dist/index.html" ]] || fail "archetype $t profile build wrote no index.html"

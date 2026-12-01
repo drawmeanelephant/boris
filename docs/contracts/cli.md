@@ -148,9 +148,11 @@ With explicit HTML selectors, `build --profile PATH` retains the Standard.site
 verification and Nostr head-link metadata opt-in. Before compilation it
 checks the profile's selected input, targets, and target settings against the
 effective CLI flags and rejects any unselected declaration with exit 2 and a
-field-specific error, instead of silently building a synthetic `default`
-target. Profile editions and target RSS/llms declarations are likewise refused
-by this HTML path. See [the profile contract](publication-profile.md#offline-and-availability-boundary).
+field-specific error. If the profile supports a profile-driven HTML build,
+the diagnostic prints a `build --profile PATH` command that uses the declared
+configuration. The explicit-selector path also refuses profile editions and
+target RSS/llms declarations.
+[Profile contract](publication-profile.md#existing-explicit-selector-metadata-opt-in)
 
 ### `init`: deterministic starter scaffold with self-verification
 
@@ -233,7 +235,14 @@ success report says so. A probe failure is a compiler/starter drift bug:
 `init` removes the tree it just wrote (the target was empty before it ran),
 prints the reason, and exits `1` (content class). `--quiet` suppresses the
 success chatter, never errors. `init` writes nothing to stdout and never
-touches the network. `boris init --help` / `-h` prints init-specific help
+touches the network. The first command in the success report is a
+`build --profile` command for the generated `boris.json`. It uses the same
+executable spelling and runs from the directory where `init` ran. The report
+also gives a `validate --profile` command for HTML preflight and labels
+`check` as graph analysis. Copyable profile commands use POSIX shell syntax
+on Unix and PowerShell syntax on Windows.
+
+`boris init --help` / `-h` prints init-specific help
 (exit 0), the same narrow-help behavior as the `standard-site` family.
 
 ## Exit codes
@@ -265,7 +274,7 @@ the frontmatter `status:` enum semantics (draft renders but is excluded from
 nav, search, sitemap, RSS, and publication projections) are stated in `--help`
 and remain normative in [frontmatter.md](frontmatter.md).
 
-The exit-2 path stays short (#777): each usage error prints its
+The argument parser keeps exit-2 errors short (#777). Each parse error prints its
 self-attributing cause line plus one synopsis line (`usage: boris <command>
 [options] …`) and nothing else — the full option help appears only on an
 explicit `--help`. The `standard-site` family is the exception: its bare,
