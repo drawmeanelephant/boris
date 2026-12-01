@@ -4,6 +4,7 @@
 //! read config files, or consult environment variables.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const diagnostic = @import("diagnostic.zig");
 const target_mod = @import("target.zig");
 const layout_select = @import("layout_select.zig");
@@ -119,6 +120,8 @@ pub const GraphFormat = enum {
 
 /// Canonical parsed options. Strings are views into argv (or static defaults).
 pub const Options = struct {
+    /// Original command spelling for copyable follow-up commands.
+    executable: []const u8 = "boris",
     /// When true, print help and exit successfully (no pipeline).
     help: bool = false,
     /// When true, print the compiler version and exit successfully (no pipeline).
@@ -3400,7 +3403,53 @@ pub fn runArgs(args: []const []const u8, runner: anytype) u8 {
         return ExitCode.usage.int();
     };
     defer opts.deinit(gpa);
+    if (args.len > 0 and args[0].len > 0) opts.executable = args[0];
     return execute(opts, runner).int();
+}
+
+/// Format a command for the shell in which the user can run it: POSIX shell
+/// syntax on Unix and PowerShell syntax on Windows.
+pub const ProfileCommand = struct {
+    executable: []const u8,
+    verb: enum { build, validate },
+    profile_path: []const u8,
+
+    pub fn format(self: ProfileCommand, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writeShellWord(writer, self.executable, true);
+        try writer.print(" {s} --profile ", .{@tagName(self.verb)});
+        try writeShellWord(writer, self.profile_path, false);
+    }
+};
+
+fn writeShellWord(writer: *std.Io.Writer, word: []const u8, is_executable: bool) std.Io.Writer.Error!void {
+    const windows = builtin.os.tag == .windows;
+    const safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-" ++
+        if (windows) "\\:" else "";
+    if (std.mem.findNone(u8, word, safe) == null) return writer.writeAll(word);
+
+    if (windows and is_executable) try writer.writeAll("& ");
+    try writer.writeByte('\'');
+    var rest = word;
+    while (rest.len > 0) {
+        if (windows) {
+            // PowerShell also treats typographic single quotes as delimiters.
+            const quote_len: usize = if (rest[0] == '\'') 1 else if (rest.len >= 3 and rest[0] == 0xe2 and rest[1] == 0x80 and
+                rest[2] >= 0x98 and rest[2] <= 0x9b) 3 else 0;
+            if (quote_len != 0) {
+                try writer.writeAll(rest[0..quote_len]);
+                try writer.writeAll(rest[0..quote_len]);
+                rest = rest[quote_len..];
+                continue;
+            }
+        } else if (rest[0] == '\'') {
+            try writer.writeAll("'\\''");
+            rest = rest[1..];
+            continue;
+        }
+        try writer.writeByte(rest[0]);
+        rest = rest[1..];
+    }
+    try writer.writeByte('\'');
 }
 
 // --- tests -----------------------------------------------------------------

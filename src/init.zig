@@ -55,6 +55,7 @@
 //! non-empty directory — no archaeology, and no silent clobbering.
 
 const std = @import("std");
+const cli = @import("cli.zig");
 const compile = @import("compile.zig");
 const diagnostic = @import("diagnostic.zig");
 const identity = @import("identity.zig");
@@ -1044,8 +1045,7 @@ const docs_spec = ArchetypeSpec{
     \\  standard-site.json                Atmosphere profile (replace the fake DID/URL)
     ,
     .next_steps =
-    \\  boris --input content --html-dir dist --theme themes/boris     build the site
-    \\  boris check                                                    graph-health report
+    \\  boris check                                                    analyze the graph
     \\  boris impact guides/getting-started                            dependency impact report
     \\  boris --context --quiet                                        AI Context Bundle
     \\  boris plan --profile boris.json                                inspect the plan
@@ -1071,8 +1071,7 @@ const garden_spec = ArchetypeSpec{
     \\  boris.json                        profile (input_format: markdown, theme: ledger)
     ,
     .next_steps =
-    \\  boris --profile boris.json            build the garden (profile drives input, format, theme)
-    \\  boris check                           graph-health report — try deleting a link target
+    \\  boris check                           analyze the graph
     \\  boris graph                           render the link web as Mermaid
     \\  boris impact notes/wiki-links         dependency impact report
     \\  boris watch --profile boris.json      rebuild on change
@@ -1097,9 +1096,8 @@ const cookbook_spec = ArchetypeSpec{
     \\  boris.json                        profile (input_format: cook, theme: cards, layout_rules id:index → home)
     ,
     .next_steps =
-    \\  boris --profile boris.json                                     build the recipe box (index shows a recipe deck)
     \\  boris recipe-scale --cooklang --id mains/carbonara --servings 4   scaled view (never rewrites source)
-    \\  boris check --cooklang --input content                          graph-health report
+    \\  boris check --cooklang --input content                          analyze the graph
     \\  boris watch --profile boris.json                                rebuild on change
     ,
     .conventions =
@@ -1122,8 +1120,7 @@ const blog_spec = ArchetypeSpec{
     \\  boris.json                        profile (theme: cozy, enabled head + rss feed.xml + sitemap.xml)
     ,
     .next_steps =
-    \\  boris --profile boris.json            build the site, dist/feed.xml, and dist/sitemap.xml
-    \\  boris check                           graph-health report
+    \\  boris check                           analyze the graph
     \\  boris impact posts                    dependency impact report
     \\  boris watch --profile boris.json      rebuild on change
     ,
@@ -1145,8 +1142,7 @@ const textile_spec = ArchetypeSpec{
     \\  boris.json                        profile (input_format: textile, theme: press)
     ,
     .next_steps =
-    \\  boris --profile boris.json            build the site through the Textile adapter
-    \\  boris check --textile --input content graph-health report
+    \\  boris check --textile --input content analyze the graph
     \\  boris watch --profile boris.json      rebuild on change
     ,
     .conventions =
@@ -1167,8 +1163,7 @@ const photo_gallery_spec = ArchetypeSpec{
     \\  boris.json                        profile (theme: gallery, layout_rules id:index → home)
     ,
     .next_steps =
-    \\  boris --profile boris.json            build the gallery (images copy beside their pages)
-    \\  boris check                           graph-health report
+    \\  boris check                           analyze the graph
     \\  boris watch --profile boris.json      rebuild on change
     ,
     .conventions =
@@ -1338,7 +1333,9 @@ fn verifyStarter(io: Io, gpa: std.mem.Allocator, target_dir: []const u8, archety
     return .{ .verified = stats.pages_written };
 }
 
-pub fn run(io: Io, gpa: std.mem.Allocator, target_dir: []const u8, type_name: ?[]const u8, quiet: bool) u8 {
+pub fn run(io: Io, gpa: std.mem.Allocator, opts: cli.Options) u8 {
+    const target_dir = opts.init_dir orelse ".";
+    const type_name = opts.init_type;
     const archetype: Archetype = if (type_name) |name|
         std.meta.stringToEnum(Archetype, name) orelse {
             std.debug.print(
@@ -1375,7 +1372,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, target_dir: []const u8, type_name: ?[
         return @backingInt(ExitCode.content_error);
     };
 
-    if (!quiet) {
+    if (!opts.quiet) {
         std.debug.print(
             \\ok: initialized a Boris site in {s}
             \\  archetype: {s}
@@ -1393,11 +1390,25 @@ pub fn run(io: Io, gpa: std.mem.Allocator, target_dir: []const u8, type_name: ?[
                 .{},
             ),
         }
+        const profile_dir = if (std.mem.eql(u8, target_dir, ".")) "" else target_dir;
+        const profile_path = std.fs.path.join(gpa, &.{ profile_dir, "boris.json" }) catch
+            return @backingInt(ExitCode.success);
+        defer gpa.free(profile_path);
         std.debug.print(
-            \\next steps:
+            \\Build from this directory:
+            \\  {f}
+            \\
+            \\HTML preflight from the same directory:
+            \\  {f}
+            \\
+            \\More commands inside the site directory with Boris on PATH:
             \\{s}
             \\
-        , .{spec.next_steps});
+        , .{
+            cli.ProfileCommand{ .executable = opts.executable, .verb = .build, .profile_path = profile_path },
+            cli.ProfileCommand{ .executable = opts.executable, .verb = .validate, .profile_path = profile_path },
+            spec.next_steps,
+        });
         if (spec.conventions.len > 0) {
             std.debug.print(
                 \\conventions:
