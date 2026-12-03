@@ -50,6 +50,8 @@ pub const max_summary_bytes = page_mod.max_summary_bytes;
 
 pub const Status = page_mod.Status;
 pub const FrontmatterView = page_mod.FrontmatterView;
+pub const FrontmatterKeyEvent = page_mod.FrontmatterKeyEvent;
+pub const FrontmatterKeyStatus = page_mod.FrontmatterKeyStatus;
 
 // ---------------------------------------------------------------------------
 // Diagnostics (contract categories — docs/contracts/diagnostics.md)
@@ -103,6 +105,15 @@ pub const ParsedDocument = struct {
     /// in some scripts, so they are reported rather than refused. Callers that
     /// surface diagnostics should emit this at warning severity.
     unicode_warning: ?Diagnostic = null,
+    /// Source-view audit of physical frontmatter key lines in author order.
+    /// Only `key_events[0..key_event_count]` is defined. The parser is still
+    /// fail-fast; lines after the first hard diagnostic are not represented.
+    key_events: [page_mod.max_frontmatter_fields + 1]FrontmatterKeyEvent = undefined,
+    key_event_count: usize = 0,
+
+    pub fn keyEventsSlice(self: *const ParsedDocument) []const FrontmatterKeyEvent {
+        return self.key_events[0..self.key_event_count];
+    }
 };
 
 pub const ParseResult = struct {
@@ -174,6 +185,65 @@ fn fail(category: Category, line: u32, column: u32, message: []const u8) ParseRe
 fn failRem(category: Category, line: u32, column: u32, message: []const u8, remediation: []const u8) ParseResult {
     var r = fail(category, line, column, message);
     r.diagnostic.?.remediation = remediation;
+    return r;
+}
+
+fn normalizedFrontmatterKey(key: []const u8) ?[]const u8 {
+    if (page_mod.isServingsKey(key)) return "servings";
+    const canonical = [_][]const u8{
+        "id", "title", "parent", "status", "tags", "relations", "published_at", "summary",
+    };
+    for (canonical) |name| {
+        if (std.mem.eql(u8, key, name)) return key;
+    }
+    return null;
+}
+
+fn recordKeyEvent(doc: *ParsedDocument, key: ?[]const u8, line: u32, column: u32, status: FrontmatterKeyStatus) void {
+    if (doc.key_event_count >= doc.key_events.len) return;
+    const normalized: ?[]const u8 = if (key) |k| normalizedFrontmatterKey(k) else null;
+    doc.key_events[doc.key_event_count] = .{
+        .key = key,
+        .normalized_key = normalized,
+        .recognized = normalized != null,
+        .status = status,
+        .line = line,
+        .column = column,
+    };
+    doc.key_event_count += 1;
+}
+
+fn markMalformedAt(doc: *ParsedDocument, line: u32, column: u32) void {
+    for (doc.key_events[0..doc.key_event_count]) |*event| {
+        if (event.line == line and event.column == column and event.status == .accepted) {
+            event.status = .malformed;
+        }
+    }
+}
+
+fn markUnknownAt(doc: *ParsedDocument, line: u32, column: u32) void {
+    for (doc.key_events[0..doc.key_event_count]) |*event| {
+        if (event.line == line and event.column == column) event.status = .unknown;
+    }
+}
+
+fn markNormalizedKeyMalformed(doc: *ParsedDocument, normalized_key: []const u8) void {
+    for (doc.key_events[0..doc.key_event_count]) |*event| {
+        if (event.normalized_key) |name| {
+            if (std.mem.eql(u8, name, normalized_key)) event.status = .malformed;
+        }
+    }
+}
+
+/// Failure result preserving the partial document and key audit collected
+/// before the parser's fail-fast boundary. `line`/`column` locate the diagnostic;
+/// an already-audited accepted key at exactly that locus caused the failure and
+/// is reclassified malformed unless the caller first marked it unknown.
+fn failDoc(doc: *const ParsedDocument, category: Category, line: u32, column: u32, message: []const u8, remediation: []const u8) ParseResult {
+    var partial = doc.*;
+    markMalformedAt(&partial, line, column);
+    var r = failRem(category, line, column, message, remediation);
+    r.doc = partial;
     return r;
 }
 
@@ -326,13 +396,13 @@ pub fn parse(source: []const u8) ParseResult {
 
     // --- bounds / encoding gate -------------------------------------------
     if (source.len > max_source_bytes) {
-        return failRem(.EFRONTMATTER, 1, 1, "source exceeds maximum accepted size", "Reduce the file below the maximum source size");
+        return failDoc(&doc, .EFRONTMATTER, 1, 1, "source exceeds maximum accepted size", "Reduce the file below the maximum source size");
     }
     if (utf8BomAtStart(source)) {
-        return failRem(.EINVALIDUTF8, 1, 1, "UTF-8 BOM is not allowed", "Remove the byte-order mark and save the file as UTF-8");
+        return failDoc(&doc, .EINVALIDUTF8, 1, 1, "UTF-8 BOM is not allowed", "Remove the byte-order mark and save the file as UTF-8");
     }
     if (source.len > 0 and !std.unicode.utf8ValidateSlice(source)) {
-        return failRem(.EINVALIDUTF8, 1, 1, "source is not valid UTF-8", "Re-encode the file as UTF-8");
+        return failDoc(&doc, .EINVALIDUTF8, 1, 1, "source is not valid UTF-8", "Re-encode the file as UTF-8");
     }
 
     // Well-formed UTF-8 is not the same as reviewable UTF-8. Invisible code
@@ -341,7 +411,7 @@ pub fn parse(source: []const u8) ParseResult {
     const unicode = unicode_policy.summarize(source);
     if (unicode.rejection) |finding| {
         const at = unicode_policy.locate(source, finding.offset);
-        return .{ .diagnostic = .{
+        return .{ .doc = doc, .diagnostic = .{
             .category = .EUNICODE,
             .remediation = finding.reason.remediation(),
             .line = at.line,
@@ -373,7 +443,7 @@ pub fn parse(source: []const u8) ParseResult {
 
     // Opening fence present. A file that is only `---` (no newline) is unclosed.
     if (!first[2]) {
-        return failRem(.EFRONTMATTER, 1, 1, "unclosed frontmatter: missing closing ---", "Add a closing --- line after the last field");
+        return failDoc(&doc, .EFRONTMATTER, 1, 1, "unclosed frontmatter: missing closing ---", "Add a closing --- line after the last field");
     }
 
     doc.has_frontmatter = true;
@@ -400,12 +470,12 @@ pub fn parse(source: []const u8) ParseResult {
     }
 
     if (close_line_start == null) {
-        return failRem(.EFRONTMATTER, 1, 1, "unclosed frontmatter: missing closing ---", "Add a closing --- line after the last field");
+        return failDoc(&doc, .EFRONTMATTER, 1, 1, "unclosed frontmatter: missing closing ---", "Add a closing --- line after the last field");
     }
 
     const fm_block = source[fm_content_start..close_line_start.?];
     if (fm_block.len > max_frontmatter_bytes) {
-        return failRem(.EFRONTMATTER, 1, 1, "frontmatter exceeds maximum size", "Reduce the frontmatter block below the maximum size");
+        return failDoc(&doc, .EFRONTMATTER, 1, 1, "frontmatter exceeds maximum size", "Reduce the frontmatter block below the maximum size");
     }
 
     // Body is everything after the closing fence line (including its newline).
@@ -440,21 +510,25 @@ pub fn parse(source: []const u8) ParseResult {
 
         // Nested mapping / indent form.
         if (raw_line[0] == ' ' or raw_line[0] == '\t') {
-            return failRem(.EFRONTMATTER, line_no, 1, "indented frontmatter lines are not supported (no nested mappings)", "Write each field as a top-level key: value line with no leading indent");
+            recordKeyEvent(&doc, null, line_no, 1, .malformed);
+            return failDoc(&doc, .EFRONTMATTER, line_no, 1, "indented frontmatter lines are not supported (no nested mappings)", "Write each field as a top-level key: value line with no leading indent");
         }
 
         // YAML sequence item form.
         if (raw_line.len >= 2 and raw_line[0] == '-' and (raw_line[1] == ' ' or raw_line[1] == '\t')) {
-            return failRem(.EFRONTMATTER, line_no, 1, "YAML sequences are not supported in frontmatter", "Write list values inline, e.g. tags: [a, b]");
+            recordKeyEvent(&doc, null, line_no, 1, .malformed);
+            return failDoc(&doc, .EFRONTMATTER, line_no, 1, "YAML sequences are not supported in frontmatter", "Write list values inline, e.g. tags: [a, b]");
         }
 
         // Anchors / aliases as whole-line forms.
         if (raw_line[0] == '&' or raw_line[0] == '*') {
-            return failRem(.EFRONTMATTER, line_no, 1, "YAML anchors and aliases are not supported", "Write a literal value; anchors and aliases are not supported");
+            recordKeyEvent(&doc, null, line_no, 1, .malformed);
+            return failDoc(&doc, .EFRONTMATTER, line_no, 1, "YAML anchors and aliases are not supported", "Write a literal value; anchors and aliases are not supported");
         }
 
         const colon = std.mem.indexOfScalar(u8, raw_line, ':') orelse {
-            return failRem(.EFRONTMATTER, line_no, 1, "malformed frontmatter line (expected key: value)", "Write the line as key: value");
+            recordKeyEvent(&doc, null, line_no, 1, .malformed);
+            return failDoc(&doc, .EFRONTMATTER, line_no, 1, "malformed frontmatter line (expected key: value)", "Write the line as key: value");
         };
 
         const key = trimAscii(raw_line[0..colon]);
@@ -462,25 +536,28 @@ pub fn parse(source: []const u8) ParseResult {
         const col = keyColumnInLine(raw_line, key);
 
         if (key.len == 0) {
-            return failRem(.EFRONTMATTER, line_no, 1, "empty frontmatter key", "Name the field before the colon");
+            recordKeyEvent(&doc, null, line_no, 1, .malformed);
+            return failDoc(&doc, .EFRONTMATTER, line_no, 1, "empty frontmatter key", "Name the field before the colon");
         }
+
+        recordKeyEvent(&doc, key, line_no, col, .accepted);
 
         field_count += 1;
         if (field_count > max_frontmatter_fields) {
-            return failRem(.EFRONTMATTER, line_no, col, "frontmatter exceeds maximum field count", "Reduce the number of frontmatter fields");
+            return failDoc(&doc, .EFRONTMATTER, line_no, col, "frontmatter exceeds maximum field count", "Reduce the number of frontmatter fields");
         }
 
         // `tags` is the only deliberately supported non-scalar form.
         if (std.mem.eql(u8, key, "tags")) {
             if (saw_tags) {
-                return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"tags\"", "Keep each frontmatter key at most once");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"tags\"", "Keep each frontmatter key at most once");
             }
             saw_tags = true;
             const n = parseTagsList(raw_val, &doc.meta.tags) catch |err| {
                 return switch (err) {
-                    error.TooManyTags => failRem(.EFRONTMATTER, line_no, col, "tags exceeds maximum tag count", "Reduce the tag list"),
-                    error.TagTooLong => failRem(.EFRONTMATTER, line_no, col, "tag exceeds maximum length", "Shorten the tag"),
-                    error.BadTags => failRem(.EFRONTMATTER, line_no, col, "tags must be a simple list like [a, b] with plain or double-quoted items", "Use the form tags: [a, b]"),
+                    error.TooManyTags => failDoc(&doc, .EFRONTMATTER, line_no, col, "tags exceeds maximum tag count", "Reduce the tag list"),
+                    error.TagTooLong => failDoc(&doc, .EFRONTMATTER, line_no, col, "tag exceeds maximum length", "Shorten the tag"),
+                    error.BadTags => failDoc(&doc, .EFRONTMATTER, line_no, col, "tags must be a simple list like [a, b] with plain or double-quoted items", "Use the form tags: [a, b]"),
                 };
             };
             doc.meta.tag_count = n;
@@ -491,15 +568,15 @@ pub fn parse(source: []const u8) ParseResult {
         }
 
         if (std.mem.eql(u8, key, "relations")) {
-            if (saw_relations) return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"relations\"", "Keep each frontmatter key at most once");
+            if (saw_relations) return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"relations\"", "Keep each frontmatter key at most once");
             saw_relations = true;
             doc.meta.relations_line = line_no;
             doc.meta.relation_count = parseRelationsList(raw_val, &doc.meta.relations) catch |err| return switch (err) {
-                error.TooManyRelations => failRem(.EFRONTMATTER, line_no, col, "relations exceeds maximum relation count", "Reduce the relation list"),
-                error.DuplicateRelation => failRem(.EFRONTMATTER, line_no, col, "relations contains a duplicate tuple", "Keep each kind=target pair only once"),
-                error.UnknownKind => failRem(.EFRONTMATTER, line_no, col, "relations contains an unknown relation kind", "Use a declared relation kind such as supersedes or depends_on"),
-                error.InvalidTarget => failRem(.EINVALIDPATH, line_no, col, "relation target is not a valid entity id", "Use a canonical entity id as the relation target"),
-                error.BadRelations => failRem(.EFRONTMATTER, line_no, col, "relations must be a list like [supersedes=guides/old]", "Use the form relations: [kind=target, ...]"),
+                error.TooManyRelations => failDoc(&doc, .EFRONTMATTER, line_no, col, "relations exceeds maximum relation count", "Reduce the relation list"),
+                error.DuplicateRelation => failDoc(&doc, .EFRONTMATTER, line_no, col, "relations contains a duplicate tuple", "Keep each kind=target pair only once"),
+                error.UnknownKind => failDoc(&doc, .EFRONTMATTER, line_no, col, "relations contains an unknown relation kind", "Use a declared relation kind such as supersedes or depends_on"),
+                error.InvalidTarget => failDoc(&doc, .EINVALIDPATH, line_no, col, "relation target is not a valid entity id", "Use a canonical entity id as the relation target"),
+                error.BadRelations => failDoc(&doc, .EFRONTMATTER, line_no, col, "relations must be a list like [supersedes=guides/old]", "Use the form relations: [kind=target, ...]"),
             };
             line_no += 1;
             if (!pl[2]) break;
@@ -509,84 +586,85 @@ pub fn parse(source: []const u8) ParseResult {
 
         const value = parseScalarValue(raw_val) catch |err| {
             return switch (err) {
-                error.EmptyValue => failRem(.EFRONTMATTER, line_no, col, "frontmatter value must be a non-empty plain or double-quoted string", "Give the field a non-empty plain or double-quoted value"),
-                error.SingleQuote => failRem(.EFRONTMATTER, line_no, col, "single-quoted values are not supported; use plain text or double quotes", "Use a plain or double-quoted value"),
-                error.BadQuote => failRem(.EFRONTMATTER, line_no, col, "malformed double-quoted string (no escapes; no embedded raw quotes)", "Close the double quote and remove embedded raw quotes"),
-                error.BlockScalar => failRem(.EFRONTMATTER, line_no, col, "YAML block scalars (| and >) are not supported", "Use a single-line value"),
-                error.FlowCollection => failRem(.EFRONTMATTER, line_no, col, "YAML flow sequences/mappings ([ ] { }) are not supported on this key", "Use a single-line value; only tags and relations accept lists"),
-                error.AnchorAlias => failRem(.EFRONTMATTER, line_no, col, "YAML anchors and aliases are not supported", "Write a literal value; anchors and aliases are not supported"),
+                error.EmptyValue => failDoc(&doc, .EFRONTMATTER, line_no, col, "frontmatter value must be a non-empty plain or double-quoted string", "Give the field a non-empty plain or double-quoted value"),
+                error.SingleQuote => failDoc(&doc, .EFRONTMATTER, line_no, col, "single-quoted values are not supported; use plain text or double quotes", "Use a plain or double-quoted value"),
+                error.BadQuote => failDoc(&doc, .EFRONTMATTER, line_no, col, "malformed double-quoted string (no escapes; no embedded raw quotes)", "Close the double quote and remove embedded raw quotes"),
+                error.BlockScalar => failDoc(&doc, .EFRONTMATTER, line_no, col, "YAML block scalars (| and >) are not supported", "Use a single-line value"),
+                error.FlowCollection => failDoc(&doc, .EFRONTMATTER, line_no, col, "YAML flow sequences/mappings ([ ] { }) are not supported on this key", "Use a single-line value; only tags and relations accept lists"),
+                error.AnchorAlias => failDoc(&doc, .EFRONTMATTER, line_no, col, "YAML anchors and aliases are not supported", "Write a literal value; anchors and aliases are not supported"),
             };
         };
 
         if (std.mem.eql(u8, key, "title")) {
             if (saw_title) {
-                return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"title\"", "Keep each frontmatter key at most once");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"title\"", "Keep each frontmatter key at most once");
             }
             saw_title = true;
             if (value.len > max_title_bytes) {
-                return failRem(.EFRONTMATTER, line_no, col, "title exceeds maximum length", "Shorten the title");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "title exceeds maximum length", "Shorten the title");
             }
             doc.meta.title = value;
         } else if (std.mem.eql(u8, key, "id")) {
             if (saw_id) {
-                return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"id\"", "Keep each frontmatter key at most once");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"id\"", "Keep each frontmatter key at most once");
             }
             saw_id = true;
             if (value.len > max_entity_id_bytes) {
-                return failRem(.EFRONTMATTER, line_no, col, "id exceeds maximum length", "Shorten the id");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "id exceeds maximum length", "Shorten the id");
             }
             if (!identity.validateEntityId(value)) {
-                return failRem(.EINVALIDPATH, line_no, col, "id is not a valid canonical entity id", "Use a canonical entity id (relative /-separated segments, no '..' or spaces)");
+                return failDoc(&doc, .EINVALIDPATH, line_no, col, "id is not a valid canonical entity id", "Use a canonical entity id (relative /-separated segments, no '..' or spaces)");
             }
             doc.meta.id = value;
         } else if (std.mem.eql(u8, key, "parent")) {
             if (saw_parent) {
-                return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"parent\"", "Keep each frontmatter key at most once");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"parent\"", "Keep each frontmatter key at most once");
             }
             saw_parent = true;
             if (value.len > max_entity_id_bytes) {
-                return failRem(.EFRONTMATTER, line_no, col, "parent exceeds maximum length", "Shorten the parent id");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "parent exceeds maximum length", "Shorten the parent id");
             }
             if (!identity.validateEntityId(value)) {
-                return failRem(.EFRONTMATTER, line_no, col, "parent is not a valid canonical entity id", "Use a canonical entity id for parent");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "parent is not a valid canonical entity id", "Use a canonical entity id for parent");
             }
             doc.meta.parent = value;
             doc.meta.parent_line = line_no;
         } else if (std.mem.eql(u8, key, "status")) {
             if (saw_status) {
-                return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"status\"", "Keep each frontmatter key at most once");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"status\"", "Keep each frontmatter key at most once");
             }
             saw_status = true;
             if (Status.parse(value)) |st| {
                 doc.meta.status = st;
             } else {
-                return failRem(.EFRONTMATTER, line_no, col, "status must be draft, published, or archived", "Use draft, published, or archived");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "status must be draft, published, or archived", "Use draft, published, or archived");
             }
         } else if (std.mem.eql(u8, key, "published_at")) {
-            if (saw_published_at) return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"published_at\"", "Keep each frontmatter key at most once");
+            if (saw_published_at) return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"published_at\"", "Keep each frontmatter key at most once");
             saw_published_at = true;
-            _ = rss_date.parse(value) catch return failRem(.EFRONTMATTER, line_no, col, "published_at must be exactly YYYY-MM-DDTHH:MM:SSZ with a valid UTC calendar date", "Use the exact form YYYY-MM-DDTHH:MM:SSZ");
+            _ = rss_date.parse(value) catch return failDoc(&doc, .EFRONTMATTER, line_no, col, "published_at must be exactly YYYY-MM-DDTHH:MM:SSZ with a valid UTC calendar date", "Use the exact form YYYY-MM-DDTHH:MM:SSZ");
             doc.meta.published_at = value;
         } else if (std.mem.eql(u8, key, "summary")) {
-            if (saw_summary) return failRem(.EFRONTMATTER, line_no, col, "duplicate frontmatter key \"summary\"", "Keep each frontmatter key at most once");
+            if (saw_summary) return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate frontmatter key \"summary\"", "Keep each frontmatter key at most once");
             saw_summary = true;
-            if (value.len > max_summary_bytes) return failRem(.EFRONTMATTER, line_no, col, "summary exceeds maximum length", "Shorten the summary");
+            if (value.len > max_summary_bytes) return failDoc(&doc, .EFRONTMATTER, line_no, col, "summary exceeds maximum length", "Shorten the summary");
             doc.meta.summary = value;
         } else if (page_mod.isServingsKey(key)) {
             if (saw_servings) {
-                return failRem(.EFRONTMATTER, line_no, col, "duplicate servings field (servings, serves, and yield are the same key)", "Keep only one of servings, serves, or yield");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "duplicate servings field (servings, serves, and yield are the same key)", "Keep only one of servings, serves, or yield");
             }
             saw_servings = true;
             if (value.len > page_mod.max_servings_bytes) {
-                return failRem(.EFRONTMATTER, line_no, col, "servings exceeds maximum length", "Shorten the servings value");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "servings exceeds maximum length", "Shorten the servings value");
             }
             const count = page_mod.parseServingsValue(value) catch {
-                return failRem(.EFRONTMATTER, line_no, col, "servings must be a positive integer, optionally followed by a space and units", "Use a positive integer, optionally followed by units, like servings: 4");
+                return failDoc(&doc, .EFRONTMATTER, line_no, col, "servings must be a positive integer, optionally followed by a space and units", "Use a positive integer, optionally followed by units, like servings: 4");
             };
             doc.meta.servings = .{ .count = count, .authored = value };
         } else {
             // Closed key set — including legacy parentEntry / parent_entry.
-            return failRem(.EFRONTMATTER, line_no, col, "unsupported frontmatter key", "Use only the supported keys: id, title, parent, status, tags, relations, published_at, summary, servings");
+            markUnknownAt(&doc, line_no, col);
+            return failDoc(&doc, .EFRONTMATTER, line_no, col, "unsupported frontmatter key", "Use only the supported keys: id, title, parent, status, tags, relations, published_at, summary, servings");
         }
 
         line_no += 1;
@@ -595,7 +673,8 @@ pub fn parse(source: []const u8) ParseResult {
     }
 
     if (doc.meta.published_at != null and doc.meta.summary == null) {
-        return failRem(.EFRONTMATTER, line_no, 1, "published_at requires a non-empty summary", "Add a summary field or remove published_at");
+        markNormalizedKeyMalformed(&doc, "published_at");
+        return failDoc(&doc, .EFRONTMATTER, line_no, 1, "published_at requires a non-empty summary", "Add a summary field or remove published_at");
     }
 
     return .{ .doc = doc };
@@ -604,6 +683,37 @@ pub fn parse(source: []const u8) ParseResult {
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
+
+test "parse: key audit preserves accepted prefix and unknown key at fail-fast boundary" {
+    const src = "---\nid: custom/bad\nyield: 15 cups worth\nmystery: yes\nstatus: draft\n---\n# Bad\n";
+    const r = parse(src);
+    try std.testing.expect(!r.isOk());
+    const events = r.doc.keyEventsSlice();
+    try std.testing.expectEqual(@as(usize, 3), events.len);
+    try std.testing.expectEqualStrings("id", events[0].key.?);
+    try std.testing.expectEqualStrings("id", events[0].normalized_key.?);
+    try std.testing.expectEqual(FrontmatterKeyStatus.accepted, events[0].status);
+    try std.testing.expectEqualStrings("yield", events[1].key.?);
+    try std.testing.expectEqualStrings("servings", events[1].normalized_key.?);
+    try std.testing.expectEqual(FrontmatterKeyStatus.accepted, events[1].status);
+    try std.testing.expectEqualStrings("mystery", events[2].key.?);
+    try std.testing.expect(events[2].normalized_key == null);
+    try std.testing.expect(!events[2].recognized);
+    try std.testing.expectEqual(FrontmatterKeyStatus.unknown, events[2].status);
+    try std.testing.expectEqualStrings("custom/bad", r.doc.meta.id.?);
+    try std.testing.expectEqual(@as(u32, 15), r.doc.meta.servings.?.count);
+}
+
+test "parse: key audit marks malformed recognized values" {
+    const src = "---\ntitle: ok\nstatus: bogus\n---\n# Bad\n";
+    const r = parse(src);
+    try std.testing.expect(!r.isOk());
+    const events = r.doc.keyEventsSlice();
+    try std.testing.expectEqual(@as(usize, 2), events.len);
+    try std.testing.expectEqual(FrontmatterKeyStatus.accepted, events[0].status);
+    try std.testing.expectEqual(FrontmatterKeyStatus.malformed, events[1].status);
+    try std.testing.expectEqualStrings("status", events[1].normalized_key.?);
+}
 
 test "parse: valid no-frontmatter document" {
     const src = "# Just a page\n\nHello.\n";

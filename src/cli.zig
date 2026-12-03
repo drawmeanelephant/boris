@@ -90,6 +90,10 @@ pub const Command = enum {
     /// `boris graph` — read-only text render of the frozen content graph in
     /// Mermaid or Graphviz DOT. Never writes dist/, .boris/, or caches.
     graph,
+    /// `boris scan` — read-only canonical source-model JSON on stdout.
+    /// Unlike publication IR, malformed sources remain visible with partial
+    /// parser evidence and diagnostics. Never writes an output tree.
+    scan,
 };
 
 /// The subcommand selected under the `standard-site` family. Every member is
@@ -516,6 +520,7 @@ fn parseOptionsAccumulate(gpa: std.mem.Allocator, args: []const []const u8, st: 
         .init => return try buildInitOptions(st),
         .recipe_scale => return try buildRecipeScaleOptions(st),
         .graph => return try buildGraphOptions(st),
+        .scan => return try buildScanOptions(st),
         .proof_verify => return try buildProofVerifyOptions(st),
         .standard_site => return try buildStandardSiteOptions(st),
         .build, .validate, .check, .impact, .watch => {},
@@ -863,6 +868,7 @@ const simple_commands = [_]struct { name: []const u8, command: Command }{
     .{ .name = "plan", .command = .plan },
     .{ .name = "recipe-scale", .command = .recipe_scale },
     .{ .name = "graph", .command = .graph },
+    .{ .name = "scan", .command = .scan },
 };
 
 /// Exactly the `nostr` subcommands this build implements. An unknown one is a
@@ -958,6 +964,7 @@ fn commandWord(command: Command) []const u8 {
         .recipe_scale => "recipe-scale",
         .proof_verify => "proof verify",
         .graph => "graph",
+        .scan => "scan",
     };
 }
 
@@ -2246,6 +2253,36 @@ fn buildGraphOptions(st: *ParseState) ParseError!Options {
         .command = .graph,
         .graph_format = st.graph_format,
         .graph_out = st.graph_out,
+        .mode = .html,
+        .input_format = st.inputFormat(),
+        .input_dir = st.input_dir,
+        .out_dir = null,
+        .html_dir = null,
+        .targets = st.targets,
+    };
+}
+
+/// `boris scan` emits exactly one canonical source-model JSON document on
+/// stdout. Output-file selectors, publication modes, watch state, reports, and
+/// timings are rejected because they would either write something or corrupt
+/// the single-document stream. `--format json` is accepted for explicitness;
+/// JSON is the only scan representation in this schema version.
+fn buildScanOptions(st: *ParseState) ParseError!Options {
+    if (st.saw_format and st.analysis_format != .json) {
+        return failInvalidValue(st, "--format", "scan supports only json");
+    }
+    if (st.saw_html or st.hasExplicitTargets() or st.saw_html_layout or st.saw_theme or st.hasTargetLayouts() or st.hasTargetProfiles() or st.hasLayoutRules() or st.wantsSitemap() or st.wantsStatic() or
+        st.wantsRag() or st.wantsIr() or st.wantsContext() or st.wantsLlms() or st.wantsRss() or st.saw_site_url or st.sawPagesLocation() or st.saw_rss_title or st.saw_rss_description or st.saw_rss_limit or
+        st.saw_report or st.sawCheckOnlyFlag() or st.saw_watch or st.saw_watch_json or st.saw_timings or st.saw_html_dir or st.saw_out or st.saw_incremental or st.saw_refresh_evidence or st.saw_jobs or st.saw_profile or
+        st.saw_scope or st.saw_split_size or st.saw_bundles_only or st.saw_complete or st.saw_serve or st.serve_port != null)
+    {
+        return error.ConflictingFlags;
+    }
+    return .{
+        .help = false,
+        .quiet = st.quiet,
+        .timings = false,
+        .command = .scan,
         .mode = .html,
         .input_format = st.inputFormat(),
         .input_dir = st.input_dir,
@@ -4327,6 +4364,27 @@ test "parse: recipe-scale requires id and a scalable factor" {
     try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "recipe-scale", "--id", "carbonara", "--factor", "2", "--timings" }));
     try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "--id", "carbonara" }));
     try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "recipe-scale", "--id", "carbonara", "--factor", "2", "--textile", "--cooklang" }));
+}
+
+test "parse: scan accepts only json and read-only input selectors" {
+    var o = try parseOptions(std.testing.allocator, &.{ "boris", "scan", "--input", "content", "--format", "json", "--quiet", "--cooklang" });
+    defer o.deinit(std.testing.allocator);
+    try expectEqual(Command.scan, o.command);
+    try expectEqualStrings("content", o.input_dir);
+    try expectEqual(identity.InputFormat.cook, o.input_format);
+    try expect(o.out_dir == null);
+
+    var bare = try parseOptions(std.testing.allocator, &.{ "boris", "scan" });
+    defer bare.deinit(std.testing.allocator);
+    try expectEqual(Command.scan, bare.command);
+
+    try expectError(error.InvalidValue, parseOptions(std.testing.allocator, &.{ "boris", "scan", "--format", "human" }));
+    try expectError(error.InvalidValue, parseOptions(std.testing.allocator, &.{ "boris", "scan", "--format", "dot" }));
+    try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "scan", "--out", "scan.json" }));
+    try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "scan", "--report", "r.json" }));
+    try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "scan", "--timings" }));
+    try expectError(error.ConflictingFlags, parseOptions(std.testing.allocator, &.{ "boris", "scan", "--rag" }));
+    try expectError(error.UnexpectedPositional, parseOptions(std.testing.allocator, &.{ "boris", "scan", "extra" }));
 }
 
 test "parse: graph takes format, out, input, and source format" {
