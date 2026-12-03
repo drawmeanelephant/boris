@@ -18,6 +18,7 @@ const pipeline = @import("pipeline.zig");
 const parser = @import("parser.zig");
 const recipe_scale = @import("recipe_scale.zig");
 const recipe_scale_view = @import("recipe_scale_view.zig");
+const source_model = @import("source_model.zig");
 
 const output_root = "test-output";
 const work_dir = output_root ++ "/ir-schema-conformance";
@@ -107,8 +108,8 @@ const Validator = struct {
             if (!ok) return self.fail(path, "type mismatch", @tagName(doc));
         }
 
-        if (schema.object.get("properties")) |props| {
-            if (doc != .object) return self.fail(path, "expected an object", @tagName(doc));
+        if (schema.object.get("properties") != null and doc == .object) {
+            const props = schema.object.get("properties").?;
 
             if (schema.object.get("required")) |req| {
                 for (req.array.items) |r| {
@@ -297,6 +298,37 @@ test "the published recipe-scale view schema matches a freshly rendered view" {
     var prior_doc = try std.json.parseFromSlice(std.json.Value, gpa, prior_compiler, .{});
     defer prior_doc.deinit();
     try v.validate(schema_parsed.value, prior_doc.value, "recipe-scale-view-prior-compiler");
+}
+
+test "the published source-model schema matches freshly rendered scan output" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var compiled = try pipeline.compile(io, gpa, .{
+        .content_root = "docs/contracts/fixtures/source-model-invalid/content",
+        .quiet = true,
+        .collect_source_model = true,
+    });
+    defer compiled.deinit();
+    try std.testing.expect(!compiled.ok);
+
+    const bytes = try source_model.render(gpa, &compiled, .{
+        .boris_version = pipeline.boris_version,
+        .compiler_id = pipeline.compiler_id,
+        .vcs_revision = "",
+    });
+    defer gpa.free(bytes);
+
+    const schema_bytes = try readAlloc(io, Io.Dir.cwd(), "docs/contracts/schemas/boris-source-model-1.0.0.schema.json", gpa);
+    defer gpa.free(schema_bytes);
+    var schema_parsed = try std.json.parseFromSlice(std.json.Value, gpa, schema_bytes, .{});
+    defer schema_parsed.deinit();
+    var doc_parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+    defer doc_parsed.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const v: Validator = .{ .root = schema_parsed.value, .arena = arena_state.allocator() };
+    try v.validate(schema_parsed.value, doc_parsed.value, "source-model");
 }
 
 test "conformance validator actually rejects drift" {

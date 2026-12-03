@@ -190,6 +190,7 @@ zig build test
 ./zig-out/bin/boris check                      # graph-health report
 ./zig-out/bin/boris impact getting-started     # dependency impact report
 ./zig-out/bin/boris graph                      # Mermaid graph render (--format dot for Graphviz)
+./zig-out/bin/boris scan                       # canonical source-model JSON (stdout only)
 
 # export
 ./zig-out/bin/boris --out .boris --quiet       # JSON IR

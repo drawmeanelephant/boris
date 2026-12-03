@@ -19,6 +19,7 @@ boris watch [build options]
 boris plan --profile PATH [plan overrides]
 boris recipe-scale --input DIR --id PAGE (--factor TEXT | --servings N) [--cooklang] [--out PATH]
 boris graph [--input DIR] [--format mermaid|dot] [--out PATH]
+boris scan [--input DIR] [--format json] [--textile | --cooklang]
 ```
 
 ## Commands
@@ -38,6 +39,7 @@ boris graph [--input DIR] [--format mermaid|dot] [--out PATH]
 | `nostr publish` | Send the exact signed events from a bundle to the plan's relays over RFC-6455 WebSocket (no key; the bundle was signed offline). Every relay interaction is bounded and produces per-relay evidence; the run always reaches a `complete`/`partial`/`failed`/`incomplete` verdict | Nothing; the report JSON on stdout or `--out PATH` |
 | `recipe-scale` | Compile the selected tree and print a derived Cooklang scale view for one page | Nothing; view JSON on stdout or `--out PATH`. Never rewrites `.cook` or `graph.json` |
 | `graph` | Render the frozen content graph as Mermaid (default) or Graphviz DOT | Nothing; the render on stdout or `--out PATH`. Read-only; see [graph-formats.md](graph-formats.md) |
+| `scan` | Emit the canonical source-model JSON projection, including partial parser evidence and diagnostics on invalid trees | Nothing; exactly one JSON document on stdout. Read-only; see [source-model.md](source-model.md) |
 | `proof verify` | Apply the publication-check severity policy to the committed `checks.json` of one target (the #840 enforcement surface) | Nothing; verdict report on stderr |
 
 `boris standard-site` with no subcommand is a usage error (exit 2) that
@@ -153,6 +155,20 @@ the diagnostic prints a `build --profile PATH` command that uses the declared
 configuration. The explicit-selector path also refuses profile editions and
 target RSS/llms declarations.
 [Profile contract](publication-profile.md#existing-explicit-selector-metadata-opt-in)
+
+### `scan`: canonical source model on stdout
+
+`boris scan` compiles the selected content tree through the same scanner,
+bounded parser, identity resolution, graph validation, and dependency
+resolution used by the compiler, then writes one deterministic
+`boris-source-model` JSON document to stdout. The command is read-only and has
+no `--out` form. `--format json` is accepted explicitly; it is currently the
+only representation. Invalid content still produces the partial model when the
+compile result can be constructed, and the process exits nonzero according to
+the normal classes. Publication/projection selectors, watch state, reports,
+timings, targets, and output-path selectors conflict with `scan`. The full
+object shape and compatibility rules are normative in
+[source-model.md](source-model.md).
 
 ### `init`: deterministic starter scaffold with self-verification
 

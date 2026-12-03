@@ -115,6 +115,38 @@ pub const SemanticRelation = struct {
     target: []const u8,
 };
 
+/// How one physical frontmatter field line was dispositioned by the bounded
+/// parser. `accepted` means the key and value were both consumed; `unknown`
+/// means the key is outside the closed key set; `malformed` means the line or
+/// value violated the grammar. The three states describe the parser outcome,
+/// not whether the rest of the document later failed validation.
+pub const FrontmatterKeyStatus = enum {
+    accepted,
+    malformed,
+    unknown,
+
+    pub fn name(self: FrontmatterKeyStatus) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Audit evidence for one frontmatter field line. Strings are source views at
+/// parser time and must be duplicated before durable retention, exactly like
+/// the values in `FrontmatterView`.
+pub const FrontmatterKeyEvent = struct {
+    /// Raw key spelling before `:`, or null when no key token could be read.
+    key: ?[]const u8,
+    /// Canonical storage key (`serves`/`yield` -> `servings`), or null when
+    /// the key is not in the closed author-facing set.
+    normalized_key: ?[]const u8,
+    /// True when the raw key is in the closed key set or is a servings alias.
+    recognized: bool,
+    status: FrontmatterKeyStatus,
+    /// 1-based source line/column of the key (or malformed line start).
+    line: u32,
+    column: u32,
+};
+
 /// Parsed Cooklang-convention serving count.
 ///
 /// Author keys `servings`, `serves`, and `yield` collapse to this one field.

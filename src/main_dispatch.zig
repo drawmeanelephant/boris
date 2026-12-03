@@ -53,6 +53,7 @@ pub const Handlers = struct {
     init: Handler,
     recipe_scale: Handler,
     graph: Handler,
+    scan: Handler,
     proof_verify: Handler,
     validate: Handler,
     validate_watch: Handler,
@@ -70,7 +71,7 @@ pub const Handlers = struct {
 /// codes.
 pub fn commandLabel(opts: Options) []const u8 {
     return switch (opts.command) {
-        .validate, .check, .impact, .plan, .nostr_plan, .proof_verify, .graph => @tagName(opts.command),
+        .validate, .check, .impact, .plan, .nostr_plan, .proof_verify, .graph, .scan => @tagName(opts.command),
         else => @tagName(opts.mode),
     };
 }
@@ -127,6 +128,8 @@ pub fn dispatchCommand(
         return handlers.recipe_scale(io, gpa, opts, recorder, environ);
     } else if (opts.command == .graph) {
         return handlers.graph(io, gpa, opts, recorder, environ);
+    } else if (opts.command == .scan) {
+        return handlers.scan(io, gpa, opts, recorder, environ);
     } else if (opts.command == .proof_verify) {
         return handlers.proof_verify(io, gpa, opts, recorder, environ);
     } else if (opts.command == .validate) {

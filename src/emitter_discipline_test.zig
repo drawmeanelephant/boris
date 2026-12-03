@@ -333,6 +333,14 @@ const modules = [_]Module{
     .{ .name = "site_url.zig", .class = .other },
     .{ .name = "source_io.zig", .class = .other },
     .{ .name = "source_provider.zig", .class = .other },
+    .{
+        .name = "source_model.zig",
+        .class = .{ .emitter = .{
+            .encoder = .json_out,
+            .note = "canonical source-model JSON; runtime keys, paths, ids, and diagnostics delegate to json_out",
+        } },
+        .source = @embedFile("source_model.zig"),
+    },
     .{ .name = "standard_site.zig", .class = .{ .emitter = .{
         .encoder = .json_out,
         .note = "deterministic Standard.site projection plan; publication and document payloads delegate to json_out",

@@ -60,6 +60,7 @@ const standard_site_smoke = @import("standard_site_smoke.zig");
 const recipe_scale = @import("recipe_scale.zig");
 const recipe_scale_view = @import("recipe_scale_view.zig");
 const graph_render = @import("graph_render.zig");
+const source_model = @import("source_model.zig");
 const main_profile_loader = @import("main_profile_loader.zig");
 const main_dispatch = @import("main_dispatch.zig");
 const build_info_options = @import("build_info");
@@ -269,6 +270,10 @@ fn handleGraph(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timing
     _ = environ;
     return runGraph(io, gpa, opts, recorder);
 }
+fn handleScan(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timings.Recorder, environ: ?*std.process.Environ.Map) ExitCode {
+    _ = environ;
+    return runScan(io, gpa, opts, recorder);
+}
 fn handleProofVerify(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timings.Recorder, environ: ?*std.process.Environ.Map) ExitCode {
     _ = recorder;
     _ = environ;
@@ -343,6 +348,7 @@ fn runPipelineTimed(io: Io, gpa: std.mem.Allocator, opts: Options, print_report:
         .init = handleInit,
         .recipe_scale = handleRecipeScale,
         .graph = handleGraph,
+        .scan = handleScan,
         .proof_verify = handleProofVerify,
         .validate = handleValidate,
         .validate_watch = handleValidateWatch,
@@ -542,6 +548,54 @@ pub fn runGraph(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timin
         errPrint("error: unable to flush graph render: {s}\n", .{@errorName(err)});
         return .io_error;
     };
+    return .success;
+}
+
+/// Read-only canonical source-model projection. Unlike publication IR, the
+/// JSON document is emitted even when validation fails so callers can inspect
+/// partial parser evidence and the exact diagnostics without cloning grammar.
+/// The command still exits nonzero for invalid content and never writes files.
+pub fn runScan(io: Io, gpa: std.mem.Allocator, opts: Options, recorder: ?*timings.Recorder) ExitCode {
+    var result = pipeline.compile(io, gpa, .{
+        .content_root = opts.input_dir,
+        .quiet = true,
+        .input_format = opts.input_format,
+        .timings = recorder,
+        .collect_source_model = true,
+    }) catch |err| {
+        errPrint("error: I/O or system failure: {s}\n", .{@errorName(err)});
+        return .io_error;
+    };
+    defer result.deinit();
+
+    const bytes = source_model.render(gpa, &result, .{
+        .boris_version = pipeline.boris_version,
+        .compiler_id = pipeline.compiler_id,
+        .vcs_revision = vcs_revision,
+    }) catch |err| {
+        errPrint("error: unable to render source model: {s}\n", .{@errorName(err)});
+        return .io_error;
+    };
+    defer gpa.free(bytes);
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    stdout_writer.interface.writeAll(bytes) catch |err| {
+        errPrint("error: unable to write source model: {s}\n", .{@errorName(err)});
+        return .io_error;
+    };
+    stdout_writer.interface.flush() catch |err| {
+        errPrint("error: unable to flush source model: {s}\n", .{@errorName(err)});
+        return .io_error;
+    };
+
+    if (!result.ok) {
+        pipeline.printDiagnostics(gpa, result.diagnostics.items, opts.quiet) catch return .io_error;
+        return switch (result.failure) {
+            .io => .io_error,
+            .content, .none => .content_error,
+        };
+    }
     return .success;
 }
 

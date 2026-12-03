@@ -45,6 +45,17 @@ Implementations must not grow into a YAML 1.1/1.2 subset by accident.
 
 ---
 
+## Machine evidence projection
+
+The parser remains the single authority for this grammar. `boris scan` may
+project per-key evidence (`accepted`, `malformed`, `unknown`; raw and
+normalized key spellings; source line/column) and the accepted normalized
+values that precede its fail-fast diagnostic. That projection is descriptive
+evidence, not permission for a second parser: no consumer or implementation
+may continue scanning a rejected frontmatter block with another grammar to
+invent additional Boris keys. The projection contract and schema are owned by
+[source-model.md](source-model.md).
+
 ## Ownership of parsed metadata
 
 At the parser layer, field values (`id`, `title`, `parent`, `published_at`,

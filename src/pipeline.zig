@@ -24,6 +24,7 @@ const artifact_sink = @import("artifact_sink.zig");
 const doclink = @import("doclink.zig");
 const target_mod = @import("target.zig");
 const timings = @import("timings.zig");
+const source_model = @import("source_model.zig");
 
 pub const schema_version = "0.2.0";
 pub const compiler_id = "boris/2026.11.0";
@@ -59,6 +60,10 @@ pub const CompileOptions = struct {
     timings: ?*timings.Recorder = null,
     /// When null, `compile` opens a filesystem adapter on `content_root`.
     sources: ?source_provider.Provider = null,
+    /// Retain per-source scan/frontmatter evidence for the read-only source
+    /// model. Default false so publication and analysis compiles do not pay
+    /// for a second metadata copy they never emit.
+    collect_source_model: bool = false,
 };
 
 pub const PageEntry = graph_mod.Node;
@@ -101,7 +106,11 @@ pub const Result = struct {
     edges: std.ArrayList(DependencyEdge),
     reverse_index: std.ArrayList(ReverseEntry),
     diagnostics: std.ArrayList(diag.Diagnostic),
+    /// Canonical scan evidence for every discovered source, including pages
+    /// whose frontmatter/body failure keeps them out of the graph `pages` list.
+    source_pages: std.ArrayList(source_model.Page),
     content_root: []const u8,
+    input_format: identity.InputFormat,
     out_dir: []const u8,
     ok: bool,
     graph_frozen: bool = false,
@@ -116,6 +125,7 @@ pub const Result = struct {
         for (self.reverse_index.items) |entry| gpa.free(entry.incoming_edges);
         self.reverse_index.deinit(gpa);
         self.diagnostics.deinit(gpa);
+        self.source_pages.deinit(gpa);
         self.arena.deinit();
     }
 
@@ -727,6 +737,88 @@ fn countLinesUpTo(source: []const u8, index: usize) u32 {
 /// Call sites must use this (or `run` / `rag.run`, which call it) so both modes
 /// share one graph-validation entry (`graph.validate`) and the same diagnostic
 /// categories for invalid content.
+fn dupeOpt(retain: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
+    return if (value) |v| try retain.dupe(u8, v) else null;
+}
+
+/// Copy parser source views into the compile arena as canonical scan evidence.
+/// This evidence covers every discovered file, including hard parse failures
+/// that cannot enter the graph node list.
+fn promoteSourcePage(
+    retain: std.mem.Allocator,
+    disc: page_mod.Page,
+    doc: parser.ParsedDocument,
+    parse_complete: bool,
+) !source_model.Page {
+    const key_src = doc.keyEventsSlice();
+    var keys: []source_model.KeyEvent = &.{};
+    if (key_src.len > 0) {
+        const key_buf = try retain.alloc(source_model.KeyEvent, key_src.len);
+        for (key_src, 0..) |event, i| {
+            key_buf[i] = .{
+                .key = try dupeOpt(retain, event.key),
+                .normalized_key = try dupeOpt(retain, event.normalized_key),
+                .recognized = event.recognized,
+                .status = event.status,
+                .line = event.line,
+                .column = event.column,
+            };
+        }
+        keys = key_buf;
+    }
+
+    const tags_src = doc.meta.tagsSlice();
+    var tags: []const []const u8 = &.{};
+    if (tags_src.len > 0) {
+        const tag_buf = try retain.alloc([]const u8, tags_src.len);
+        for (tags_src, 0..) |tag, i| tag_buf[i] = try retain.dupe(u8, tag);
+        tags = tag_buf;
+    }
+
+    const relations_src = doc.meta.relationsSlice();
+    var relations: []const page_mod.SemanticRelation = &.{};
+    if (relations_src.len > 0) {
+        const relation_buf = try retain.alloc(page_mod.SemanticRelation, relations_src.len);
+        for (relations_src, 0..) |relation, i| {
+            relation_buf[i] = .{
+                .kind = .{ .value = try retain.dupe(u8, relation.kind.name()) },
+                .target = try retain.dupe(u8, relation.target),
+            };
+        }
+        relations = relation_buf;
+    }
+
+    const explicit_id = try dupeOpt(retain, doc.meta.id);
+    return .{
+        .id = if (explicit_id) |v| v else try retain.dupe(u8, disc.entity_id),
+        .path_id = try retain.dupe(u8, disc.entity_id),
+        .id_source = if (explicit_id != null) .frontmatter else .path,
+        .source_path = try retain.dupe(u8, disc.source_path),
+        .input_family = disc.kind,
+        .parent = try dupeOpt(retain, doc.meta.parent),
+        .relations = relations,
+        .frontmatter = .{
+            .present = doc.has_frontmatter,
+            .complete = parse_complete,
+            .keys = keys,
+            .normalized = .{
+                .id = explicit_id,
+                .title = try dupeOpt(retain, doc.meta.title),
+                .parent = try dupeOpt(retain, doc.meta.parent),
+                .status = if (doc.meta.status) |status| status.name() else null,
+                .tags = tags,
+                .relations = relations,
+                .published_at = try dupeOpt(retain, doc.meta.published_at),
+                .summary = try dupeOpt(retain, doc.meta.summary),
+                .servings = if (doc.meta.servings) |servings| .{
+                    .count = servings.count,
+                    .authored = try retain.dupe(u8, servings.authored),
+                } else null,
+            },
+        },
+    };
+}
+
 pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result {
     var result: Result = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
@@ -734,7 +826,9 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         .edges = .empty,
         .reverse_index = .empty,
         .diagnostics = .empty,
+        .source_pages = .empty,
         .content_root = undefined,
+        .input_format = options.input_format,
         .out_dir = undefined,
         .ok = false,
         .failure = .none,
@@ -885,6 +979,9 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         defer gpa.free(source);
 
         const parsed = parser.parse(source);
+        if (options.collect_source_model) {
+            try result.source_pages.append(gpa, try promoteSourcePage(retain, disc, parsed.doc, parsed.diagnostic == null));
+        }
         if (parsed.diagnostic) |pd| {
             try result.diagnostics.append(gpa, .{
                 .severity = .error_,
@@ -2082,4 +2179,94 @@ test "compile with a --timings recorder records core phases and counters" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, report, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("boris-timings", parsed.value.object.get("format").?.string);
+}
+
+test "source model render exposes canonical identity, edges, and provenance" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var result = try compile(io, gpa, .{
+        .content_root = "docs/contracts/fixtures/semantic-relations/content",
+        .quiet = true,
+        .collect_source_model = true,
+    });
+    defer result.deinit();
+    try std.testing.expect(result.ok);
+
+    const bytes = try source_model.render(gpa, &result, .{
+        .boris_version = boris_version,
+        .compiler_id = compiler_id,
+        .vcs_revision = "test-rev",
+    });
+    defer gpa.free(bytes);
+    const repeat = try source_model.render(gpa, &result, .{
+        .boris_version = boris_version,
+        .compiler_id = compiler_id,
+        .vcs_revision = "test-rev",
+    });
+    defer gpa.free(repeat);
+    try std.testing.expectEqualStrings(bytes, repeat);
+
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"format\": \"boris-source-model\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"schemaVersion\": \"1.0.0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"compiler\": \"boris/2026.11.0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"vcsRevision\": \"test-rev\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"id\": \"guides/cache-v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"inputFamily\": \"md\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"type\": \"semantic\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"relation\": \"supersedes\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"type\": \"include\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"type\": \"reference\"") != null);
+
+    var hierarchy = try compile(io, gpa, .{
+        .content_root = "docs/contracts/fixtures/valid/content",
+        .quiet = true,
+        .collect_source_model = true,
+    });
+    defer hierarchy.deinit();
+    try std.testing.expect(hierarchy.ok);
+    const parent_bytes = try source_model.render(gpa, &hierarchy, .{
+        .boris_version = boris_version,
+        .compiler_id = compiler_id,
+        .vcs_revision = "",
+    });
+    defer gpa.free(parent_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, parent_bytes, "\"parent\": \"guides/intro\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parent_bytes, "\"type\": \"parent\"") != null);
+}
+
+test "source model render preserves malformed-source key evidence and partial metadata" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var result = try compile(io, gpa, .{
+        .content_root = "docs/contracts/fixtures/source-model-invalid/content",
+        .quiet = true,
+        .collect_source_model = true,
+    });
+    defer result.deinit();
+    try std.testing.expect(!result.ok);
+    try std.testing.expectEqual(@as(usize, 2), result.source_pages.items.len);
+    try std.testing.expectEqual(@as(usize, 1), result.pages.items.len);
+
+    const bytes = try source_model.render(gpa, &result, .{
+        .boris_version = boris_version,
+        .compiler_id = compiler_id,
+        .vcs_revision = "",
+    });
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"ok\": false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"graphFrozen\": false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"id\": \"custom/bad\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"pathId\": \"guides/bad\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"idSource\": \"frontmatter\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"complete\": false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"key\": \"yield\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"normalizedKey\": \"servings\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\": \"accepted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"key\": \"mystery\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"recognized\": false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\": \"unknown\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"servings\": {\"count\": 15, \"authored\": \"15 cups worth\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"code\": \"EFRONTMATTER\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"sourcePath\": \"guides/bad.md\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"line\": 5") != null);
 }
