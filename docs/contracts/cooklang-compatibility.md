@@ -90,12 +90,15 @@ scan .cook
 
 ### Name termination
 
-A brace-less name is one word. A name containing spaces must be closed with
-`{`, and that `{` **must touch the name** — no space between them. The
-lookahead for it also stops at another sigil (`@`, `#`, `~`), at a bracket, or
-at sentence punctuation followed by a space or end of line.
+A brace-less name is one word; it ends at whitespace, sentence punctuation,
+or another sigil (`@`, `#`, `~`). A name containing spaces must be closed with
+`{`, and that `{` **must touch the name** — no space between it and the name's
+last character. The braced-name lookahead stops at the touching `{` or another
+sigil. Punctuation after the first word is ordinary braced-name text, so
+`@caterer's unpaid invoice{1}` is one ingredient named
+`caterer's unpaid invoice` with quantity `1`.
 
-Both conditions are load-bearing. Without the sigil stop,
+Both rules are load-bearing. Without the sigil stop,
 `add @salt and @pepper{1}` reads `salt and @pepper` as one name. Without the
 adjacency rule, `add @salt into the {bowl}` reads `salt into the` as the name
 and `bowl` as its amount, deleting the prose between them from the rendered
@@ -103,7 +106,7 @@ step — an unrelated braced word later in a sentence is not part of the name.
 
 Punctuation is judged in context: the `.` in `@./sauces/pepper-oil` and in
 `@milk{1.5%l}` belongs to the token, while the `.` in `add @salt.` ends the
-sentence.
+sentence because that name never entered the braced form.
 
 ## Rendered document shape
 

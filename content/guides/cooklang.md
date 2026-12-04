@@ -96,11 +96,14 @@ Boris accepts a closed subset of the
 | Block comment | `[- text -]` | removed, may span lines |
 
 The brace rules are load-bearing. A multi-word name must be closed with `{`,
-and that `{` **must touch the name** — `add @salt into the {bowl}` reads
-`salt into the` as the name and `bowl` as its amount, deleting the prose
-between them from the rendered step. The lookahead also stops at another
-sigil (`@`, `#`, `~`) or a bracket, so `add @salt and @pepper{1}` reads two
-ingredients.
+and that `{` **must touch the name**. Without the adjacency rule,
+`add @salt into the {bowl}` would read `salt into the` as the name and `bowl`
+as its amount, deleting the prose between them from the rendered step; with
+it, the ingredient is `salt` and `{bowl}` stays ordinary prose. The lookahead
+also stops at another sigil (`@`, `#`, `~`), so `add @salt and @pepper{1}`
+reads two ingredients. Punctuation after the first word is ordinary
+braced-name text: `@caterer's unpaid invoice{1}` is one ingredient with
+quantity `1`.
 
 ## Recipe references become graph edges {#references}
 
