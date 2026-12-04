@@ -3,8 +3,8 @@
 All notable changes to Boris are documented here.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/).
-Versioning: the current product release is **v2026.11.0** (2026-11-25) with
-base IR `schemaVersion` **`0.2.0`** and compiler id **`boris/2026.11.0`**.
+Versioning: the current product release is **v2026.12.0** (2026-12-04) with
+base IR `schemaVersion` **`0.2.0`** and compiler id **`boris/2026.12.0`**.
 From v2026.11.0, product releases use calendar versions `YYYY.M.PATCH`
 (release year, unpadded month, per-month counter from `0`); releases through
 v0.9.0 used `0.MINOR.PATCH`. The product version identifies provenance and
@@ -33,8 +33,44 @@ How to use going forward:
 
 New fragments land under
 [`docs/changelog.d/`](docs/changelog.d/README.md); the release owner assembles
-them into a dated section at the next release cut. The `[2026.11.0]` section
-was assembled from those fragments on 2026-11-25.
+them into a dated section at the next release cut. The `[2026.12.0]` section
+was assembled from those fragments on 2026-12-04.
+
+## [2026.12.0] — 2026-12-04
+
+v2026.12.0 packages the post-v2026.11.0 maintenance line. Base IR stays
+`0.2.0` (conditional semantic-relation and recipe artifacts keep their IR
+`0.3.0` / `0.4.0` schemas), while the new canonical source-model projection is
+independently schema `1.0.0`. The release adds read-only `boris scan` and an
+opt-in benchmark harness, fixes init's profile build guidance, and advances
+Oliver for a Cooklang braced-name parse fix.
+
+### Added
+
+- Added an opt-in [Boris benchmark harness](/tools/benchmark/README.md) with deterministic corpora, cold and edited incremental build timing, peak RSS, watch freshness and HTTP TTFB probes, raw samples, and environment records. Cross-generator comparisons remain pending.
+
+- Added read-only `boris scan`, a deterministic canonical source-model JSON projection with identity resolution, frontmatter key evidence, parent/semantic/include/reference edges, diagnostics, and independent schema/version provenance; see [the source-model contract](/docs/contracts/source-model.md) and [schema](/docs/contracts/schemas/boris-source-model-1.0.0.schema.json).
+
+### Fixed
+
+- `boris init` prints a profile build command that runs from the same directory,
+  including when invoked through a relative executable path. HTML selector
+  conflicts explain which configuration controls the build and show the
+  profile-driven command when the profile supports it.
+  [CLI contract](/docs/contracts/cli.md)
+
+- Advanced the Oliver pin to `0db3d44`, keeping punctuation inside braced
+  Cooklang token names so `@caterer's unpaid invoice{1}` parses as one
+  ingredient with quantity `1`; see the
+  [Oliver renderer contract](/docs/contracts/oliver-renderer.md) and the
+  [Cooklang compatibility contract](/docs/contracts/cooklang-compatibility.md).
+
+### Docs
+
+- Removed temporary HTML 4.01 Strict redesign review screenshots that were
+  never intended to ship; the supported [HTML 4.01 Strict target
+  profile](/docs/contracts/html4-strict.md) and compatibility theme are
+  unchanged.
 
 ## [2026.11.0] — 2026-11-25
 

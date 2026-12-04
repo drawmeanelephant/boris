@@ -1,5 +1,13 @@
 # Queued-fragment inventory
 
+**Note (2026-12-04):** the 5 fragments queued since the v2026.11.0 cut
+(`benchmark-harness`, `canonical-source-model`, `init-profile-build-guidance`,
+`oliver-cooklang-braced-names`, and
+`remove-html4-redesign-review-screenshots`) were assembled into the
+`[2026.12.0]` section of [`CHANGELOG.md`](../../CHANGELOG.md) at the
+v2026.12.0 release cut. Categories follow the documented order (Added 2,
+Fixed 2, Docs 1 bullets) and the fragments are removed from this queue.
+
 **Note (2026-11-25):** the 35 fragments queued since the v0.9.0 cut
 (`1115-*` through `1167-*` and the slug-named fragments from
 `blueprint-content-resilience` through `watch-json-consumer-recipe`) were

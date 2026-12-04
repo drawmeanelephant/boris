@@ -96,11 +96,14 @@ Boris accepts a closed subset of the
 | Block comment | `[- text -]` | removed, may span lines |
 
 The brace rules are load-bearing. A multi-word name must be closed with `{`,
-and that `{` **must touch the name** — `add @salt into the {bowl}` reads
-`salt into the` as the name and `bowl` as its amount, deleting the prose
-between them from the rendered step. The lookahead also stops at another
-sigil (`@`, `#`, `~`) or a bracket, so `add @salt and @pepper{1}` reads two
-ingredients.
+and that `{` **must touch the name**. Without the adjacency rule,
+`add @salt into the {bowl}` would read `salt into the` as the name and `bowl`
+as its amount, deleting the prose between them from the rendered step; with
+it, the ingredient is `salt` and `{bowl}` stays ordinary prose. The lookahead
+also stops at another sigil (`@`, `#`, `~`), so `add @salt and @pepper{1}`
+reads two ingredients. Punctuation after the first word is ordinary
+braced-name text: `@caterer's unpaid invoice{1}` is one ingredient with
+quantity `1`.
 
 ## Recipe references become graph edges {#references}
 
@@ -188,7 +191,7 @@ recipe** button runs exactly this command.
 
 Once any page in the corpus carries a recipe, every `graph.json` node carries
 a `recipe` facet (`null` for pages that do not), and the IR version bumps to
-`0.4.0` (`boris/2026.11.0+cooklang`). Two properties are contractual:
+`0.4.0` (`boris/2026.12.0+cooklang`). Two properties are contractual:
 
 - **Quantities are strings.** Cooklang admits `2`, `1/2`, `1.5`, `1-2`, and
   bare words like `some`; the IR keeps what the author wrote. Scaling is a

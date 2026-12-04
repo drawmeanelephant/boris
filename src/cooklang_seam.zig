@@ -967,6 +967,18 @@ test "seam: braces end a multi-word ingredient name" {
     try std.testing.expectEqualStrings("ground black pepper", result.recipe.ingredients[0].name);
 }
 
+test "seam: punctuation stays inside a braced multi-word name (oliver#209)" {
+    const gpa = std.testing.allocator;
+    const result = try toMarkdown("Invoice @caterer's unpaid invoice{1} and serve.\n", gpa);
+    try std.testing.expect(result.isOk());
+    defer freeResult(gpa, result);
+    try std.testing.expectEqual(@as(usize, 1), result.recipe.ingredients.len);
+    try std.testing.expectEqualStrings("caterer's unpaid invoice", result.recipe.ingredients[0].name);
+    try std.testing.expectEqualStrings("1", result.recipe.ingredients[0].quantity.amount);
+    try std.testing.expect(std.mem.indexOf(u8, result.markdown, "- caterer's unpaid invoice — 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.markdown, "1. Invoice caterer's unpaid invoice and serve.") != null);
+}
+
 test "seam: quantity and unit are captured as authored" {
     const gpa = std.testing.allocator;
     const result = try toMarkdown("Place @bacon strips{1%kg} and @syrup{1/2%tbsp} down.\n", gpa);

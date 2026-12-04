@@ -36,7 +36,7 @@ pub const Error = identity.Error || authorization.Error || password.Error || xrp
 /// The Oliver rendering dependency pin recorded in the evidence bindings.
 /// Must match the revision in build.zig.zon (enforced by the zon test below);
 /// the upgrade procedure lives in docs/contracts/oliver-renderer.md.
-pub const oliver_pin = "oliver@af2233b";
+pub const oliver_pin = "oliver@0db3d44";
 
 /// A session acquired for one publish/smoke run: either the DPoP-bound OAuth
 /// session or the Bearer app-password session. Both carry the DID + PDS origin
@@ -300,7 +300,7 @@ const test_cid = "bafyreihwn3gfvnopsh4a6dmn2d3b7k5wqj2jqbzj6jydhpm5yfjjj7qbx4";
 
 const test_bindings = reconcile.Bindings{
     .source_commit = "0123456789abcdef",
-    .boris_pin = "boris@2026.11.0",
+    .boris_pin = "boris@2026.12.0",
     .oliver_pin = oliver_pin,
 };
 
