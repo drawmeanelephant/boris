@@ -537,6 +537,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     run_unit_tests.setCwd(b.path("."));
+    run_unit_tests.step.dependOn(b.getInstallStep());
 
     // --- Fixture inventory tests (milestone 2) -----------------------------
     const fixtures_mod = b.createModule(.{

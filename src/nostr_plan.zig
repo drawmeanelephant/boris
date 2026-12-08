@@ -131,14 +131,19 @@ pub fn run(io: Io, gpa: std.mem.Allocator, options: Options) !Result {
     nostr.validatePubkey(options.pubkey) catch return error.InvalidPubkey;
     if (options.articles.len == 0 or options.relays.len == 0) return error.InvalidNostrConfig;
 
+    var retained_sources = pipeline.RetainedSources.init(gpa);
+    defer retained_sources.deinit();
     var result = Result{ .allocator = gpa, .compile = try pipeline.compile(io, gpa, .{
         .content_root = options.content_root,
         .quiet = options.quiet,
         .input_format = options.input_format,
         .timings = options.timings,
+        .retained_sources = &retained_sources,
     }) };
     errdefer result.deinit();
     if (!result.compile.ok) return result;
+    const preloaded_sources = retained_sources.slice();
+    std.debug.assert(preloaded_sources.len == result.compile.pages.items.len);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -169,7 +174,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, options: Options) !Result {
             try reject(gpa, &result, .ENOSTRELIGIBILITY, entity_id, node.source_path, defect.name(), defect.remediation());
             continue;
         }
-        const intention = buildIntention(io, gpa, arena, content_dir, &result, options, pages, &assets, index) catch |err| switch (err) {
+        const intention = buildIntention(io, gpa, arena, content_dir, &result, options, pages, preloaded_sources[index], &assets, index) catch |err| switch (err) {
             error.Rejected => continue,
             else => return err,
         };
@@ -224,13 +229,13 @@ fn buildIntention(
     result: *Result,
     options: Options,
     pages: []const graph.Node,
+    source: []const u8,
     assets: *const content_asset.SiteAssetInventory,
     index: usize,
 ) !Intention {
     const node = pages[index];
     const base_url = options.location.base_url;
 
-    const source = try readSource(io, content_dir, node.source_path, arena);
     const parsed = parser.parse(source);
     if (parsed.diagnostic != null) {
         // The corpus already validated, so a parse failure here means the file
@@ -340,13 +345,6 @@ fn buildIntention(
     nostr.digestHex(with_assets, &out.content_digest);
     try nostr.intentionDigestHex(arena, built, with_assets, &out.intention_digest);
     return out;
-}
-
-fn readSource(io: Io, dir: Io.Dir, path: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var file = try dir.openFile(io, path, .{});
-    defer file.close(io);
-    var reader = file.reader(io, &.{});
-    return try reader.interface.allocRemaining(allocator, .unlimited);
 }
 
 /// Record a rejection as an ordinary error-severity diagnostic, so it prints
@@ -709,4 +707,31 @@ test "plan: a bad pubkey or an empty selection is refused before any compile" {
         .articles = &articles,
         .relays = &relays,
     }));
+}
+
+test "plan: reuses compile sources with page_reads == N" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var location = try github_pages.parse(
+        gpa,
+        "https://example.github.io/docs",
+        "https://example.github.io",
+        "/docs",
+    );
+    defer location.deinit(gpa);
+    const articles = [_][]const u8{ "articles/first", "articles/second" };
+    const relays = [_][]const u8{"wss://relay.example.com"};
+    var rec = timings.Recorder.init(io);
+    var result = try run(io, gpa, .{
+        .content_root = fixture_root ++ "/content",
+        .quiet = true,
+        .location = &location,
+        .pubkey = rep("a", 64),
+        .articles = &articles,
+        .relays = &relays,
+        .timings = &rec,
+    });
+    defer result.deinit();
+    try testing.expect(result.ok());
+    try testing.expectEqual(@as(u64, result.compile.pages.items.len), rec.counters[@backingInt(timings.Counter.page_reads)]);
 }

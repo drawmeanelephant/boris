@@ -37,7 +37,6 @@ const diag = @import("diag.zig");
 const graph_mod = @import("graph.zig");
 const identity = @import("identity.zig");
 const target_mod = @import("target.zig");
-const source_io = @import("source_io.zig");
 const timings = @import("timings.zig");
 const pipeline = @import("pipeline.zig");
 const rag_emit = @import("rag_emit.zig");
@@ -559,11 +558,11 @@ fn packWorkingInstances(
 }
 
 fn gatherWorkingItems(
-    io: Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     opts: RagOptions,
     selected_pages: []const graph_mod.Node,
+    retained_sources: []const []const u8,
 ) ![]WorkingItem {
     // Working mode carries the selected site documents and the required site
     // graph closure only. The `docs/rag/system` corpus belongs to the explicit
@@ -572,11 +571,9 @@ fn gatherWorkingItems(
     var items: std.ArrayList(WorkingItem) = .empty;
     errdefer items.deinit(gpa);
 
-    const cwd = Io.Dir.cwd();
-    var content_dir = try cwd.openDir(io, opts.content_root, .{});
-    defer content_dir.close(io);
     for (selected_pages) |p| {
-        const source = try source_io.readPageAlloc(io, content_dir, p.source_path, arena);
+        std.debug.assert(p.index < retained_sources.len);
+        const source = retained_sources[p.index];
         const doc = try adaptedDoc(arena, opts.input_format, source, p.body_offset);
         const rag_id = try std.fmt.allocPrint(arena, "content/{s}", .{p.id});
         try items.append(gpa, .{
@@ -599,10 +596,11 @@ fn exportWorking(
     out_dir: Io.Dir,
     opts: RagOptions,
     selected_pages: []const graph_mod.Node,
+    retained_sources: []const []const u8,
     stats: *RagStats,
 ) !void {
     const cap = opts.split_size orelse default_pack_target;
-    const items = try gatherWorkingItems(io, gpa, arena, opts, selected_pages);
+    const items = try gatherWorkingItems(gpa, arena, opts, selected_pages, retained_sources);
     defer gpa.free(items);
 
     const instances = try buildWorkingInstances(gpa, cap, items);
@@ -757,11 +755,10 @@ fn exportComplete(
     out_dir: Io.Dir,
     opts: RagOptions,
     selected_pages: []const graph_mod.Node,
+    retained_sources: []const []const u8,
     catalog: *std.ArrayList(CatalogEntry),
     stats: *RagStats,
 ) !void {
-    const cwd = Io.Dir.cwd();
-
     // system/** — verbatim seeds
     const seeds = try collectSystemDocs(io, gpa, arena, opts);
     defer gpa.free(seeds);
@@ -782,10 +779,9 @@ fn exportComplete(
     stats.system_docs = seeds.len;
 
     // content/pages/** — verbatim authoring documents
-    var content_dir = try cwd.openDir(io, opts.content_root, .{});
-    defer content_dir.close(io);
     for (selected_pages) |p| {
-        const source = try source_io.readPageAlloc(io, content_dir, p.source_path, arena);
+        std.debug.assert(p.index < retained_sources.len);
+        const source = retained_sources[p.index];
         const doc = try adaptedDoc(arena, opts.input_format, source, p.body_offset);
         const rag_path = try identity.ragPagePath(arena, p.id);
         const rag_id = try std.fmt.allocPrint(arena, "content/{s}", .{p.id});
@@ -1014,12 +1010,16 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RagOptions) !RagResult {
         .stats = .{},
     };
 
+    var retained_sources = pipeline.RetainedSources.init(gpa);
+    defer retained_sources.deinit();
+
     // Shared scan → parse → PageDb nodes → graph.validate → freeze.
     result.compile = try pipeline.compile(io, gpa, .{
         .content_root = opts.content_root,
         .quiet = opts.quiet,
         .input_format = opts.input_format,
         .timings = opts.timings,
+        .retained_sources = &retained_sources,
     });
     errdefer {
         result.compile.deinit();
@@ -1031,6 +1031,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RagOptions) !RagResult {
         log(opts, "boris: RAG export aborted (content validation failed)\n", .{});
         return result;
     }
+    std.debug.assert(retained_sources.slice().len == result.compile.pages.items.len);
 
     var counts: export_scope.SelectionCounts = .{};
     const selected_pages = try export_scope.selectPages(result.arena.allocator(), result.compile.pages.items, opts.scope, &counts);
@@ -1065,13 +1066,13 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RagOptions) !RagResult {
         defer stage_dir.close(io);
 
         if (opts.complete) {
-            try exportComplete(io, gpa, retain, stage_dir, opts, selected_pages, &catalog, &stats);
+            try exportComplete(io, gpa, retain, stage_dir, opts, selected_pages, retained_sources.slice(), &catalog, &stats);
             // catalog_meta.json is part of the complete-corpus catalog surface
             // only; working mode records format/schema/version in manifest.json
             // and does not emit a redundant sidecar.
             try exportCatalogMeta(io, gpa, stage_dir, opts.vcs_revision);
         } else {
-            try exportWorking(io, gpa, retain, stage_dir, opts, selected_pages, &stats);
+            try exportWorking(io, gpa, retain, stage_dir, opts, selected_pages, retained_sources.slice(), &stats);
         }
     }
 
@@ -1989,4 +1990,100 @@ test "rag export against fixtures/content/valid (working + complete)" {
         const found = std.mem.indexOfPos(u8, relations, prior, edge) orelse return error.TestExpectedEqual;
         prior = found + edge.len;
     }
+}
+
+test "rag export reuses compile sources with page_reads == N across working, scoped, complete, and id overrides" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/rag-reads", .{tmp.sub_path});
+    defer gpa.free(base);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{base});
+    defer gpa.free(content);
+    const working_out = try std.fmt.allocPrint(gpa, "{s}/working", .{base});
+    defer gpa.free(working_out);
+    const scoped_out = try std.fmt.allocPrint(gpa, "{s}/scoped", .{base});
+    defer gpa.free(scoped_out);
+    const complete_out = try std.fmt.allocPrint(gpa, "{s}/complete", .{base});
+    defer gpa.free(complete_out);
+
+    const a_src = "---\nid: z-last\ntitle: Last\n---\n# Last\n\nMarker Z-LAST.\n";
+    const m_src = "---\nid: a-first\ntitle: First\n---\n# First\n\nMarker A-FIRST.\n";
+    const z_src = "---\nid: m-mid\ntitle: Mid\nparent: a-first\n---\n# Mid\n\nMarker M-MID.\n";
+
+    try Io.Dir.cwd().createDirPath(io, content);
+    var content_dir = try Io.Dir.cwd().openDir(io, content, .{});
+    defer content_dir.close(io);
+    try content_dir.writeFile(io, .{ .sub_path = "a.md", .data = a_src });
+    try content_dir.writeFile(io, .{ .sub_path = "m.md", .data = m_src });
+    try content_dir.writeFile(io, .{ .sub_path = "z.md", .data = z_src });
+
+    // 1. Working mode: N reads, each entity receives its own source bytes despite id reordering.
+    var working_rec = timings.Recorder.init(io);
+    var working = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = working_out,
+        .quiet = true,
+        .timings = &working_rec,
+    });
+    defer working.deinit();
+    try std.testing.expect(working.ok());
+    try std.testing.expectEqual(@as(u64, 3), working_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    const pack = try readRel(io, gpa, working_out, "working-1.md");
+    defer gpa.free(pack);
+    const pos_a = std.mem.indexOf(u8, pack, "Marker A-FIRST.").?;
+    const pos_m = std.mem.indexOf(u8, pack, "Marker M-MID.").?;
+    const pos_z = std.mem.indexOf(u8, pack, "Marker Z-LAST.").?;
+    try std.testing.expect(pos_a < pos_m and pos_m < pos_z);
+    const manifest = try readRel(io, gpa, working_out, "manifest.json");
+    defer gpa.free(manifest);
+    const a_first_hash = cache.hexDigest(cache.hashBytes(m_src));
+    const m_mid_hash = cache.hexDigest(cache.hashBytes(z_src));
+    const z_last_hash = cache.hexDigest(cache.hashBytes(a_src));
+    try std.testing.expect(std.mem.indexOf(u8, manifest, &a_first_hash) != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, &m_mid_hash) != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, &z_last_hash) != null);
+
+    // 2. Scoped working mode: compile reads all 3 pages once, projection reads 0 more.
+    var scoped_rec = timings.Recorder.init(io);
+    var scoped = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = scoped_out,
+        .scope = "m-mid",
+        .quiet = true,
+        .timings = &scoped_rec,
+    });
+    defer scoped.deinit();
+    try std.testing.expect(scoped.ok());
+    try std.testing.expectEqual(@as(u64, 3), scoped_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    const scoped_pack = try readRel(io, gpa, scoped_out, "working-1.md");
+    defer gpa.free(scoped_pack);
+    try std.testing.expect(std.mem.indexOf(u8, scoped_pack, "Marker A-FIRST.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scoped_pack, "Marker M-MID.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scoped_pack, "Marker Z-LAST.") == null);
+
+    // 3. Complete mode: N reads, each mirrored page matches its exact raw source.
+    var complete_rec = timings.Recorder.init(io);
+    var complete = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = complete_out,
+        .complete = true,
+        .quiet = true,
+        .timings = &complete_rec,
+    });
+    defer complete.deinit();
+    try std.testing.expect(complete.ok());
+    try std.testing.expectEqual(@as(u64, 3), complete_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    const got_first = try readRel(io, gpa, complete_out, "content/pages/a-first.md");
+    defer gpa.free(got_first);
+    try std.testing.expectEqualStrings(m_src, got_first);
+    const got_mid = try readRel(io, gpa, complete_out, "content/pages/m-mid.md");
+    defer gpa.free(got_mid);
+    try std.testing.expectEqualStrings(z_src, got_mid);
+    const got_last = try readRel(io, gpa, complete_out, "content/pages/z-last.md");
+    defer gpa.free(got_last);
+    try std.testing.expectEqualStrings(a_src, got_last);
 }

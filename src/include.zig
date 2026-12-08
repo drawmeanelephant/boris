@@ -233,19 +233,31 @@ test "inlineCodeSpanEnd requires a matching backtick run" {
     try std.testing.expect(inlineCodeSpanEnd("`unclosed``", 0) == null);
 }
 
+pub const SourceBody = struct {
+    body: []const u8,
+    line_base: u32,
+};
+
+/// Body slice and matching `FailInfo.line_base` for `source` in one parse, so
+/// both always agree about where the body starts.
+pub fn bodyAndLineBase(source: []const u8) SourceBody {
+    const parsed = parser.parse(source);
+    if (parsed.diagnostic != null) return .{ .body = source, .line_base = 0 };
+    return .{
+        .body = parsed.doc.body,
+        .line_base = frontmatterLineBase(source, parsed.doc.body_offset),
+    };
+}
+
 /// `FailInfo.line_base` for a body obtained via `bodyOfSource`, so the two
 /// always agree about where the body starts.
 pub fn lineBaseOfSource(source: []const u8) u32 {
-    const parsed = parser.parse(source);
-    if (parsed.diagnostic != null) return 0;
-    return frontmatterLineBase(source, parsed.doc.body_offset);
+    return bodyAndLineBase(source).line_base;
 }
 
 /// Body of a file: if frontmatter parses cleanly, return body slice; else whole source.
 pub fn bodyOfSource(source: []const u8) []const u8 {
-    const parsed = parser.parse(source);
-    if (parsed.diagnostic != null) return source;
-    return parsed.doc.body;
+    return bodyAndLineBase(source).body;
 }
 
 /// Read one validated content-root-relative include source using the same

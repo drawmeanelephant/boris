@@ -947,3 +947,92 @@ test "#1113: missing default fallback layout names the --html-layout escape hatc
         try std.testing.expect(std.mem.indexOf(u8, d.remediation, "--html-layout") == null);
     }
 }
+
+test "--timings page_reads stays N across multi-target publish and validateHtmlSiteMulti" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-multi-reads", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/a.html", "<html><body class=\"a\">{{content}}</body></html>");
+    try writeTreeFile(io, work, "layouts/b.html", "<html><body class=\"b\">{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared fragment.\n");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\# Home
+        \\
+        \\{{include includes/shared.md}}
+        \\See [Guide](guides/note.md) and [[guides/note#section]].
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/note.md",
+        \\---
+        \\title: Note
+        \\parent: index
+        \\---
+        \\# Note
+        \\
+        \\## Section
+        \\
+        \\Detail text.
+        \\
+    );
+    try writeTreeFile(io, work, "content/about.md",
+        \\---
+        \\title: About
+        \\---
+        \\# About
+        \\
+    );
+
+    const content_path = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content_path);
+    const layout_a = try std.fmt.allocPrint(gpa, "{s}/layouts/a.html", .{work});
+    defer gpa.free(layout_a);
+    const layout_b = try std.fmt.allocPrint(gpa, "{s}/layouts/b.html", .{work});
+    defer gpa.free(layout_b);
+    const dist_a = try std.fmt.allocPrint(gpa, "{s}/dist-a", .{work});
+    defer gpa.free(dist_a);
+    const dist_b = try std.fmt.allocPrint(gpa, "{s}/dist-b", .{work});
+    defer gpa.free(dist_b);
+    const val_a = try std.fmt.allocPrint(gpa, "{s}/val-a", .{work});
+    defer gpa.free(val_a);
+    const val_b = try std.fmt.allocPrint(gpa, "{s}/val-b", .{work});
+    defer gpa.free(val_b);
+
+    const targets = [_]target_mod.TargetSpec{
+        .{ .name = "a", .output_dir = dist_a, .layout_path = layout_a },
+        .{ .name = "b", .output_dir = dist_b, .layout_path = layout_b },
+    };
+    var pub_rec = timings.Recorder.init(io);
+    const stats = try compileHtmlSiteMulti(io, gpa, &targets, .{
+        .content_root = content_path,
+        .layout_path = layout_a,
+        .quiet = true,
+        .timings = &pub_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 6), stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 3), pub_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(u64, 1), pub_rec.counters[@backingInt(timings.Counter.include_reads)]);
+
+    const val_targets = [_]target_mod.TargetSpec{
+        .{ .name = "a", .output_dir = val_a, .layout_path = layout_a },
+        .{ .name = "b", .output_dir = val_b, .layout_path = layout_b },
+    };
+    var val_rec = timings.Recorder.init(io);
+    try validateHtmlSiteMulti(io, gpa, &val_targets, .{
+        .content_root = content_path,
+        .layout_path = layout_a,
+        .quiet = true,
+        .timings = &val_rec,
+    });
+    try std.testing.expectEqual(@as(u64, 3), val_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_a, .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_b, .{}));
+}
