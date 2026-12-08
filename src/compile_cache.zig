@@ -43,6 +43,114 @@ pub const ParsedCacheManifest = struct {
     entries: []ParsedCacheEntry,
 };
 
+/// Manifest-order freshness index over parsed cache entries, keyed by
+/// `(fingerprint, entity_id, output_path)`.
+///
+/// Lifetime: borrows `entries` and every key string slice from the backing
+/// `ParsedCacheManifest`; callers must keep that manifest alive until `deinit`.
+pub const FreshnessIndex = struct {
+    const Key = struct {
+        fingerprint: []const u8,
+        entity_id: []const u8,
+        output_path: []const u8,
+    };
+
+    const KeyContext = struct {
+        fn updateFramed(h: *std.hash.Wyhash, bytes: []const u8) void {
+            var len_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+            h.update(&len_buf);
+            h.update(bytes);
+        }
+
+        pub fn hash(_: KeyContext, key: Key) u64 {
+            var h = std.hash.Wyhash.init(0);
+            updateFramed(&h, key.fingerprint);
+            updateFramed(&h, key.entity_id);
+            updateFramed(&h, key.output_path);
+            return h.final();
+        }
+
+        pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+            return std.mem.eql(u8, a.fingerprint, b.fingerprint) and
+                std.mem.eql(u8, a.entity_id, b.entity_id) and
+                std.mem.eql(u8, a.output_path, b.output_path);
+        }
+    };
+
+    const Chain = struct {
+        head: usize,
+        tail: usize,
+    };
+
+    entries: []const ParsedCacheEntry,
+    chains: std.HashMapUnmanaged(Key, Chain, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    next: []?usize = &.{},
+
+    pub fn init(gpa: std.mem.Allocator, entries: []const ParsedCacheEntry) !FreshnessIndex {
+        var self: FreshnessIndex = .{ .entries = entries };
+        if (entries.len == 0) return self;
+
+        const cap = std.math.cast(u32, entries.len) orelse return error.OutOfMemory;
+        const next = try gpa.alloc(?usize, entries.len);
+        errdefer gpa.free(next);
+        @memset(next, null);
+
+        var chains: std.HashMapUnmanaged(Key, Chain, KeyContext, std.hash_map.default_max_load_percentage) = .empty;
+        errdefer chains.deinit(gpa);
+        try chains.ensureTotalCapacity(gpa, cap);
+
+        for (entries, 0..) |entry, i| {
+            const gop = chains.getOrPutAssumeCapacity(.{
+                .fingerprint = entry.fingerprint,
+                .entity_id = entry.entity_id,
+                .output_path = entry.output_path,
+            });
+            if (gop.found_existing) {
+                next[gop.value_ptr.tail] = i;
+                gop.value_ptr.tail = i;
+            } else {
+                gop.value_ptr.* = .{ .head = i, .tail = i };
+            }
+        }
+
+        self.chains = chains;
+        self.next = next;
+        return self;
+    }
+
+    pub fn deinit(self: *FreshnessIndex, gpa: std.mem.Allocator) void {
+        self.chains.deinit(gpa);
+        if (self.next.len > 0) gpa.free(self.next);
+        self.* = undefined;
+    }
+
+    pub const ChainIterator = struct {
+        index: *const FreshnessIndex,
+        current: ?usize,
+
+        pub fn nextEntry(self: *ChainIterator) ?ParsedCacheEntry {
+            const i = self.current orelse return null;
+            self.current = self.index.next[i];
+            return self.index.entries[i];
+        }
+    };
+
+    pub fn matchChain(
+        self: *const FreshnessIndex,
+        fingerprint: []const u8,
+        entity_id: []const u8,
+        output_path: []const u8,
+    ) ChainIterator {
+        const chain = self.chains.get(.{
+            .fingerprint = fingerprint,
+            .entity_id = entity_id,
+            .output_path = output_path,
+        }) orelse return .{ .index = self, .current = null };
+        return .{ .index = self, .current = chain.head };
+    }
+};
+
 fn compareStrings(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
@@ -225,4 +333,157 @@ pub fn stageSitemapOwnership(
     try writer.interface.writeAll("\n");
     try writer.interface.flush();
     try atomic.replace(io);
+}
+
+test "FreshnessIndex preserves manifest order across interleaved duplicate keys" {
+    const gpa = std.testing.allocator;
+
+    var empty_idx = try FreshnessIndex.init(gpa, &.{});
+    defer empty_idx.deinit(gpa);
+    var empty_it = empty_idx.matchChain("fp-a", "alpha", "alpha.html");
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), empty_it.nextEntry());
+
+    const entries = [_]ParsedCacheEntry{
+        .{ .entity_id = "alpha", .fingerprint = "fp-a", .output_path = "alpha.html", .output_digest = "a0" },
+        .{ .entity_id = "beta", .fingerprint = "fp-b", .output_path = "beta.html", .output_digest = "b0" },
+        .{ .entity_id = "alpha", .fingerprint = "fp-a", .output_path = "alpha.html", .output_digest = "a1" },
+        .{ .entity_id = "alpha", .fingerprint = "fp-other", .output_path = "alpha.html", .output_digest = "fp-diff" },
+        .{ .entity_id = "beta", .fingerprint = "fp-b", .output_path = "beta.html", .output_digest = "b1" },
+        .{ .entity_id = "alpha", .fingerprint = "fp-a", .output_path = "other.html", .output_digest = "path-diff" },
+        .{ .entity_id = "alpha", .fingerprint = "fp-a", .output_path = "alpha.html", .output_digest = "a2" },
+        .{ .entity_id = "other", .fingerprint = "fp-a", .output_path = "alpha.html", .output_digest = "id-diff" },
+    };
+
+    var idx = try FreshnessIndex.init(gpa, &entries);
+    defer idx.deinit(gpa);
+
+    var it_a = idx.matchChain("fp-a", "alpha", "alpha.html");
+    try std.testing.expectEqualStrings("a0", it_a.nextEntry().?.output_digest);
+    try std.testing.expectEqualStrings("a1", it_a.nextEntry().?.output_digest);
+    try std.testing.expectEqualStrings("a2", it_a.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_a.nextEntry());
+
+    var it_b = idx.matchChain("fp-b", "beta", "beta.html");
+    try std.testing.expectEqualStrings("b0", it_b.nextEntry().?.output_digest);
+    try std.testing.expectEqualStrings("b1", it_b.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_b.nextEntry());
+
+    var it_fp = idx.matchChain("fp-other", "alpha", "alpha.html");
+    try std.testing.expectEqualStrings("fp-diff", it_fp.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_fp.nextEntry());
+
+    var it_path = idx.matchChain("fp-a", "alpha", "other.html");
+    try std.testing.expectEqualStrings("path-diff", it_path.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_path.nextEntry());
+
+    var it_id = idx.matchChain("fp-a", "other", "alpha.html");
+    try std.testing.expectEqualStrings("id-diff", it_id.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_id.nextEntry());
+
+    var it_miss = idx.matchChain("missing", "alpha", "alpha.html");
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_miss.nextEntry());
+}
+
+test "FreshnessIndex.KeyContext.hash separates boundary-shifted NUL keys and preserves chains" {
+    const gpa = std.testing.allocator;
+    const ctx: FreshnessIndex.KeyContext = .{};
+
+    // Boundary-shifted keys that share the exact same NUL-delimited byte stream
+    // (`a\0b\0c\0d`, `fp\0\0id\0out`, `\0\0\0`) must hash to distinct values.
+    const k1: FreshnessIndex.Key = .{ .fingerprint = "a", .entity_id = "b\x00c", .output_path = "d" };
+    const k2: FreshnessIndex.Key = .{ .fingerprint = "a\x00b", .entity_id = "c", .output_path = "d" };
+    const k3: FreshnessIndex.Key = .{ .fingerprint = "a", .entity_id = "b", .output_path = "c\x00d" };
+    try std.testing.expect(ctx.hash(k1) != ctx.hash(k2));
+    try std.testing.expect(ctx.hash(k1) != ctx.hash(k3));
+    try std.testing.expect(ctx.hash(k2) != ctx.hash(k3));
+
+    // Collision-cluster regression: all C(32, 2) = 496 distinct splits of a
+    // 32-byte NUL buffer share the exact same NUL-delimited concatenation.
+    // Fixed-width length framing must avoid collapsing them into one bucket.
+    const nul_buf: [32]u8 = @splat(0);
+    const split_count: usize = (nul_buf.len * (nul_buf.len - 1)) / 2;
+
+    var entries: std.ArrayList(ParsedCacheEntry) = .empty;
+    defer entries.deinit(gpa);
+    var digests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (digests.items) |d| gpa.free(d);
+        digests.deinit(gpa);
+    }
+    var seen_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen_hashes.deinit(gpa);
+    try seen_hashes.ensureTotalCapacity(gpa, split_count);
+
+    for (0..nul_buf.len) |i| {
+        for (i + 1..nul_buf.len) |j| {
+            const fp = nul_buf[0..i];
+            const id = nul_buf[i + 1 .. j];
+            const out = nul_buf[j + 1 ..];
+            try seen_hashes.put(gpa, ctx.hash(.{
+                .fingerprint = fp,
+                .entity_id = id,
+                .output_path = out,
+            }), {});
+            const tag = try std.fmt.allocPrint(gpa, "first-{d}-{d}", .{ i, j });
+            try digests.append(gpa, tag);
+            try entries.append(gpa, .{
+                .fingerprint = fp,
+                .entity_id = id,
+                .output_path = out,
+                .output_digest = tag,
+            });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, split_count), seen_hashes.count());
+
+    // Append duplicate entries for boundary-shifted keys to verify chain order
+    // stays isolated and in manifest order.
+    const dup_i: usize = 3;
+    const dup_j: usize = 17;
+    try entries.append(gpa, .{
+        .fingerprint = nul_buf[0..dup_i],
+        .entity_id = nul_buf[dup_i + 1 .. dup_j],
+        .output_path = nul_buf[dup_j + 1 ..],
+        .output_digest = "second-3-17",
+    });
+    try entries.append(gpa, .{
+        .fingerprint = k1.fingerprint,
+        .entity_id = k1.entity_id,
+        .output_path = k1.output_path,
+        .output_digest = "k1-first",
+    });
+    try entries.append(gpa, .{
+        .fingerprint = k2.fingerprint,
+        .entity_id = k2.entity_id,
+        .output_path = k2.output_path,
+        .output_digest = "k2-only",
+    });
+    try entries.append(gpa, .{
+        .fingerprint = k1.fingerprint,
+        .entity_id = k1.entity_id,
+        .output_path = k1.output_path,
+        .output_digest = "k1-second",
+    });
+
+    var idx = try FreshnessIndex.init(gpa, entries.items);
+    defer idx.deinit(gpa);
+
+    var it_dup = idx.matchChain(nul_buf[0..dup_i], nul_buf[dup_i + 1 .. dup_j], nul_buf[dup_j + 1 ..]);
+    try std.testing.expectEqualStrings("first-3-17", it_dup.nextEntry().?.output_digest);
+    try std.testing.expectEqualStrings("second-3-17", it_dup.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_dup.nextEntry());
+
+    // Neighboring boundary-shifted key must not observe dup's chain.
+    var it_neighbor = idx.matchChain(nul_buf[0 .. dup_i + 1], nul_buf[dup_i + 2 .. dup_j], nul_buf[dup_j + 1 ..]);
+    try std.testing.expectEqualStrings("first-4-17", it_neighbor.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_neighbor.nextEntry());
+
+    var it_k1 = idx.matchChain(k1.fingerprint, k1.entity_id, k1.output_path);
+    try std.testing.expectEqualStrings("k1-first", it_k1.nextEntry().?.output_digest);
+    try std.testing.expectEqualStrings("k1-second", it_k1.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_k1.nextEntry());
+
+    var it_k2 = idx.matchChain(k2.fingerprint, k2.entity_id, k2.output_path);
+    try std.testing.expectEqualStrings("k2-only", it_k2.nextEntry().?.output_digest);
+    try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_k2.nextEntry());
 }
