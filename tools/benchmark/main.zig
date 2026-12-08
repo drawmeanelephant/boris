@@ -2,7 +2,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
-const cwd = Io.Dir.cwd();
+const exe_suffix = if (builtin.os.tag == .windows) ".exe" else "";
+fn cwd() Io.Dir {
+    return Io.Dir.cwd();
+}
 const Sample = struct {
     pages: usize,
     iteration: usize,
@@ -19,7 +22,7 @@ const Runner = struct {
     a: std.mem.Allocator,
     io: Io,
     options: Options,
-    boris_path: []const u8 = "./zig-out/bin/boris",
+    boris_path: []const u8 = "./zig-out/bin/boris" ++ exe_suffix,
     samples: std.ArrayList(Sample) = .empty,
 
     fn fmt(r: *Runner, comptime f: []const u8, args: anytype) ![]const u8 {
@@ -29,10 +32,10 @@ const Runner = struct {
         return r.fmt("{s}/{s}", .{ base, name });
     }
     fn read(r: *Runner, p: []const u8) ![]const u8 {
-        return cwd.readFileAlloc(r.io, p, r.a, .limited(64 * 1024 * 1024));
+        return cwd().readFileAlloc(r.io, p, r.a, .limited(64 * 1024 * 1024));
     }
     fn write(r: *Runner, p: []const u8, data: []const u8) !void {
-        try cwd.writeFile(r.io, .{ .sub_path = p, .data = data });
+        try cwd().writeFile(r.io, .{ .sub_path = p, .data = data });
     }
     fn json(r: *Runner, p: []const u8, value: anytype) !void {
         const text = try std.json.Stringify.valueAlloc(r.a, value, .{ .whitespace = .indent_2 });
@@ -50,8 +53,8 @@ const Runner = struct {
         return r.a.dupe(u8, std.mem.trim(u8, result.stdout, " \r\n\t"));
     }
     fn generate(r: *Runner, base: []const u8, pages: usize) !void {
-        try cwd.createDirPath(r.io, try r.path(base, "content/includes"));
-        try cwd.createDirPath(r.io, try r.path(base, "layouts"));
+        try cwd().createDirPath(r.io, try r.path(base, "content/includes"));
+        try cwd().createDirPath(r.io, try r.path(base, "layouts"));
         try r.write(try r.path(base, "layouts/main.html"), "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{title}}</title></head><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>\n");
         try r.write(try r.path(base, "content/includes/shared.md"), "Shared field note: measure the complete publication, including validation and assembly.\n");
         for (0..pages) |i| try r.page(base, i, pages, "baseline");
@@ -90,7 +93,7 @@ const Runner = struct {
             \\
         , .{ i, i, parent, i, (i + 1) % pages, pages, marker });
         try r.write(try r.fmt("{s}/content/page-{d}.md.tmp", .{ base, i }), text);
-        try cwd.rename(try r.fmt("{s}/content/page-{d}.md.tmp", .{ base, i }), cwd, try r.fmt("{s}/content/page-{d}.md", .{ base, i }), r.io);
+        try cwd().rename(try r.fmt("{s}/content/page-{d}.md.tmp", .{ base, i }), cwd(), try r.fmt("{s}/content/page-{d}.md", .{ base, i }), r.io);
     }
     fn argv(r: *Runner, base: []const u8, incremental: bool, is_watch: bool) ![][]const u8 {
         var args: std.ArrayList([]const u8) = .empty;
@@ -100,7 +103,7 @@ const Runner = struct {
         return args.toOwnedSlice(r.a);
     }
     fn build(r: *Runner, base: []const u8, pages: usize, iteration: usize, scenario: []const u8, incremental: bool) !void {
-        const log = try cwd.createFile(r.io, try r.fmt("{s}/{s}-{d}.log", .{ base, scenario, iteration }), .{});
+        const log = try cwd().createFile(r.io, try r.fmt("{s}/{s}-{d}.log", .{ base, scenario, iteration }), .{});
         defer log.close(r.io);
         const args = try r.argv(base, incremental, false);
         const start = Io.Clock.awake.now(r.io);
@@ -114,7 +117,7 @@ const Runner = struct {
         try r.checkOutput(base, pages);
     }
     fn checkOutput(r: *Runner, base: []const u8, pages: usize) !void {
-        var dir = try cwd.openDir(r.io, try r.path(base, "dist"), .{ .iterate = true });
+        var dir = try cwd().openDir(r.io, try r.path(base, "dist"), .{ .iterate = true });
         defer dir.close(r.io);
         var it = dir.iterate();
         var count: usize = 0;
@@ -163,9 +166,9 @@ const Runner = struct {
         return error.WatchTimeout;
     }
     fn watch(r: *Runner, base: []const u8, pages: usize) !void {
-        try cwd.createDirPath(r.io, try r.path(base, ".boris-cache"));
+        try cwd().createDirPath(r.io, try r.path(base, ".boris-cache"));
         const log_path = try r.path(base, ".boris-cache/watch.ndjson");
-        const log = try cwd.createFile(r.io, log_path, .{});
+        const log = try cwd().createFile(r.io, log_path, .{});
         defer log.close(r.io);
         var child = try std.process.spawn(r.io, .{ .argv = try r.argv(base, false, true), .stdin = .ignore, .stdout = .ignore, .stderr = .{ .file = log } });
         defer child.kill(r.io);
@@ -205,17 +208,72 @@ const Runner = struct {
         hash.update(try r.read(try r.path(base, "layouts/main.html")));
         return r.fmt("{x}", .{hash.finalResult()});
     }
+    fn powerShell(r: *Runner, script: []const u8) ![]const u8 {
+        return r.command(&.{ "powershell.exe", "-NoProfile", "-Command", script });
+    }
+    fn recordedAtUtc(r: *Runner) ![]const u8 {
+        if (builtin.os.tag == .windows) return r.powerShell("[DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')");
+        return r.command(&.{ "date", "-u", "+%Y-%m-%dT%H:%M:%SZ" });
+    }
+    fn osDescription(r: *Runner) ![]const u8 {
+        if (builtin.os.tag == .windows) return r.powerShell("[System.Environment]::OSVersion.VersionString + '; arch=' + $env:PROCESSOR_ARCHITECTURE");
+        return r.command(&.{ "uname", "-a" });
+    }
+    fn cpuDescription(r: *Runner) ![]const u8 {
+        if (builtin.os.tag == .macos) return r.command(&.{ "sysctl", "-n", "machdep.cpu.brand_string" });
+        if (builtin.os.tag == .windows) return r.powerShell("(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)");
+        return r.read("/proc/cpuinfo");
+    }
+    fn ramDescription(r: *Runner) ![]const u8 {
+        if (builtin.os.tag == .macos) return r.command(&.{ "sysctl", "-n", "hw.memsize" });
+        if (builtin.os.tag == .windows) return r.powerShell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory");
+        return r.read("/proc/meminfo");
+    }
+    fn windowsLoadDescription(r: *Runner) ![]const u8 {
+        const uptime = try r.powerShell("$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; 'uptime_seconds=' + [math]::Round($u.TotalSeconds,0)");
+        const counters_script =
+            \\$ErrorActionPreference = 'Stop'
+            \\# Resolve stable counter IDs through the active locale instead of embedding English names.
+            \\$entries = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\CurrentLanguage').Counter
+            \\function Get-LocalizedCounterName($id) {
+            \\  for ($i = 0; ($i + 1) -lt $entries.Count; $i += 2) {
+            \\    if ([int]$entries[$i] -eq $id) { return $entries[$i + 1] }
+            \\  }
+            \\  throw "performance counter id $id not found"
+            \\}
+            \\$processor = Get-LocalizedCounterName 238
+            \\$cpu_name = Get-LocalizedCounterName 6
+            \\$system = Get-LocalizedCounterName 2
+            \\$queue_name = Get-LocalizedCounterName 44
+            \\$cpu_path = '\{0}(_Total)\{1}' -f $processor, $cpu_name
+            \\$queue_path = '\{0}\{1}' -f $system, $queue_name
+            \\$cpu = (Get-Counter $cpu_path).CounterSamples[0].CookedValue
+            \\$queue = (Get-Counter $queue_path).CounterSamples[0].CookedValue
+            \\'cpu_percent=' + $cpu.ToString('0.00', [cultureinfo]::InvariantCulture) + '; processor_queue_length=' + $queue.ToString('0.00', [cultureinfo]::InvariantCulture)
+        ;
+        const unavailable = try r.fmt("{s}; cpu_percent=unavailable; processor_queue_length=unavailable; load_error=performance_counter_capture_failed", .{uptime});
+        const counters = r.powerShell(counters_script) catch |err| switch (err) {
+            error.CommandFailed => return unavailable,
+            else => return err,
+        };
+        if (counters.len == 0) return unavailable;
+        return r.fmt("{s}; {s}", .{ uptime, counters });
+    }
+    fn loadDescription(r: *Runner) ![]const u8 {
+        if (builtin.os.tag == .windows) return r.windowsLoadDescription();
+        return r.command(&.{"uptime"});
+    }
     fn run(r: *Runner) !void {
         // Exclusive creation: never overwrite an earlier report or another run.
-        try cwd.createDir(r.io, r.options.out, .default_dir);
+        try cwd().createDir(r.io, r.options.out, .default_dir);
         try r.write(try r.path(r.options.out, "INCOMPLETE"), "Run has not completed. Logs are retained on failure.\n");
         const environment = .{
-            .recorded_at_utc = try r.command(&.{ "date", "-u", "+%Y-%m-%dT%H:%M:%SZ" }),
-            .os = try r.command(&.{ "uname", "-a" }),
-            .cpu = if (builtin.os.tag == .macos) try r.command(&.{ "sysctl", "-n", "machdep.cpu.brand_string" }) else try r.read("/proc/cpuinfo"),
-            .ram = if (builtin.os.tag == .macos) try r.command(&.{ "sysctl", "-n", "hw.memsize" }) else try r.read("/proc/meminfo"),
+            .recorded_at_utc = try r.recordedAtUtc(),
+            .os = try r.osDescription(),
+            .cpu = try r.cpuDescription(),
+            .ram = try r.ramDescription(),
             .logical_cpus = try std.Thread.getCpuCount(),
-            .load_before = try r.command(&.{"uptime"}),
+            .load_before = try r.loadDescription(),
             .zig = try r.command(&.{ "zig", "version" }),
             .commit = try r.command(&.{ "git", "rev-parse", "HEAD" }),
             .git_status = try r.command(&.{ "git", "status", "--porcelain" }),
@@ -226,8 +284,8 @@ const Runner = struct {
         try r.write(try r.path(r.options.out, "source.diff"), try r.command(&.{ "git", "diff", "HEAD", "--", ".", ":(exclude)tools/benchmark" }));
         // Build the measured executable ourselves so optimization is evidence, not a label.
         _ = try r.command(&.{ "zig", "build", try r.fmt("-Doptimize={s}", .{r.options.optimize}) });
-        r.boris_path = try r.fmt("./{s}/boris", .{r.options.out});
-        try cwd.copyFile("zig-out/bin/boris", cwd, r.boris_path, r.io, .{ .replace = false });
+        r.boris_path = try r.fmt("./{s}/boris{s}", .{ r.options.out, exe_suffix });
+        try cwd().copyFile(try r.fmt("zig-out/bin/boris{s}", .{exe_suffix}), cwd(), r.boris_path, r.io, .{ .replace = false });
         const version = try r.command(&.{ r.boris_path, "--version" });
         var binary_hash: [32]u8 = undefined;
         const binary = try r.read(r.boris_path);
@@ -243,7 +301,7 @@ const Runner = struct {
             try corpora.append(r.a, .{ .pages = pages, .sha256 = try r.corpusDigest(base, pages) });
             for (0..r.options.runs + r.options.warmup) |iteration| {
                 const dist = try r.path(base, "dist");
-                if (iteration != 0) try cwd.deleteTree(r.io, dist);
+                if (iteration != 0) try cwd().deleteTree(r.io, dist);
                 try r.build(base, pages, iteration, "cold", false);
                 // Seed the incremental manifest outside the timed sample.
                 _ = try r.command(try r.argv(base, true, false));
@@ -265,7 +323,7 @@ const Runner = struct {
                     defer r.a.free(actual);
                     if (!std.mem.eql(u8, expected, actual)) return error.IncrementalDiffersFromClean;
                 }
-                try cwd.deleteTree(r.io, reference);
+                try cwd().deleteTree(r.io, reference);
             }
             try r.watch(base, pages);
         }
@@ -285,8 +343,8 @@ const Runner = struct {
                 try summaries.append(r.a, .{ .pages = pages, .scenario = scenario, .metric = metric, .n = n, .median = median, .min = values.items[0], .max = values.items[n - 1] });
             }
         };
-        try r.json(try r.path(r.options.out, "report.json"), .{ .schema_version = 1, .purpose = "Harness validation; no comparative performance claim", .environment = environment, .boris_version = version, .binary_sha256 = try r.fmt("{x}", .{binary_hash}), .corpus_version = 1, .corpora = corpora.items, .runs = r.options.runs, .warmup = r.options.warmup, .load_after = try r.command(&.{"uptime"}), .samples = r.samples.items, .summaries = summaries.items });
-        try cwd.deleteFile(r.io, try r.path(r.options.out, "INCOMPLETE"));
+        try r.json(try r.path(r.options.out, "report.json"), .{ .schema_version = 1, .purpose = "Harness validation; no comparative performance claim", .environment = environment, .boris_version = version, .binary_sha256 = try r.fmt("{x}", .{binary_hash}), .corpus_version = 1, .corpora = corpora.items, .runs = r.options.runs, .warmup = r.options.warmup, .load_after = try r.loadDescription(), .samples = r.samples.items, .summaries = summaries.items });
+        try cwd().deleteFile(r.io, try r.path(r.options.out, "INCOMPLETE"));
         std.debug.print("benchmark: report at {s}/report.json\n", .{r.options.out});
     }
 };
@@ -320,10 +378,10 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 1 or (args.len == 2 and std.mem.eql(u8, args[1], "--help"))) {
-        std.debug.print("Usage (from repo root): boris-benchmark --out NEW-RELATIVE-DIRECTORY [--runs 10] [--warmup 2] [--jobs 1] [--optimize ReleaseFast] [--pages N]\nRequires Zig, git, curl; Linux/macOS. Default sizes: 50, 500, 2000.\n", .{});
+        std.debug.print("Usage (from repo root): boris-benchmark --out NEW-RELATIVE-DIRECTORY [--runs 10] [--warmup 2] [--jobs 1] [--optimize ReleaseFast] [--pages N]\nRequires Zig, git, curl; Linux/macOS/Windows. Default sizes: 50, 500, 2000.\n", .{});
         return;
     }
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .windows) return error.UnsupportedPlatform;
     var runner: Runner = .{ .a = a, .io = init.io, .options = try options(args) };
     try runner.run();
 }

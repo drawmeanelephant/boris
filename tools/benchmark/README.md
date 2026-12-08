@@ -7,8 +7,9 @@ The cross-generator shootout remains separate work.
 
 ## Run the measurements
 
-Use Linux or macOS with Zig 0.17+, git, curl, and the platform's machine-info
-commands (`uname`, `uptime`, `date`, and `sysctl` on macOS). Run from the repository root.
+Use Linux, macOS, or Windows with Zig 0.17+, git, and curl. Linux and macOS use
+the platform's machine-info commands (`uname`, `uptime`, `date`, and `sysctl` on
+macOS); Windows uses PowerShell for the same environment record. Run from the repository root.
 Close other build jobs and applications that consume CPU before collecting
 numbers for publication. Keep the checkout unchanged throughout the run.
 
@@ -109,5 +110,10 @@ raw data. Before publishing a comparison:
    and spread. Repeat the experiment before drawing a performance conclusion.
 
 The Boris-only report does not establish a speedup, a regression, cross-platform
-identity, or a winner. Windows execution is currently unsupported by this tool;
-that is a tool limitation, not evidence about the Windows compiler.
+identity, or a winner. Windows uses a platform adaptation only for its
+environment record: PowerShell records the clock, OS, CPU, RAM, uptime, total
+processor time, and processor queue length because Windows has no Unix-style
+load average. Performance counter names are resolved through locale-invariant
+IDs; if counter capture still fails, the report records the counters as
+unavailable with an explicit load error instead of aborting. The measured
+compiler operations and output validation are the same across supported platforms.

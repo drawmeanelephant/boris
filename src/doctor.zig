@@ -1370,16 +1370,11 @@ fn readFileNoFollow(
     const basename = if (last_slash) |last| path[last + 1 ..] else path;
     const stat = try current_dir.statFile(io, basename, .{ .follow_symlinks = false });
     if (stat.kind == .sym_link or stat.kind != .file) return error.UnsafeSnapshotPath;
-    var file = try current_dir.openFile(io, basename, .{
+    const file = try current_dir.openFile(io, basename, .{
         .follow_symlinks = false,
         .resolve_beneath = true,
     });
     defer file.close(io);
-    // Windows opens no-follow files asynchronously (OPEN_REPARSE_POINT), but
-    // the returned File still reports nonblocking = false, which sends reads
-    // down the synchronous path that panics on PENDING. Reconcile the flag
-    // with the actual handle mode; positional reads then take the APC path.
-    if (comptime @import("builtin").os.tag == .windows) file.flags.nonblocking = true;
     var reader = file.reader(io, &.{});
     return reader.interface.allocRemaining(gpa, .limited(64 * 1024 * 1024));
 }
