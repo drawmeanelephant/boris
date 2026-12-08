@@ -1535,3 +1535,115 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expectEqual(@as(u64, 37), refresh_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 27), refresh_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 }
+
+test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-v6-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\n\nSee [[guides/target#section-one]].\n");
+    try writeTreeFile(io, work, "content/guides/target.md", "---\ntitle: Target\nparent: index\n---\n\n## Section One\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
+    defer gpa.free(harvest_path);
+
+    // Seed v6 manifest + v2 heading harvest.
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+    });
+    const man_v6 = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_v6);
+    const hh_v2 = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(hh_v2);
+    try std.testing.expect(std.mem.indexOf(u8, man_v6, "boris-cache-v6-content-digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hh_v2, "boris-heading-harvest-v2") != null);
+
+    // Downgrade both cache files to pre-#1231 v5/v1 formats.
+    const man_v5 = try std.mem.replaceOwned(u8, gpa, man_v6, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
+    defer gpa.free(man_v5);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v5 });
+    const hh_v1 = try std.mem.replaceOwned(u8, gpa, hh_v2, compile_heading.HEADING_HARVEST_FORMAT, "boris-heading-harvest-v1");
+    defer gpa.free(hh_v1);
+    try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = hh_v1 });
+
+    // Migration build: reads both legacy cache files (+2 output_reads), skips
+    // stale freshness checks (0), re-renders both pages, rewrites v6/v2, and
+    // reuses unchanged evidence because rendered HTML bytes are identical.
+    var mig_rec = timings.Recorder.init(io);
+    const mig_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &mig_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 2), mig_stats.pages_written);
+    try std.testing.expect(mig_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 2), mig_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), mig_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 6), mig_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 20), mig_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 11), mig_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 6), mig_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    const migrated_man = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(migrated_man);
+    const migrated_hh = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(migrated_hh);
+    try std.testing.expectEqualStrings(man_v6, migrated_man);
+    try std.testing.expectEqualStrings(hh_v2, migrated_hh);
+
+    // Subsequent unchanged rebuild reuses both pages and the v2 heading harvest.
+    var warm_rec = timings.Recorder.init(io);
+    const warm_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &warm_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), warm_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 2), warm_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 4), warm_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 22), warm_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 13), warm_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 4), warm_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expect(warm_rec.counters[@backingInt(timings.Counter.fast_path_hits)] >= 3);
+
+    // Deferred fragment validation failure aborts before render: dirty_pages,
+    // cached_page_skips, and committed_files stay zero.
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\n\nSee [[guides/target#missing]].\n");
+    var fail_rec = timings.Recorder.init(io);
+    try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &fail_rec,
+    }));
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.counters[@backingInt(timings.Counter.committed_files)]);
+}

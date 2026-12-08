@@ -21,7 +21,7 @@
 //!
 //! Counter semantics:
 //! - `page_reads`: number of page source file reads (load, shared state,
-//!   heading harvest, render).
+//!   render; heading harvest reuses the in-memory shared source bytes).
 //! - `include_reads`: number of transitive include file reads; memoization
 //!   (#760) counts each unique fragment once per build, not per consumer page.
 //! - `hash_bytes`: payload bytes fed into page fingerprints.

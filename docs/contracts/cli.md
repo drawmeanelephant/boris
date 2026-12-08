@@ -620,8 +620,8 @@ are deterministic even though wall times vary between runs.
 
 `counters` always appears with every key in canonical order:
 
-- `page_reads`: page source file reads (load, shared state, heading harvest,
-  render).
+- `page_reads`: page source file reads (load, shared state, render; heading
+  harvest reuses the in-memory shared source bytes).
 - `include_reads`: transitive include file reads (each unique fragment counted
   once per build via memoization).
 - `hash_bytes`: payload bytes fed into page fingerprints.
