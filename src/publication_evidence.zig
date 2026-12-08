@@ -35,8 +35,6 @@ pub fn EvidenceInput(comptime E: type) type {
             self.* = .{};
             self.file = publication_checks.openFileNoFollow(io, root, path) catch
                 return missing_error;
-            // Positional readers: no-follow handles are asynchronous on
-            // Windows, so offset-less streaming reads cannot succeed there.
             self.file_reader = self.file.reader(io, &.{});
             self.reader = .{
                 .vtable = &.{ .stream = stream },

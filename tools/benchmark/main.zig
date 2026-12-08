@@ -229,8 +229,38 @@ const Runner = struct {
         if (builtin.os.tag == .windows) return r.powerShell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory");
         return r.read("/proc/meminfo");
     }
+    fn windowsLoadDescription(r: *Runner) ![]const u8 {
+        const uptime = try r.powerShell("$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; 'uptime_seconds=' + [math]::Round($u.TotalSeconds,0)");
+        const counters_script =
+            \\$ErrorActionPreference = 'Stop'
+            \\# Resolve stable counter IDs through the active locale instead of embedding English names.
+            \\$entries = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\CurrentLanguage').Counter
+            \\function Get-LocalizedCounterName($id) {
+            \\  for ($i = 0; ($i + 1) -lt $entries.Count; $i += 2) {
+            \\    if ([int]$entries[$i] -eq $id) { return $entries[$i + 1] }
+            \\  }
+            \\  throw "performance counter id $id not found"
+            \\}
+            \\$processor = Get-LocalizedCounterName 238
+            \\$cpu_name = Get-LocalizedCounterName 6
+            \\$system = Get-LocalizedCounterName 2
+            \\$queue_name = Get-LocalizedCounterName 44
+            \\$cpu_path = '\{0}(_Total)\{1}' -f $processor, $cpu_name
+            \\$queue_path = '\{0}\{1}' -f $system, $queue_name
+            \\$cpu = (Get-Counter $cpu_path).CounterSamples[0].CookedValue
+            \\$queue = (Get-Counter $queue_path).CounterSamples[0].CookedValue
+            \\'cpu_percent=' + $cpu.ToString('0.00', [cultureinfo]::InvariantCulture) + '; processor_queue_length=' + $queue.ToString('0.00', [cultureinfo]::InvariantCulture)
+        ;
+        const unavailable = try r.fmt("{s}; cpu_percent=unavailable; processor_queue_length=unavailable; load_error=performance_counter_capture_failed", .{uptime});
+        const counters = r.powerShell(counters_script) catch |err| switch (err) {
+            error.CommandFailed => return unavailable,
+            else => return err,
+        };
+        if (counters.len == 0) return unavailable;
+        return r.fmt("{s}; {s}", .{ uptime, counters });
+    }
     fn loadDescription(r: *Runner) ![]const u8 {
-        if (builtin.os.tag == .windows) return r.powerShell("$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; $cpu=(Get-Counter '\\Processor(_Total)\\% Processor Time').CounterSamples[0].CookedValue; $queue=(Get-Counter '\\System\\Processor Queue Length').CounterSamples[0].CookedValue; 'uptime_seconds=' + [math]::Round($u.TotalSeconds,0) + '; cpu_percent=' + [math]::Round($cpu,2) + '; processor_queue_length=' + [math]::Round($queue,2)");
+        if (builtin.os.tag == .windows) return r.windowsLoadDescription();
         return r.command(&.{"uptime"});
     }
     fn run(r: *Runner) !void {

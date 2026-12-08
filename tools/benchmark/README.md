@@ -113,5 +113,7 @@ The Boris-only report does not establish a speedup, a regression, cross-platform
 identity, or a winner. Windows uses a platform adaptation only for its
 environment record: PowerShell records the clock, OS, CPU, RAM, uptime, total
 processor time, and processor queue length because Windows has no Unix-style
-load average. The measured compiler operations and output validation are the
-same across supported platforms.
+load average. Performance counter names are resolved through locale-invariant
+IDs; if counter capture still fails, the report records the counters as
+unavailable with an explicit load error instead of aborting. The measured
+compiler operations and output validation are the same across supported platforms.
