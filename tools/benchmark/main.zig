@@ -133,6 +133,7 @@ const Runner = struct {
         );
     }
     fn generate(r: *Runner, base: []const u8, pages: usize, profile_name: []const u8) !void {
+        if (pages < 2) return error.InvalidCount;
         try cwd().createDirPath(r.io, try r.path(base, "content/includes"));
         try cwd().createDirPath(r.io, try r.path(base, "layouts"));
         const layout = if (std.mem.eql(u8, profile_name, "full-nav")) full_nav_layout_html else parent_layout_html;
@@ -621,6 +622,10 @@ test "benchmark rejects under-sampled runs, invalid profiles, and unsafe output 
     try std.testing.expectError(error.InvalidCount, options(&.{ "bench", "--out", "report", "--runs", "9" }));
     try std.testing.expectError(error.InvalidCount, options(&.{ "bench", "--out", "report", "--warmup", "0" }));
     try std.testing.expectError(error.InvalidCount, options(&.{ "bench", "--out", "report", "--jobs", "65" }));
+    try std.testing.expectError(error.InvalidCount, options(&.{ "bench", "--out", "report", "--pages", "0" }));
+    try std.testing.expectError(error.InvalidCount, options(&.{ "bench", "--out", "report", "--pages", "1" }));
+    const two_pages = try options(&.{ "bench", "--out", "report", "--pages", "2" });
+    try std.testing.expectEqual(@as(?usize, 2), two_pages.pages);
     try std.testing.expectError(error.RelativeOutputRequired, options(&.{ "bench", "--out", "../report" }));
     try std.testing.expectError(error.InvalidOptimization, options(&.{ "bench", "--out", "report", "--optimize", "fast" }));
     try std.testing.expectError(error.InvalidProfile, options(&.{ "bench", "--out", "report", "--profile", "sidebar" }));

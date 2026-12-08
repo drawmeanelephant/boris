@@ -1441,3 +1441,48 @@ test "flush-before-reset: compile defers free_all only after writePage" {
     // Oliver emits header ids: <h1 id="...">
     try std.testing.expect(std.mem.indexOf(u8, got, "<h1") != null);
 }
+
+test "--timings validate keeps dirty_pages and cached_page_skips at zero" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-timings-validate", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Child\nparent: page-0\n---\n\n# Child\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    var recorder = timings.Recorder.init(io);
+    try compile.validateHtmlSiteMulti(io, gpa, &.{.{ .name = "default", .output_dir = dist }}, .{
+        .content_root = content,
+        .layout_path = layout_path,
+        .quiet = true,
+        .timings = &recorder,
+    });
+
+    try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.fingerprint)]);
+    try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expect(recorder.ever_started[@backingInt(timings.Phase.render)]);
+    try std.testing.expect(recorder.ever_started[@backingInt(timings.Phase.link_audit)]);
+    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.page_reads)] > 0);
+    for ([_]timings.Counter{
+        .dirty_pages,
+        .cached_page_skips,
+        .output_reads,
+        .output_hashes,
+        .committed_files,
+    }) |counter| {
+        try std.testing.expectEqual(@as(u64, 0), recorder.counters[@backingInt(counter)]);
+    }
+}

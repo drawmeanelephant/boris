@@ -30,16 +30,23 @@
 //!   fingerprint freshness hits, and common route resolutions completed in
 //!   caller-owned scratch. Do not treat this aggregate counter as a dirty-page
 //!   or final cached-page count; use `dirty_pages` and `cached_page_skips`.
-//! - `dirty_pages`: pages marked dirty and sent to render after fingerprinting
-//!   and any incremental reverse-dependency expansion.
-//! - `cached_page_skips`: pages whose HTML render was skipped because their
-//!   cached output remained fresh after fingerprinting and expansion.
-//! - `output_reads`: reads of generated, staged, or committed output files
-//!   during HTML publication and verification (freshness checks, incremental
-//!   cache manifest, search indexing, link audit, artifact inventory, evidence
-//!   reuse, and publication checks).
+//! - `dirty_pages`: HTML publication pages marked dirty and sent to render
+//!   after fingerprinting and any incremental reverse-dependency expansion
+//!   (`0` in validation-only and non-HTML runs).
+//! - `cached_page_skips`: HTML publication pages whose HTML render was skipped
+//!   because their cached output remained fresh after fingerprinting and
+//!   expansion (`0` in validation-only and non-HTML runs).
+//! - `output_reads`: completed reads of generated, staged, or committed
+//!   target-tree output and cache/ownership files during HTML publication and
+//!   verification (ownership markers, incremental cache metadata, freshness
+//!   checks, cache manifest hashing, search indexing, link audit, artifact
+//!   inventory, committed-inventory prior-ownership lookups, evidence-reuse
+//!   state load/verification, publication checks/claims/touches/proof-pack
+//!   inputs and staged pair read-backs, and evidence-state recording).
 //! - `output_hashes`: SHA-256 hashes computed over generated, staged, or
-//!   committed output files across those passes.
+//!   committed output files across those passes (including checks, claims,
+//!   touches, proof-pack inputs, generated Proof Pack JSON digest, and
+//!   evidence-reuse state verification/recording).
 //! - `committed_files`: staged files committed into the target directory by
 //!   the staged payload transaction (including the deferred artifact inventory).
 

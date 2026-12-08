@@ -82,10 +82,18 @@ fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 /// Parse the recorded state for `target_name`; null when anything is off
 /// (missing, corrupt, wrong format/target/report list, missing compiler_id,
 /// or compiler_id mismatch).
-fn loadState(io: Io, dist_dir: Io.Dir, gpa: std.mem.Allocator, target_name: []const u8, expected_compiler_id: []const u8) ?ParsedState {
+fn loadState(
+    io: Io,
+    dist_dir: Io.Dir,
+    gpa: std.mem.Allocator,
+    target_name: []const u8,
+    expected_compiler_id: []const u8,
+    output_reads_counter: ?*u64,
+) ?ParsedState {
     const sub = stateSubPath(gpa, target_name) orelse return null;
     defer gpa.free(sub);
     const bytes = readFileBounded(io, dist_dir, sub, gpa) orelse return null;
+    if (output_reads_counter) |c| c.* += 1;
     defer gpa.free(bytes);
 
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{
@@ -157,7 +165,7 @@ pub fn reuseValidCounted(
 ) bool {
     // loadState validates compiler_id match; absent or stale identity falls
     // back to full derivation (fail-closed).
-    const state = loadState(io, dist_dir, gpa, target_name, current_compiler_id) orelse return false;
+    const state = loadState(io, dist_dir, gpa, target_name, current_compiler_id, hooks.output_reads) orelse return false;
 
     const current_artifacts = sha256HexOfFile(io, dist_dir, gpa, artifacts_path, hooks) orelse return false;
     if (!std.mem.eql(u8, &current_artifacts, &state.artifacts_hex)) return false;

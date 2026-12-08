@@ -29,6 +29,7 @@ pub const Options = struct {
     test_fail_restore_json: bool = false,
     test_fail_remove_html: bool = false,
     test_fail_remove_json: bool = false,
+    output_reads_counter: ?*u64 = null,
 };
 
 pub const PairState = struct {
@@ -99,9 +100,11 @@ pub fn installPair(
     try writeTmpFile(io, root, artifact_inventory.proof_pack_tmp_path, json_bytes, error.JsonTmpWriteFailed);
     if (options.test_fail_json_tmp_write) return error.JsonTmpWriteFailed;
     try verifyTmpBytes(io, root, artifact_inventory.proof_pack_tmp_path, json_bytes, error.JsonTmpWriteFailed);
+    if (options.output_reads_counter) |c| c.* += 1;
     try writeTmpFile(io, root, artifact_inventory.proof_index_tmp_path, html_bytes, error.HtmlTmpWriteFailed);
     if (options.test_fail_html_tmp_write) return error.HtmlTmpWriteFailed;
     try verifyTmpBytes(io, root, artifact_inventory.proof_index_tmp_path, html_bytes, error.HtmlTmpWriteFailed);
+    if (options.output_reads_counter) |c| c.* += 1;
     var state = PairState{
         .json_original_existed = pathExists(io, root, artifact_inventory.proof_pack_output_path),
         .html_original_existed = pathExists(io, root, artifact_inventory.proof_index_output_path),

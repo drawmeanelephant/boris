@@ -35,7 +35,7 @@ To select another configuration or include the full-nav profile:
 
 Defaults are 50, 500, and 2,000 pages, ten measured runs per scenario, two warmup
 runs, one worker, and the `parent` layout profile. `--pages N` selects a single
-size for tool validation. `--profile` selects `parent` (default), `full-nav`, or
+size (`>= 2`) for tool validation. `--profile` selects `parent` (default), `full-nav`, or
 `both`. `--runs` requires at least ten; `--warmup` requires at least one.
 
 Read `report.json` (schema version 2) for the environment, binary hash, corpus
@@ -128,10 +128,11 @@ or configurations.
 
 The runner checks the exact emitted page count and rendered tables, code,
 includes, links, navigation (in `full-nav`), and revision markers after CLI
-builds. Every incremental edit must appear in output, and all page HTML must
-match a separate clean build of that revision byte for byte. Watch samples
-require fresh served bytes. A failed check aborts rather than becoming a fast
-sample.
+builds. Every incremental edit must appear in output, and every emitted
+`page-*.html` file must match a separate clean build of that revision byte for
+byte (comparing rendered page HTML rather than the full `dist/` tree with cache
+or proof metadata). Watch samples require fresh served bytes. A failed check
+aborts rather than becoming a fast sample.
 
 ## Validate the tool
 
