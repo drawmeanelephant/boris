@@ -531,7 +531,9 @@ pub fn compileHtmlToSink(
     defer retain_arena.deinit();
     var db = PageDb.init(gpa, retain_arena.allocator());
     defer db.deinit();
-    try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics);
+    var retained_sources = RetainedSources.init(gpa);
+    defer retained_sources.deinit();
+    try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics, &retained_sources);
 
     var site = try freezeSiteFromPageDb(
         gpa,
@@ -561,7 +563,10 @@ pub fn compileHtmlToSink(
             &doc_arena,
             options,
             page_index,
-            .{ .site = &site },
+            .{
+                .site = &site,
+                .source_bytes = retained_sources.items.items[page_index],
+            },
         );
         const html = try assemble.renderPageAlloc(gpa, layout, slots);
         defer gpa.free(html);
@@ -654,6 +659,23 @@ fn adapterIdentity(input_format: identity.InputFormat) []const u8 {
     };
 }
 
+/// GPA-owned page source buffers retained from `promoteScannedPages` for the
+/// duration of a single compile run, parallel to `PageDb.items()`.
+const RetainedSources = struct {
+    gpa: std.mem.Allocator,
+    items: std.ArrayList([]const u8) = .empty,
+
+    fn init(gpa: std.mem.Allocator) RetainedSources {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *RetainedSources) void {
+        for (self.items.items) |buf| self.gpa.free(buf);
+        self.items.deinit(self.gpa);
+        self.* = undefined;
+    }
+};
+
 /// Discover pages and promote durable frontmatter into `db` (PageDb retain).
 ///
 /// Transient source buffers are GPA-owned and freed after each promote — no
@@ -678,6 +700,19 @@ pub fn loadAndPromoteFormat(
     /// appended here in addition to stderr so `--report` never degrades to a
     /// bare `EIO: ParseFailed` fallback (#829).
     diagnostics: ?*diag.Collector,
+) !void {
+    return loadAndPromoteFormatWithSources(io, gpa, db, content_root, input_format, recorder, diagnostics, null);
+}
+
+fn loadAndPromoteFormatWithSources(
+    io: Io,
+    gpa: std.mem.Allocator,
+    db: *PageDb,
+    content_root: []const u8,
+    input_format: identity.InputFormat,
+    recorder: ?*timings.Recorder,
+    diagnostics: ?*diag.Collector,
+    retained_sources: ?*RetainedSources,
 ) !void {
     var scan_list = page_mod.PageList.init(gpa, db.retain);
     defer scan_list.deinit();
@@ -741,7 +776,7 @@ pub fn loadAndPromoteFormat(
 
     if (recorder) |t| t.stop(.scan);
 
-    return promoteScannedPages(io, gpa, db, content_root, input_format, recorder, &scan_list, null, diagnostics);
+    return promoteScannedPages(io, gpa, db, content_root, input_format, recorder, &scan_list, null, diagnostics, retained_sources);
 }
 
 fn loadAndPromoteFromProvider(
@@ -752,13 +787,14 @@ fn loadAndPromoteFromProvider(
     input_format: identity.InputFormat,
     recorder: ?*timings.Recorder,
     diagnostics: ?*diag.Collector,
+    retained_sources: ?*RetainedSources,
 ) !void {
     var scan_list = page_mod.PageList.init(gpa, db.retain);
     defer scan_list.deinit();
     if (recorder) |t| t.start(.scan);
     try sources.scan(&scan_list);
     if (recorder) |t| t.stop(.scan);
-    return promoteScannedPages(io, gpa, db, "", input_format, recorder, &scan_list, sources, diagnostics);
+    return promoteScannedPages(io, gpa, db, "", input_format, recorder, &scan_list, sources, diagnostics, retained_sources);
 }
 
 fn promoteScannedPages(
@@ -771,6 +807,7 @@ fn promoteScannedPages(
     scan_list: *page_mod.PageList,
     sources: ?source_provider.Provider,
     diagnostics: ?*diag.Collector,
+    retained_sources: ?*RetainedSources,
 ) !void {
     const cwd = Io.Dir.cwd();
     var opened_dir: ?Io.Dir = null;
@@ -787,8 +824,9 @@ fn promoteScannedPages(
             try s.readPage(disc.source_path, gpa)
         else
             try source_io.readPageAlloc(io, content_dir, disc.source_path, gpa);
-        defer gpa.free(source);
         if (recorder) |t| t.bump(.page_reads, 1);
+        var keep_source = false;
+        defer if (!keep_source) gpa.free(source);
 
         const parsed = parser.parse(source);
         if (parsed.diagnostic) |pd| {
@@ -845,6 +883,10 @@ fn promoteScannedPages(
 
         const final_id: []const u8 = if (parsed.doc.meta.id) |override| override else disc.entity_id;
         try db.promote(disc, final_id, parsed.doc.meta.id != null, parsed.doc.meta, parsed.doc.body_offset, .{});
+        if (retained_sources) |rs| {
+            try rs.items.append(rs.gpa, source);
+            keep_source = true;
+        }
     }
     if (recorder) |t| t.stop(.parse);
 }
@@ -873,6 +915,10 @@ pub const RenderOptions = struct {
     /// Build-scoped include expansion memo (#760); shared across pages and
     /// safe for concurrent workers. Null keeps per-call expansion caching.
     include_cache: ?*include_mod.IncludeCache = null,
+    /// Optional preloaded immutable source bytes for this page. When provided,
+    /// `renderPageSlots` borrows these bytes directly instead of rereading the
+    /// page from disk or `options.sources`. Must outlive `doc_arena` usage.
+    source_bytes: ?[]const u8 = null,
 };
 
 fn reportHtml4Failure(
@@ -984,10 +1030,14 @@ fn renderPageSlots(
 ) !assemble.SlotValues {
     const arena = doc_arena.allocator();
 
-    const source = if (options.sources) |sources|
-        try sources.readPage(page.source_path, arena)
-    else
-        try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
+    const source: []const u8 = render_opts.source_bytes orelse blk: {
+        const loaded = if (options.sources) |sources|
+            try sources.readPage(page.source_path, arena)
+        else
+            try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
+        if (options.timings) |t| t.bump(.page_reads, 1);
+        break :blk loaded;
+    };
     if (options.test_fail_render_at) |idx| {
         if (idx == page_index) return error.TestInjectedRenderFailure;
     }
@@ -1263,11 +1313,13 @@ pub fn compileHtmlSite(
     defer retain_arena.deinit();
     var db = PageDb.init(gpa, retain_arena.allocator());
     defer db.deinit();
+    var retained_sources = RetainedSources.init(gpa);
+    defer retained_sources.deinit();
 
     if (options.sources) |sources| {
-        try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics);
+        try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics, &retained_sources);
     } else {
-        try loadAndPromoteFormat(io, gpa, &db, options.content_root, options.input_format, options.timings, options.diagnostics);
+        try loadAndPromoteFormatWithSources(io, gpa, &db, options.content_root, options.input_format, options.timings, options.diagnostics, &retained_sources);
     }
     if (db.len() == 0) warnZeroPages(options.content_root);
 
@@ -1276,7 +1328,7 @@ pub fn compileHtmlSite(
     var site = try freezeSiteFromPageDb(gpa, &db, options.quiet, layout.has_nav or layout.has_breadcrumb or layout.has_title or layout.has_children or layout.has_parent or layout.has_relations or layout.has_backlinks or options.layout_rules.len != 0, options.timings, options.diagnostics);
     defer site.deinit();
 
-    return compilePagesWithSite(io, gpa, &db, layout, options, &site) catch |err| {
+    return compilePagesWithSiteSources(io, gpa, &db, layout, options, &site, retained_sources.items.items) catch |err| {
         // Usage-class failures no deeper phase diagnosed (static dir, sitemap /
         // feed collisions, site-url gates) get the same locus + remediation the
         // multi-target path emits; the CLI mapper only classifies the exit.
@@ -1293,8 +1345,11 @@ const SharedCompileState = struct {
     gpa: std.mem.Allocator,
     path_arena: std.heap.ArenaAllocator,
     dep_index: dependency.DependencyIndex,
-    /// Per-page source bytes (GPA-owned).
-    source_bytes: [][]u8,
+    /// Per-page immutable source bytes (parallel to PageDb). Owned by `gpa`
+    /// when `owns_source_bytes` is true, or borrowed from caller-retained
+    /// load/promote buffers when false.
+    source_bytes: []const []const u8,
+    owns_source_bytes: bool,
     /// Per-page transitive include contents in stable sorted path order. The
     /// byte buffers are **views** into `include_memo` (#760): each unique
     /// fragment is read once per build and shared across consumer pages.
@@ -1317,8 +1372,10 @@ const SharedCompileState = struct {
         var memo_it = self.include_memo.iterator();
         while (memo_it.next()) |entry| self.gpa.free(entry.value_ptr.*);
         self.include_memo.deinit(self.gpa);
-        for (self.source_bytes) |b| self.gpa.free(b);
-        self.gpa.free(self.source_bytes);
+        if (self.owns_source_bytes) {
+            for (self.source_bytes) |b| self.gpa.free(b);
+            self.gpa.free(self.source_bytes);
+        }
         self.dep_index.deinit();
         self.path_arena.deinit();
     }
@@ -1332,6 +1389,7 @@ const SharedCompileState = struct {
         input_format: identity.InputFormat,
         recorder: ?*timings.Recorder,
         sink: ?*diag.Collector,
+        preloaded_sources: ?[]const []const u8,
     ) !SharedCompileState {
         const cwd = Io.Dir.cwd();
         _ = cwd;
@@ -1345,19 +1403,27 @@ const SharedCompileState = struct {
         var dep_index = dependency.DependencyIndex.init(gpa);
         errdefer dep_index.deinit();
 
-        const source_bytes = try gpa.alloc([]u8, db.len());
+        var owned_source_bytes: ?[][]const u8 = null;
         var sources_filled: usize = 0;
-        errdefer {
-            for (source_bytes[0..sources_filled]) |s| gpa.free(s);
-            gpa.free(source_bytes);
-        }
+        errdefer if (owned_source_bytes) |bufs| {
+            for (bufs[0..sources_filled]) |s| gpa.free(s);
+            gpa.free(bufs);
+        };
 
-        for (db.items(), 0..) |p, i| {
-            const src = try source_io.readPageAlloc(io, content_dir, p.source_path, gpa);
-            source_bytes[i] = src;
-            sources_filled = i + 1;
-            if (recorder) |t| t.bump(.page_reads, 1);
-        }
+        const source_bytes: []const []const u8 = if (preloaded_sources) |preloaded| blk: {
+            std.debug.assert(preloaded.len == db.len());
+            break :blk preloaded;
+        } else blk: {
+            const bufs = try gpa.alloc([]const u8, db.len());
+            owned_source_bytes = bufs;
+            for (db.items(), 0..) |p, i| {
+                const src = try source_io.readPageAlloc(io, content_dir, p.source_path, gpa);
+                bufs[i] = src;
+                sources_filled = i + 1;
+                if (recorder) |t| t.bump(.page_reads, 1);
+            }
+            break :blk bufs;
+        };
 
         // F8.3: use the IR 0.2 resolver for direct parent/include/reference
         // edges. Forward include walks below derive transitive fingerprint input;
@@ -1376,7 +1442,13 @@ const SharedCompileState = struct {
             };
         }
         if (recorder) |t| t.start(.dependency_resolve);
-        try pipeline.populateDependencyIndexFormat(io, gpa, inc_alloc, content_root, dep_nodes, quiet, input_format, &dep_index, sink);
+        try pipeline.populateDependencyIndexWithOptions(io, gpa, inc_alloc, content_root, dep_nodes, &dep_index, .{
+            .quiet = quiet,
+            .input_format = input_format,
+            .preloaded_sources = source_bytes,
+            .recorder = recorder,
+            .sink = sink,
+        });
         if (recorder) |t| t.stop(.dependency_resolve);
 
         const include_bytes = try gpa.alloc([][]u8, db.len());
@@ -1449,6 +1521,7 @@ const SharedCompileState = struct {
             .path_arena = path_arena,
             .dep_index = dep_index,
             .source_bytes = source_bytes,
+            .owns_source_bytes = owned_source_bytes != null,
             .include_bytes = include_bytes,
             .include_paths = include_paths,
             .include_memo = include_memo,
@@ -1672,8 +1745,10 @@ pub fn compileHtmlSiteMulti(
     defer retain_arena.deinit();
     var db = PageDb.init(gpa, retain_arena.allocator());
     defer db.deinit();
+    var retained_sources = RetainedSources.init(gpa);
+    defer retained_sources.deinit();
 
-    try loadAndPromoteFormat(io, gpa, &db, base_options.content_root, base_options.input_format, base_options.timings, base_options.diagnostics);
+    try loadAndPromoteFormatWithSources(io, gpa, &db, base_options.content_root, base_options.input_format, base_options.timings, base_options.diagnostics, &retained_sources);
     if (db.len() == 0) warnZeroPages(base_options.content_root);
 
     // Shared graph freeze once for all targets (Feature 6). Always compute nav
@@ -1682,7 +1757,7 @@ pub fn compileHtmlSiteMulti(
     defer site.deinit();
 
     // Shared content/include fingerprint inputs once for all targets.
-    var shared = try SharedCompileState.init(io, gpa, &db, base_options.content_root, base_options.quiet, base_options.input_format, base_options.timings, base_options.diagnostics);
+    var shared = try SharedCompileState.init(io, gpa, &db, base_options.content_root, base_options.quiet, base_options.input_format, base_options.timings, base_options.diagnostics, retained_sources.items.items);
     defer shared.deinit();
 
     try preflightValidateLayouts(gpa, plans, &db, base_options);
@@ -1922,6 +1997,9 @@ const ParallelContext = struct {
     /// Per-page selected layout (parallel to PageDb).
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
+    /// Immutable preloaded source bytes (parallel to PageDb). Workers read
+    /// exclusively from these slices and never perform fallback disk reads.
+    source_bytes: []const []const u8,
     options: CompileOptions,
     is_dirty: []const bool,
     site: ?*const FrozenSite,
@@ -1990,6 +2068,7 @@ fn parallelWorker(ctx: *ParallelContext) void {
                     .theme = ctx.theme,
                     .page_assets = page_assets,
                     .include_cache = ctx.include_cache,
+                    .source_bytes = ctx.source_bytes[page_index],
                 },
             ) catch |err| {
                 ctx.mutex.lockUncancelable(ctx.io);
@@ -2045,9 +2124,21 @@ pub fn compilePagesWithSite(
     options: CompileOptions,
     site: *const FrozenSite,
 ) !CompileStats {
+    return compilePagesWithSiteSources(io, gpa, db, layout, options, site, null);
+}
+
+fn compilePagesWithSiteSources(
+    io: Io,
+    gpa: std.mem.Allocator,
+    db: *PageDb,
+    layout: assemble.Layout,
+    options: CompileOptions,
+    site: *const FrozenSite,
+    preloaded_sources: ?[]const []const u8,
+) !CompileStats {
     const layout_bytes = try readFileAlloc(io, Io.Dir.cwd(), options.layout_path, gpa);
     defer gpa.free(layout_bytes);
-    return compilePagesInner(io, gpa, db, layout, options, null, layout_bytes, site);
+    return compilePagesInner(io, gpa, db, layout, options, null, layout_bytes, site, preloaded_sources);
 }
 
 /// Like `compilePages` but reuses shared content/include fingerprint inputs
@@ -2064,7 +2155,7 @@ pub fn compilePagesWithShared(
     // Rules may select graph chrome even when the fallback layout has none.
     var site = try freezeSiteFromPageDb(gpa, db, options.quiet, layout.has_nav or layout.has_breadcrumb or layout.has_title or layout.has_children or layout.has_parent or layout.has_relations or layout.has_backlinks or options.layout_rules.len != 0, options.timings, options.diagnostics);
     defer site.deinit();
-    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, &site);
+    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, &site, null);
 }
 
 /// Compile one target while borrowing shared fingerprint inputs, layout bytes,
@@ -2080,7 +2171,7 @@ pub fn compilePagesWithSharedAndSite(
     layout_bytes: []const u8,
     site: *const FrozenSite,
 ) !CompileStats {
-    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, site);
+    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, site, null);
 }
 
 fn fingerprintHex(fp_bytes: [32]u8, gpa: std.mem.Allocator) ![]u8 {
@@ -2563,6 +2654,7 @@ fn validatePrepublicationTarget(
                 .verification = if (options.standard_site_verification) |ctx| ctx.surfaces else null,
                 .nostr_head = options.nostr_head,
                 .include_cache = include_cache,
+                .source_bytes = shared.source_bytes[page_index],
             },
         );
 
@@ -2585,7 +2677,6 @@ fn validatePrepublicationTarget(
         );
         if (options.timings) |t| t.stop(.link_audit);
 
-        if (options.timings) |t| t.bump(.page_reads, 1);
         stats.pages_attempted += 1;
         const cap = doc_arena.queryCapacity();
         if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
@@ -3712,6 +3803,7 @@ fn renderPages(
     stage_dir: Io.Dir,
     db: *PageDb,
     options: CompileOptions,
+    source_bytes: []const []const u8,
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
     is_dirty: []const bool,
@@ -3721,6 +3813,7 @@ fn renderPages(
     content_assets: *content_asset.SiteAssetInventory,
     include_cache: ?*include_mod.IncludeCache,
 ) !CompileStats {
+    std.debug.assert(source_bytes.len == db.len());
     var stats: CompileStats = .{};
 
     if (options.timings) |t| t.start(.render);
@@ -3731,6 +3824,10 @@ fn renderPages(
     var shared_doclink_map = try buildSharedDoclinkNodeMap(gpa, site);
     defer if (shared_doclink_map) |*m| m.deinit(gpa);
     if (options.jobs > 1) {
+        // Workers reuse immutable `source_bytes` and must never touch the
+        // coordinator's non-atomic timing recorder.
+        var worker_options = options;
+        worker_options.timings = null;
         var ctx = ParallelContext{
             .gpa = gpa,
             .io = io,
@@ -3739,7 +3836,8 @@ fn renderPages(
             .db = db,
             .page_layouts = page_layouts,
             .page_sel_paths = page_sel_paths,
-            .options = options,
+            .source_bytes = source_bytes,
+            .options = worker_options,
             .is_dirty = is_dirty,
             .site = site,
             .shared_node_map = if (shared_wiki_map) |*m| m else null,
@@ -3828,6 +3926,7 @@ fn renderPages(
                         .theme = theme_bundle,
                         .page_assets = &content_assets.pages[page_index],
                         .include_cache = include_cache,
+                        .source_bytes = source_bytes[page_index],
                     },
                 );
                 stats.pages_written += 1;
@@ -3844,15 +3943,7 @@ fn renderPages(
             if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
         }
     }
-    if (options.timings) |t| {
-        t.stop(.render);
-        // Each rendered (dirty) page is read once by renderAndPublishPage.
-        var rendered_reads: u64 = 0;
-        for (is_dirty) |dirty| {
-            if (dirty) rendered_reads += 1;
-        }
-        if (rendered_reads > 0) t.bump(.page_reads, rendered_reads);
-    }
+    if (options.timings) |t| t.stop(.render);
 
     return stats;
 }
@@ -4390,6 +4481,7 @@ fn compilePagesInner(
     shared_opt: ?*const SharedCompileState,
     layout_bytes: []const u8,
     site: *const FrozenSite,
+    preloaded_sources: ?[]const []const u8,
 ) !CompileStats {
     const cwd = Io.Dir.cwd();
 
@@ -4453,7 +4545,7 @@ fn compilePagesInner(
     var local_shared: ?SharedCompileState = null;
     defer if (local_shared) |*s| s.deinit();
     const shared: *const SharedCompileState = if (shared_opt) |s| s else blk: {
-        local_shared = try SharedCompileState.init(io, gpa, db, options.content_root, options.quiet, options.input_format, options.timings, options.diagnostics);
+        local_shared = try SharedCompileState.init(io, gpa, db, options.content_root, options.quiet, options.input_format, options.timings, options.diagnostics, preloaded_sources);
         break :blk &(local_shared.?);
     };
 
@@ -4556,6 +4648,7 @@ fn compilePagesInner(
         stage_dir,
         db,
         options,
+        shared.source_bytes,
         page_layouts,
         page_sel_paths,
         is_dirty,

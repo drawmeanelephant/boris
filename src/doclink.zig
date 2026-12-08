@@ -256,18 +256,18 @@ fn splitPath(path: []const u8, out: *[128][]const u8) ?usize {
 }
 
 /// Resolve an author-facing Markdown path against the content-root source
-/// namespace. This is source lookup, not public URL construction.
-fn resolveSourcePath(allocator: std.mem.Allocator, source_path: []const u8, raw_path: []const u8) !?[]u8 {
+/// namespace into canonical segment views. This is source lookup, not public
+/// URL construction.
+fn resolveSourcePathParts(source_path: []const u8, raw_path: []const u8, parts: *[128][]const u8) ?usize {
     if (raw_path.len == 0 or std.mem.indexOfAny(u8, raw_path, "\\\t\r\n ") != null) return null;
     if (std.mem.startsWith(u8, raw_path, "//") or schemePrefix(raw_path)) return null;
 
-    var parts: [128][]const u8 = undefined;
     var count: usize = 0;
     const root_relative = raw_path[0] == '/';
     if (!root_relative) {
         const slash = std.mem.lastIndexOfScalar(u8, source_path, '/') orelse 0;
         const dir = source_path[0..slash];
-        const dir_count = splitPath(dir, &parts) orelse return null;
+        const dir_count = splitPath(dir, parts) orelse return null;
         count = dir_count;
     }
 
@@ -287,14 +287,7 @@ fn resolveSourcePath(allocator: std.mem.Allocator, source_path: []const u8, raw_
         }
     }
     if (count == 0) return null;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (parts[0..count], 0..) |segment, index| {
-        if (index > 0) try out.append(allocator, '/');
-        try out.appendSlice(allocator, segment);
-    }
-    return try out.toOwnedSlice(allocator);
+    return count;
 }
 
 fn findNodeBySource(map: *const std.StringHashMapUnmanaged(graph_mod.Node), path: []const u8) ?graph_mod.Node {
@@ -310,19 +303,51 @@ fn splitSuffix(destination: []const u8) struct { path: []const u8, suffix: []con
 fn destinationNode(
     allocator: std.mem.Allocator,
     destination: []const u8,
-    options: Options,
+    source_path: []const u8,
     nodes: *const std.StringHashMapUnmanaged(graph_mod.Node),
 ) !?graph_mod.Node {
     const split = splitSuffix(destination);
     if (!(std.mem.endsWith(u8, split.path, ".md") or std.mem.endsWith(u8, split.path, ".mdx"))) return null;
-    const resolved = try resolveSourcePath(allocator, options.source_path, split.path) orelse return null;
+    var parts: [128][]const u8 = undefined;
+    const count = resolveSourcePathParts(source_path, split.path, &parts) orelse return null;
+    var total_len: usize = count - 1;
+    for (parts[0..count]) |segment| total_len += segment.len;
+
+    var stack_buf: [1024]u8 = undefined;
+    if (total_len <= stack_buf.len) {
+        var pos: usize = 0;
+        for (parts[0..count], 0..) |segment, index| {
+            if (index > 0) {
+                stack_buf[pos] = '/';
+                pos += 1;
+            }
+            @memcpy(stack_buf[pos .. pos + segment.len], segment);
+            pos += segment.len;
+        }
+        return findNodeBySource(nodes, stack_buf[0..pos]);
+    }
+
+    const resolved = try allocator.alloc(u8, total_len);
     defer allocator.free(resolved);
+    var pos: usize = 0;
+    for (parts[0..count], 0..) |segment, index| {
+        if (index > 0) {
+            resolved[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(resolved[pos .. pos + segment.len], segment);
+        pos += segment.len;
+    }
     return findNodeBySource(nodes, resolved);
 }
 
-fn rewriteDestination(allocator: std.mem.Allocator, destination: []const u8, options: Options, nodes: *const std.StringHashMapUnmanaged(graph_mod.Node)) !?[]u8 {
+fn formatNodeHref(
+    allocator: std.mem.Allocator,
+    destination: []const u8,
+    node: graph_mod.Node,
+    options: Options,
+) !?[]u8 {
     const split = splitSuffix(destination);
-    const node = try destinationNode(allocator, destination, options, nodes) orelse return null;
     const target_output = identity.htmlOutputPath(allocator, node.id) catch return null;
     defer allocator.free(target_output);
     if (options.base_url) |base| {
@@ -335,8 +360,8 @@ fn rewriteDestination(allocator: std.mem.Allocator, destination: []const u8, opt
 
 /// source_path → node lookup over the frozen graph, reusable across pages of
 /// one build (#726). Build once with `buildSourceNodeMap` and pass to
-/// `rewriteWithSourceMap`; contents must cover the same node list every
-/// rendered page would otherwise receive.
+/// `rewriteWithSourceMap` or `collectReferencesWithSourceMap`; contents must
+/// cover the same node list every rendered page would otherwise receive.
 pub const SourceNodeMap = std.StringHashMapUnmanaged(graph_mod.Node);
 
 pub fn buildSourceNodeMap(allocator: std.mem.Allocator, nodes: []const graph_mod.Node) !SourceNodeMap {
@@ -350,25 +375,7 @@ pub fn buildSourceNodeMap(allocator: std.mem.Allocator, nodes: []const graph_mod
     return map;
 }
 
-pub fn rewrite(allocator: std.mem.Allocator, body: []const u8, options: Options) ![]u8 {
-    var nodes = try buildSourceNodeMap(allocator, options.nodes);
-    defer nodes.deinit(allocator);
-    return rewriteWithSourceMap(allocator, body, options, &nodes);
-}
-
-/// Rewrite documentation links using a caller-shared map instead of rebuilding
-/// one per page. Behaviorally identical to `rewrite` over the same nodes.
-pub fn rewriteWithSourceMap(
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    options: Options,
-    source_map: *const SourceNodeMap,
-) ![]u8 {
-    if (options.nodes.len == 0) return try allocator.dupe(u8, body);
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var copy_from: usize = 0;
+fn scanDestinations(body: []const u8, visitor: anytype) !void {
     var i: usize = 0;
     var fence_ch: u8 = 0;
     var fence_run: usize = 0;
@@ -450,18 +457,7 @@ pub fn rewriteWithSourceMap(
             if (findLabelEnd(body, i)) |label_end| {
                 if (label_end + 1 < body.len and body[label_end + 1] == '(') {
                     if (parseDestination(body, label_end + 1)) |dest| {
-                        if (options.reference_ids) |references| {
-                            if (try destinationNode(allocator, body[dest.start..dest.end], options, source_map)) |node| {
-                                try references.append(allocator, node.id);
-                            }
-                        }
-                        const maybe = try rewriteDestination(allocator, body[dest.start..dest.end], options, source_map);
-                        if (maybe) |href| {
-                            defer allocator.free(href);
-                            try out.appendSlice(allocator, body[copy_from..dest.start]);
-                            try out.appendSlice(allocator, href);
-                            copy_from = dest.end;
-                        }
+                        try visitor.onDestination(dest);
                         i = dest.link_end;
                         continue;
                     }
@@ -470,7 +466,106 @@ pub fn rewriteWithSourceMap(
         }
         i += 1;
     }
-    try out.appendSlice(allocator, body[copy_from..]);
+}
+
+pub fn collectReferences(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    nodes: []const graph_mod.Node,
+    source_path: []const u8,
+    references: *std.ArrayList([]const u8),
+) !void {
+    if (nodes.len == 0) return;
+    var map = try buildSourceNodeMap(allocator, nodes);
+    defer map.deinit(allocator);
+    try collectReferencesWithSourceMap(allocator, body, source_path, &map, references);
+}
+
+/// Collect resolved documentation-link target entity IDs using a caller-shared
+/// map without allocating a rewritten body. Shares the exact scanner and
+/// destination resolution logic with `rewriteWithSourceMap`.
+pub fn collectReferencesWithSourceMap(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    source_path: []const u8,
+    source_map: *const SourceNodeMap,
+    references: *std.ArrayList([]const u8),
+) !void {
+    if (source_map.count() == 0) return;
+
+    const Visitor = struct {
+        allocator: std.mem.Allocator,
+        body: []const u8,
+        source_path: []const u8,
+        source_map: *const SourceNodeMap,
+        references: *std.ArrayList([]const u8),
+
+        fn onDestination(self: *@This(), dest: Destination) !void {
+            if (try destinationNode(self.allocator, self.body[dest.start..dest.end], self.source_path, self.source_map)) |node| {
+                try self.references.append(self.allocator, node.id);
+            }
+        }
+    };
+    var visitor: Visitor = .{
+        .allocator = allocator,
+        .body = body,
+        .source_path = source_path,
+        .source_map = source_map,
+        .references = references,
+    };
+    try scanDestinations(body, &visitor);
+}
+
+pub fn rewrite(allocator: std.mem.Allocator, body: []const u8, options: Options) ![]u8 {
+    var nodes = try buildSourceNodeMap(allocator, options.nodes);
+    defer nodes.deinit(allocator);
+    return rewriteWithSourceMap(allocator, body, options, &nodes);
+}
+
+/// Rewrite documentation links using a caller-shared map instead of rebuilding
+/// one per page. Behaviorally identical to `rewrite` over the same nodes.
+pub fn rewriteWithSourceMap(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    options: Options,
+    source_map: *const SourceNodeMap,
+) ![]u8 {
+    if (options.nodes.len == 0) return try allocator.dupe(u8, body);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const Visitor = struct {
+        allocator: std.mem.Allocator,
+        body: []const u8,
+        options: Options,
+        source_map: *const SourceNodeMap,
+        out: *std.ArrayList(u8),
+        copy_from: usize = 0,
+
+        fn onDestination(self: *@This(), dest: Destination) !void {
+            const raw_dest = self.body[dest.start..dest.end];
+            const node = try destinationNode(self.allocator, raw_dest, self.options.source_path, self.source_map) orelse return;
+            if (self.options.reference_ids) |references| {
+                try references.append(self.allocator, node.id);
+            }
+            const maybe = try formatNodeHref(self.allocator, raw_dest, node, self.options);
+            if (maybe) |href| {
+                defer self.allocator.free(href);
+                try self.out.appendSlice(self.allocator, self.body[self.copy_from..dest.start]);
+                try self.out.appendSlice(self.allocator, href);
+                self.copy_from = dest.end;
+            }
+        }
+    };
+    var visitor: Visitor = .{
+        .allocator = allocator,
+        .body = body,
+        .options = options,
+        .source_map = source_map,
+        .out = &out,
+    };
+    try scanDestinations(body, &visitor);
+    try out.appendSlice(allocator, body[visitor.copy_from..]);
     return try out.toOwnedSlice(allocator);
 }
 
@@ -629,4 +724,186 @@ test "absolute documentation links keep query and fragment suffixes" {
         "[intro](https://example.com/docs/guides/intro.html#usage) [q](https://example.com/docs/guides/intro.html?view=all#usage)",
         result,
     );
+}
+
+test "collectReferencesWithSourceMap matches rewriteWithSourceMap across link forms and exclusions" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{
+        .{ .id = "guide", .source_path = "guide.md" },
+        .{ .id = "nested/install", .source_path = "nested/install.md" },
+        .{ .id = "nested/index", .source_path = "nested/index.md" },
+        .{ .id = "guide.mdx", .source_path = "guide.mdx" },
+        .{ .id = "custom/overridden-id", .source_path = "docs/alias-target.md" },
+        .{ .id = "docs/sibling", .source_path = "docs/sibling.md" },
+    };
+    var map = try buildSourceNodeMap(gpa, &nodes);
+    defer map.deinit(gpa);
+
+    const body =
+        \\Relative: [rel](../guide.md) and [sib](./sibling.md) and [mdx](../guide.mdx)
+        \\Root: [root](/nested/install.md?view=all#setup) and [root2](/docs/alias-target.md#frag)
+        \\Angle and titles: [ang](<../guide.md?x=1&y=2#part> "Double") [sq](../nested/index.md 'Single') [pr](alias-target.md (Paren))
+        \\Nested label: [see [inner] link](../nested/install.md#end)
+        \\<Aside kind="tip">
+        \\Inside compact aside: [aside-link](../guide.md)
+        \\</Aside>
+        \\<Details summary="More">
+        \\Inside compact details: [details-link](alias-target.md)
+        \\</Details>
+        \\
+        \\Excluded inline: `inline [code](../guide.md)` and ``multi ` [code2](../guide.md)``
+        \\Excluded image: ![img](../guide.md)
+        \\Excluded schemes: [http](https://example.test/guide.md) [proto](//cdn.test/guide.md) [mail](mailto:guide.md) [tel](tel:guide.md)
+        \\Excluded non-md/missing/fragment/query: [txt](../guide.txt) [upper](../guide.MD) [missing](../missing.md) [frag](#only) [qry](?only=1)
+        \\Excluded traversal: [up](../../guide.md) [enc](%2e%2e/guide.md) [slash](%2fguide.md) [bs](..\guide.md)
+        \\Excluded inline html: <a href="../guide.md">text</a> <!-- [comment](../guide.md) -->
+        \\<div>
+        \\[block-html](../guide.md)
+        \\</div>
+        \\
+        \\```markdown
+        \\[fenced-bt](../guide.md)
+        \\```
+        \\~~~
+        \\[fenced-tilde](../guide.md)
+        \\~~~
+        \\Final: [final](../nested/index.md#done)
+        \\Stray ` tick with no closer then [after-stray](../guide.md)
+        \\
+    ;
+
+    var rewrite_refs: std.ArrayList([]const u8) = .empty;
+    defer rewrite_refs.deinit(gpa);
+    const rewritten = try rewriteWithSourceMap(gpa, body, .{
+        .nodes = &nodes,
+        .source_path = "docs/page.md",
+        .output_path = "docs/page.html",
+        .reference_ids = &rewrite_refs,
+    }, &map);
+    defer gpa.free(rewritten);
+
+    var scan_refs: std.ArrayList([]const u8) = .empty;
+    defer scan_refs.deinit(gpa);
+    try collectReferencesWithSourceMap(gpa, body, "docs/page.md", &map, &scan_refs);
+
+    var standalone_refs: std.ArrayList([]const u8) = .empty;
+    defer standalone_refs.deinit(gpa);
+    try collectReferences(gpa, body, &nodes, "docs/page.md", &standalone_refs);
+
+    const expected = [_][]const u8{
+        "guide",
+        "docs/sibling",
+        "guide.mdx",
+        "nested/install",
+        "custom/overridden-id",
+        "guide",
+        "nested/index",
+        "custom/overridden-id",
+        "nested/install",
+        "guide",
+        "custom/overridden-id",
+        "nested/index",
+        "guide",
+    };
+    try std.testing.expectEqual(expected.len, rewrite_refs.items.len);
+    try std.testing.expectEqual(expected.len, scan_refs.items.len);
+    try std.testing.expectEqual(expected.len, standalone_refs.items.len);
+    for (expected, 0..) |want, idx| {
+        try std.testing.expectEqualStrings(want, rewrite_refs.items[idx]);
+        try std.testing.expectEqualStrings(want, scan_refs.items[idx]);
+        try std.testing.expectEqualStrings(want, standalone_refs.items[idx]);
+    }
+}
+
+test "collectReferencesWithSourceMap does not allocate a body-sized buffer" {
+    const TrackingAllocator = struct {
+        child: std.mem.Allocator,
+        total_allocated: usize = 0,
+        max_single_alloc: usize = 0,
+        alloc_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const result = self.child.rawAlloc(len, alignment, ret_addr);
+            if (result != null) {
+                self.total_allocated += len;
+                if (len > self.max_single_alloc) self.max_single_alloc = len;
+                self.alloc_count += 1;
+            }
+            return result;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ok = self.child.rawResize(memory, alignment, new_len, ret_addr);
+            if (ok and new_len > memory.len) {
+                const delta = new_len - memory.len;
+                self.total_allocated += delta;
+                if (new_len > self.max_single_alloc) self.max_single_alloc = new_len;
+            }
+            return ok;
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+            if (result != null) {
+                self.total_allocated += new_len;
+                if (new_len > self.max_single_alloc) self.max_single_alloc = new_len;
+                self.alloc_count += 1;
+            }
+            return result;
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const gpa = std.testing.allocator;
+    const nodes = testNodes();
+    var map = try buildSourceNodeMap(gpa, &nodes);
+    defer map.deinit(gpa);
+
+    var large_body: std.ArrayList(u8) = .empty;
+    defer large_body.deinit(gpa);
+    try large_body.appendSlice(gpa, "Intro [guide](../guide.md) link.\n\n");
+    const filler = "Plain documentation paragraph with no markdown links to copy or rewrite.\n";
+    while (large_body.items.len < 64 * 1024) {
+        try large_body.appendSlice(gpa, filler);
+    }
+    try large_body.appendSlice(gpa, "\nTail [nested](../nested/install.md#sec).\n");
+
+    var tracker: TrackingAllocator = .{ .child = gpa };
+    var refs: std.ArrayList([]const u8) = .empty;
+    defer refs.deinit(tracker.allocator());
+    try collectReferencesWithSourceMap(tracker.allocator(), large_body.items, "docs/page.md", &map, &refs);
+
+    try std.testing.expectEqual(@as(usize, 2), refs.items.len);
+    try std.testing.expectEqualStrings("guide", refs.items[0]);
+    try std.testing.expectEqualStrings("nested/install", refs.items[1]);
+    try std.testing.expect(tracker.max_single_alloc < 1024);
+    try std.testing.expect(tracker.total_allocated < 1024);
+
+    // A large body with no matching links performs zero allocations.
+    var no_link_tracker: TrackingAllocator = .{ .child = gpa };
+    var no_refs: std.ArrayList([]const u8) = .empty;
+    defer no_refs.deinit(no_link_tracker.allocator());
+    try collectReferencesWithSourceMap(no_link_tracker.allocator(), large_body.items[34 .. large_body.items.len - 45], "docs/page.md", &map, &no_refs);
+    try std.testing.expectEqual(@as(usize, 0), no_refs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), no_link_tracker.alloc_count);
+    try std.testing.expectEqual(@as(usize, 0), no_link_tracker.total_allocated);
 }

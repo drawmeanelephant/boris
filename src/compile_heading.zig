@@ -8,7 +8,6 @@ const json_out = @import("json_out.zig");
 const cache_mod = @import("cache.zig");
 const html_body = @import("html_body.zig");
 const html_toc = @import("html_toc.zig");
-const source_io = @import("source_io.zig");
 const timings = @import("timings.zig");
 const diag = @import("diag.zig");
 const identity = @import("identity.zig");
@@ -70,7 +69,7 @@ fn adapterIdentity(input_format: identity.InputFormat) []const u8 {
 pub fn collectFragmentTargetSet(
     gpa: std.mem.Allocator,
     pages: []const DurablePage,
-    source_bytes: [][]u8,
+    source_bytes: []const []const u8,
     include_bytes: [][][]u8,
     include_paths: [][][]u8,
 ) !std.StringHashMapUnmanaged(void) {
@@ -184,7 +183,7 @@ pub fn buildSiteHeadingIndex(
     content_dir: Io.Dir,
     pages: []const DurablePage,
     nodes: []const @import("graph.zig").Node,
-    source_bytes: [][]u8,
+    source_bytes: []const []const u8,
     include_bytes: [][][]u8,
     include_paths: [][][]u8,
     input_format: identity.InputFormat,
@@ -285,10 +284,7 @@ pub fn buildSiteHeadingIndex(
         }
 
         _ = doc_arena.reset(.free_all);
-        const arena = doc_arena.allocator();
-        const source = try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
-        if (recorder) |t| t.bump(.page_reads, 1);
-        const html = try html_body.renderSource(io, gpa, content_dir, &doc_arena, source, page.source_path, page.output_path, .{
+        const html = try html_body.renderSource(io, gpa, content_dir, &doc_arena, source_bytes[page_idx], page.source_path, page.output_path, .{
             .input_format = input_format,
             .nodes = nodes,
             .shared_node_map = if (shared_wiki_map) |*m| m else null,

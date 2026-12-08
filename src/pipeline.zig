@@ -345,13 +345,13 @@ const DependencyResolver = struct {
         if (include_html_links) {
             var references: std.ArrayList([]const u8) = .empty;
             defer references.deinit(self.gpa);
-            const rewritten = try doclink.rewriteWithSourceMap(self.gpa, body, .{
-                .nodes = self.nodes,
-                .source_path = page.source_path,
-                .output_path = page.id,
-                .reference_ids = &references,
-            }, try self.doclinkMap());
-            self.gpa.free(rewritten);
+            try doclink.collectReferencesWithSourceMap(
+                self.gpa,
+                body,
+                page.source_path,
+                try self.doclinkMap(),
+                &references,
+            );
             for (references.items) |id| {
                 try self.appendEdge(from, .{ .type = .page, .value = id }, "html-link");
             }
@@ -368,8 +368,13 @@ fn resolveDependencies(
     retain: std.mem.Allocator,
     sources: source_provider.Provider,
     input_format: identity.InputFormat,
+    preloaded_sources: ?[]const []const u8,
+    recorder: ?*timings.Recorder,
     result: *Result,
 ) !void {
+    if (preloaded_sources) |preloaded| {
+        std.debug.assert(preloaded.len == result.pages.items.len);
+    }
     var resolver: DependencyResolver = .{
         .gpa = gpa,
         .retain = retain,
@@ -380,21 +385,29 @@ fn resolveDependencies(
     };
     defer resolver.deinit();
 
-    for (result.pages.items) |page| {
-        const source = sources.readPage(page.source_path, gpa) catch |err| {
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = .EIO,
-                .message = try std.fmt.allocPrint(retain, "failed to read \"{s}\" while resolving dependencies: {s}", .{ page.source_path, @errorName(err) }),
-                .remediation = try retain.dupe(u8, "Ensure the page source is readable"),
-                .source_path = page.source_path,
-                .line = 1,
-                .column = 1,
-            });
-            result.failure = .io;
-            continue;
+    for (result.pages.items, 0..) |page, page_idx| {
+        var owned_source: ?[]u8 = null;
+        defer if (owned_source) |buf| gpa.free(buf);
+        const source: []const u8 = if (preloaded_sources) |preloaded|
+            preloaded[page_idx]
+        else blk: {
+            const loaded = sources.readPage(page.source_path, gpa) catch |err| {
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = .EIO,
+                    .message = try std.fmt.allocPrint(retain, "failed to read \"{s}\" while resolving dependencies: {s}", .{ page.source_path, @errorName(err) }),
+                    .remediation = try retain.dupe(u8, "Ensure the page source is readable"),
+                    .source_path = page.source_path,
+                    .line = 1,
+                    .column = 1,
+                });
+                result.failure = .io;
+                continue;
+            };
+            if (recorder) |t| t.bump(.page_reads, 1);
+            owned_source = loaded;
+            break :blk loaded;
         };
-        defer gpa.free(source);
         if (page.body_offset > source.len) return error.InvalidBodyOffset;
         if (input_format == .textile) {
             const adapted = try textile.toMarkdown(source[page.body_offset..], gpa);
@@ -415,6 +428,16 @@ fn resolveDependencies(
     }
 }
 
+pub const PopulateDependencyOptions = struct {
+    quiet: bool = false,
+    input_format: identity.InputFormat = .markdown,
+    /// Optional preloaded immutable source bytes parallel to `nodes`. When set,
+    /// dependency indexing reuses them instead of rereading pages from disk.
+    preloaded_sources: ?[]const []const u8 = null,
+    recorder: ?*timings.Recorder = null,
+    sink: ?*diag.Collector = null,
+};
+
 /// resolver used by IR 0.2. Page endpoints are keyed by entity id and source
 /// endpoints by content-root-relative path, matching `getAffectedPages`.
 /// Layout/asset dependencies remain HTML-internal and are added by that path.
@@ -428,7 +451,11 @@ pub fn populateDependencyIndex(
     index: *dependency.DependencyIndex,
     sink: ?*diag.Collector,
 ) !void {
-    return populateDependencyIndexFormat(io, gpa, retain, content_root, nodes, quiet, .markdown, index, sink);
+    return populateDependencyIndexWithOptions(io, gpa, retain, content_root, nodes, index, .{
+        .quiet = quiet,
+        .input_format = .markdown,
+        .sink = sink,
+    });
 }
 
 /// Mode-aware dependency population used by explicit Textile builds. The
@@ -444,6 +471,25 @@ pub fn populateDependencyIndexFormat(
     index: *dependency.DependencyIndex,
     sink: ?*diag.Collector,
 ) !void {
+    return populateDependencyIndexWithOptions(io, gpa, retain, content_root, nodes, index, .{
+        .quiet = quiet,
+        .input_format = input_format,
+        .sink = sink,
+    });
+}
+
+pub fn populateDependencyIndexWithOptions(
+    io: Io,
+    gpa: std.mem.Allocator,
+    retain: std.mem.Allocator,
+    content_root: []const u8,
+    nodes: []const graph_mod.Node,
+    index: *dependency.DependencyIndex,
+    options: PopulateDependencyOptions,
+) !void {
+    if (options.preloaded_sources) |preloaded| {
+        std.debug.assert(preloaded.len == nodes.len);
+    }
     var content_dir = try Io.Dir.cwd().openDir(io, content_root, .{});
     defer content_dir.close(io);
 
@@ -455,7 +501,7 @@ pub fn populateDependencyIndexFormat(
     var dir_adapter = source_provider.Dir{
         .io = io,
         .dir = content_dir,
-        .input_format = input_format,
+        .input_format = options.input_format,
         .owns_dir = false,
     };
     var resolver: DependencyResolver = .{
@@ -468,19 +514,27 @@ pub fn populateDependencyIndexFormat(
     };
     defer resolver.deinit();
 
-    for (nodes) |page| {
-        const source = dir_adapter.readPage(page.source_path, gpa) catch |err| {
-            std.debug.print("error: EIO: failed to read {s}: {s}\n", .{ page.source_path, @errorName(err) });
-            return err;
+    for (nodes, 0..) |page, page_idx| {
+        var owned_source: ?[]u8 = null;
+        defer if (owned_source) |buf| gpa.free(buf);
+        const source: []const u8 = if (options.preloaded_sources) |preloaded|
+            preloaded[page_idx]
+        else blk: {
+            const loaded = dir_adapter.readPage(page.source_path, gpa) catch |err| {
+                std.debug.print("error: EIO: failed to read {s}: {s}\n", .{ page.source_path, @errorName(err) });
+                return err;
+            };
+            if (options.recorder) |t| t.bump(.page_reads, 1);
+            owned_source = loaded;
+            break :blk loaded;
         };
-        defer gpa.free(source);
         if (page.body_offset > source.len) return error.InvalidBodyOffset;
-        if (input_format == .textile) {
+        if (options.input_format == .textile) {
             const adapted = try textile.toMarkdown(source[page.body_offset..], gpa);
             if (!adapted.isOk()) return error.InvalidTextile;
             defer gpa.free(adapted.markdown);
             try resolver.scanPageWithHtmlLinks(page, adapted.markdown, true, 0);
-        } else if (input_format == .cook) {
+        } else if (options.input_format == .cook) {
             const adapted = try cooklang_seam.toMarkdown(source[page.body_offset..], gpa);
             defer adapted.deinit(gpa);
             if (!adapted.isOk()) return error.InvalidCooklang;
@@ -503,9 +557,9 @@ pub fn populateDependencyIndexFormat(
         // output, and sub-error diagnostics — never the explanation for a
         // nonzero exit.
         diag.sortDiagnostics(diagnostics.items);
-        if (sink) |s| for (diagnostics.items) |d| s.append(d);
+        if (options.sink) |s| for (diagnostics.items) |d| s.append(d);
         for (diagnostics.items) |d| {
-            if (quiet and d.severity != .error_) continue;
+            if (options.quiet and d.severity != .error_) continue;
             diag.printText(d, gpa);
         }
         for (diagnostics.items) |d| switch (d.code) {
@@ -958,8 +1012,15 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
     // --- 2–3. Read, parse, promote durable metadata only --------------------
     var db = page_mod.PageDb.init(gpa, retain);
     defer db.deinit();
+    // Retain promoted page sources only until `resolveDependencies` completes
+    // below, then release them before returning `Result`.
+    var page_sources: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (page_sources.items) |s| gpa.free(s);
+        page_sources.deinit(gpa);
+    }
 
-    // Per-file scratch: freed after each promote so no parser slice can leak.
+    // Per-file scratch: freed after each promote unless handed to `page_sources`.
     if (options.timings) |t| t.start(.parse);
     for (scan_list.items()) |disc| {
         const source = sources.readPage(disc.source_path, gpa) catch |err| {
@@ -976,7 +1037,9 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
             result.failure = .io;
             continue;
         };
-        defer gpa.free(source);
+        if (options.timings) |t| t.bump(.page_reads, 1);
+        var keep_source = false;
+        defer if (!keep_source) gpa.free(source);
 
         const parsed = parser.parse(source);
         if (options.collect_source_model) {
@@ -1117,7 +1180,8 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
 
         // Promote copies all durable strings into retain before source free.
         try db.promote(disc, final_id, parsed.doc.meta.id != null, parsed.doc.meta, parsed.doc.body_offset, recipe);
-        if (options.timings) |t| t.bump(.page_reads, 1);
+        try page_sources.append(gpa, source);
+        keep_source = true;
     }
     if (options.timings) |t| t.stop(.parse);
 
@@ -1159,7 +1223,7 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
     if (options.timings) |t| t.stop(.graph_validate);
     if (err_count == 0) {
         if (options.timings) |t| t.start(.dependency_resolve);
-        try resolveDependencies(gpa, retain, sources, options.input_format, &result);
+        try resolveDependencies(gpa, retain, sources, options.input_format, page_sources.items, options.timings, &result);
         diag.sortDiagnostics(result.diagnostics.items);
         err_count = diag.countErrors(result.diagnostics.items);
         if (options.timings) |t| t.stop(.dependency_resolve);
@@ -2269,4 +2333,160 @@ test "source model render preserves malformed-source key evidence and partial me
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"code\": \"EFRONTMATTER\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"sourcePath\": \"guides/bad.md\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"line\": 5") != null);
+}
+
+test "populateDependencyIndexWithOptions reuses preloaded sources and counts fallback reads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try outRel(gpa, &tmp, "content");
+    defer gpa.free(content);
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, content);
+    var dir = try cwd.openDir(io, content, .{});
+    defer dir.close(io);
+    try dir.createDirPath(io, "includes");
+
+    const index_src = "---\ntitle: Home\n---\n[Guide](guide.md) [[custom/guide]]\n{{include includes/frag.md}}\n";
+    const guide_src = "---\nid: custom/guide\ntitle: Guide\nparent: index\n---\n# Guide\n";
+    try dir.writeFile(io, .{ .sub_path = "includes/frag.md", .data = "Included body.\n" });
+
+    const index_body_offset = parser.parse(index_src).doc.body_offset;
+    const guide_body_offset = parser.parse(guide_src).doc.body_offset;
+    const nodes = [_]graph_mod.Node{
+        .{ .id = "custom/guide", .source_path = "guide.md", .parent = "index", .body_offset = guide_body_offset },
+        .{ .id = "index", .source_path = "index.md", .body_offset = index_body_offset },
+    };
+    const preloaded = [_][]const u8{ guide_src, index_src };
+
+    // Preloaded path succeeds even before page files exist on disk, proving no
+    // page disk reads occur and `page_reads` stays zero.
+    var preloaded_index = dependency.DependencyIndex.init(gpa);
+    defer preloaded_index.deinit();
+    var preloaded_arena = std.heap.ArenaAllocator.init(gpa);
+    defer preloaded_arena.deinit();
+    var preloaded_rec = timings.Recorder.init(io);
+    try populateDependencyIndexWithOptions(io, gpa, preloaded_arena.allocator(), content, &nodes, &preloaded_index, .{
+        .quiet = true,
+        .preloaded_sources = &preloaded,
+        .recorder = &preloaded_rec,
+    });
+    try std.testing.expectEqual(@as(u64, 0), preloaded_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    // Standalone fallback reads every page from disk and bumps `page_reads`.
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = index_src });
+    try dir.writeFile(io, .{ .sub_path = "guide.md", .data = guide_src });
+
+    var fallback_index = dependency.DependencyIndex.init(gpa);
+    defer fallback_index.deinit();
+    var fallback_arena = std.heap.ArenaAllocator.init(gpa);
+    defer fallback_arena.deinit();
+    var fallback_rec = timings.Recorder.init(io);
+    try populateDependencyIndexWithOptions(io, gpa, fallback_arena.allocator(), content, &nodes, &fallback_index, .{
+        .quiet = true,
+        .recorder = &fallback_rec,
+    });
+    try std.testing.expectEqual(@as(u64, 2), fallback_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    // Preloaded and fallback dependency indexes record identical edges.
+    for ([_][]const u8{ "index", "custom/guide" }) |from_id| {
+        const pre_deps = preloaded_index.forward.get(from_id) orelse return error.TestUnexpectedResult;
+        const fb_deps = fallback_index.forward.get(from_id) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(fb_deps.items.len, pre_deps.items.len);
+        for (fb_deps.items, pre_deps.items) |fb_dep, pre_dep| {
+            try std.testing.expectEqual(fb_dep.kind, pre_dep.kind);
+            try std.testing.expectEqualStrings(fb_dep.path, pre_dep.path);
+        }
+    }
+}
+
+test "IR compile counts page reads on parse and UTF-8 failures and resolveDependencies counts fallback reads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Parse failure + UTF-8 body failure + valid page: all 3 reads counted.
+    {
+        const files = [_]source_provider.File{
+            .{ .path = "bad-frontmatter.md", .bytes = "---\nunknown_key: oops\n---\n# Bad\n" },
+            .{ .path = "bad-utf8.md", .bytes = "---\ntitle: Bad UTF-8\n---\n\xff\xfe\n" },
+            .{ .path = "good.md", .bytes = "---\ntitle: Good\n---\n# Good\n" },
+        };
+        var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+        defer mem.deinit();
+        var recorder = timings.Recorder.init(io);
+        var result = try compile(io, gpa, .{
+            .content_root = "memory://bundle",
+            .quiet = true,
+            .timings = &recorder,
+            .sources = .{ .memory = &mem },
+        });
+        defer result.deinit();
+        try std.testing.expect(!result.ok);
+        try std.testing.expectEqual(@as(u64, 3), recorder.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 2. resolveDependencies fallback path counts reads; preloaded path reads zero pages.
+    {
+        const index_src = "---\ntitle: Home\n---\nSee [[guide]].\n{{include includes/tip.md}}\n";
+        const guide_src = "---\ntitle: Guide\n---\n# Guide\n";
+        const include_only = [_]source_provider.File{
+            .{ .path = "includes/tip.md", .bytes = "Tip [[guide]].\n" },
+        };
+        var inc_mem = try source_provider.Memory.init(gpa, &include_only, .markdown);
+        defer inc_mem.deinit();
+
+        var pre_res: Result = .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .pages = .empty,
+            .edges = .empty,
+            .reverse_index = .empty,
+            .diagnostics = .empty,
+            .source_pages = .empty,
+            .content_root = "",
+            .input_format = .markdown,
+            .out_dir = "",
+            .ok = true,
+        };
+        defer pre_res.deinit();
+        try pre_res.pages.append(gpa, .{ .id = "guide", .source_path = "guide.md", .body_offset = parser.parse(guide_src).doc.body_offset });
+        try pre_res.pages.append(gpa, .{ .id = "index", .source_path = "index.md", .body_offset = parser.parse(index_src).doc.body_offset });
+
+        const preloaded = [_][]const u8{ guide_src, index_src };
+        var pre_rec = timings.Recorder.init(io);
+        try resolveDependencies(gpa, pre_res.arena.allocator(), .{ .memory = &inc_mem }, .markdown, &preloaded, &pre_rec, &pre_res);
+        try std.testing.expectEqual(@as(usize, 0), pre_res.errorCount());
+        try std.testing.expectEqual(@as(u64, 0), pre_rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(@as(usize, 3), pre_res.edges.items.len);
+
+        const full_files = [_]source_provider.File{
+            .{ .path = "guide.md", .bytes = guide_src },
+            .{ .path = "index.md", .bytes = index_src },
+            .{ .path = "includes/tip.md", .bytes = "Tip [[guide]].\n" },
+        };
+        var full_mem = try source_provider.Memory.init(gpa, &full_files, .markdown);
+        defer full_mem.deinit();
+
+        var fb_res: Result = .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .pages = .empty,
+            .edges = .empty,
+            .reverse_index = .empty,
+            .diagnostics = .empty,
+            .source_pages = .empty,
+            .content_root = "",
+            .input_format = .markdown,
+            .out_dir = "",
+            .ok = true,
+        };
+        defer fb_res.deinit();
+        try fb_res.pages.append(gpa, .{ .id = "guide", .source_path = "guide.md", .body_offset = parser.parse(guide_src).doc.body_offset });
+        try fb_res.pages.append(gpa, .{ .id = "index", .source_path = "index.md", .body_offset = parser.parse(index_src).doc.body_offset });
+
+        var fb_rec = timings.Recorder.init(io);
+        try resolveDependencies(gpa, fb_res.arena.allocator(), .{ .memory = &full_mem }, .markdown, null, &fb_rec, &fb_res);
+        try std.testing.expectEqual(@as(usize, 0), fb_res.errorCount());
+        try std.testing.expectEqual(@as(u64, 2), fb_rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(pre_res.edges.items.len, fb_res.edges.items.len);
+    }
 }

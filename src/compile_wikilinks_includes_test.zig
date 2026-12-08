@@ -1143,3 +1143,313 @@ test "Feature 9 HTML: no fragment links skips heading-index render work path" {
     });
     try std.testing.expectEqual(@as(usize, 2), stats.pages_written);
 }
+
+test "doclinks and multi-line frontmatter preserve exact diagnostic line mapping across dependency and render phases" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+
+    const suppressed = diag.text_suppressed.load(.unordered);
+    diag.text_suppressed.store(true, .unordered);
+    defer diag.text_suppressed.store(suppressed, .unordered);
+
+    const guide_src =
+        \\---
+        \\title: Guide
+        \\status: published
+        \\---
+        \\# Guide
+        \\
+        \\## Real Section
+        \\
+    ;
+
+    // 1. Dependency-phase EINCLUDEMISSING after multi-line frontmatter + doclinks.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-line-inc", .{tmp.sub_path});
+        defer gpa.free(work);
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+        try writeTreeFile(io, work, "content/guide.md", guide_src);
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\title: Home
+            \\status: published
+            \\tags: [docs, perf]
+            \\---
+            \\# Home
+            \\
+            \\See [Guide](<guide.md?view=all#real-section> "Guide title").
+            \\
+            \\{{include includes/missing.md}}
+            \\
+        );
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(error.IncludeFailed, compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .diagnostics = &collector,
+            .quiet = true,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        const d = collector.list.items[0];
+        try std.testing.expectEqual(diag.Code.EINCLUDEMISSING, d.code);
+        try std.testing.expectEqualStrings("index.md", d.source_path);
+        try std.testing.expectEqual(@as(u32, 10), d.line);
+        try std.testing.expectEqual(@as(u32, 1), d.column);
+    }
+
+    // 2. Dependency-phase EREFERENCEMISSING (missing entity) after multi-line frontmatter + doclink.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-line-wiki-dep", .{tmp.sub_path});
+        defer gpa.free(work);
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+        try writeTreeFile(io, work, "content/guide.md", guide_src);
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\title: Home
+            \\status: published
+            \\tags: [docs, perf]
+            \\---
+            \\# Home
+            \\
+            \\See [Guide](guide.md#real-section).
+            \\
+            \\Broken wiki: [[missing/target]].
+            \\
+        );
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .diagnostics = &collector,
+            .quiet = true,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        const d = collector.list.items[0];
+        try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, d.code);
+        try std.testing.expectEqualStrings("index.md", d.source_path);
+        try std.testing.expectEqual(@as(u32, 10), d.line);
+        try std.testing.expectEqual(@as(u32, 14), d.column);
+    }
+
+    // 3. Render-phase EREFERENCEMISSING (missing heading fragment) after multi-line frontmatter + doclink.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-line-wiki-render", .{tmp.sub_path});
+        defer gpa.free(work);
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+        try writeTreeFile(io, work, "content/guide.md", guide_src);
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\title: Home
+            \\status: published
+            \\tags: [docs, perf]
+            \\---
+            \\# Home
+            \\
+            \\See [Guide](guide.md#real-section).
+            \\
+            \\Missing anchor: [[guide#no-such-heading]].
+            \\
+        );
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .diagnostics = &collector,
+            .quiet = true,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        const d = collector.list.items[0];
+        try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, d.code);
+        try std.testing.expectEqualStrings("index.md", d.source_path);
+        try std.testing.expectEqual(@as(u32, 10), d.line);
+        try std.testing.expectEqual(@as(u32, 17), d.column);
+    }
+
+    // 4. Render-phase ECOMPONENT after multi-line frontmatter + doclink.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-line-comp", .{tmp.sub_path});
+        defer gpa.free(work);
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+        try writeTreeFile(io, work, "content/guide.md", guide_src);
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\title: Home
+            \\status: published
+            \\tags: [docs, perf]
+            \\---
+            \\# Home
+            \\
+            \\See [Guide](guide.md#real-section).
+            \\
+            \\<Aside kind="bogus">
+            \\Not an allowlisted kind.
+            \\</Aside>
+            \\
+        );
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(error.ComponentFailed, compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .diagnostics = &collector,
+            .quiet = true,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        const d = collector.list.items[0];
+        try std.testing.expectEqual(diag.Code.ECOMPONENT, d.code);
+        try std.testing.expectEqualStrings("index.md", d.source_path);
+        try std.testing.expectEqual(@as(u32, 10), d.line);
+    }
+
+    // 5. Render-phase include failure in embedded sink matches dependency-phase line/col.
+    {
+        const files = [_]source_provider.File{
+            .{ .path = "layouts/main.html", .bytes = "<html><body>{{content}}</body></html>" },
+            .{ .path = "guide.md", .bytes = guide_src },
+            .{
+                .path = "index.md",
+                .bytes =
+                \\---
+                \\title: Home
+                \\status: published
+                \\tags: [docs, perf]
+                \\---
+                \\# Home
+                \\
+                \\See [Guide](<guide.md?view=all#real-section> "Guide title").
+                \\
+                \\{{include includes/missing.md}}
+                \\
+                ,
+            },
+        };
+        var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+        defer mem.deinit();
+        var sink = artifact_sink.Memory.init(gpa);
+        defer sink.deinit();
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        var rec = timings.Recorder.init(io);
+        try std.testing.expectError(error.IncludeFailed, compile.compileHtmlToSink(io, gpa, .{
+            .content_root = "",
+            .dist_dir = "",
+            .layout_path = "layouts/main.html",
+            .sources = .{ .memory = &mem },
+            .sink = .{ .memory = &sink },
+            .diagnostics = &collector,
+            .timings = &rec,
+            .quiet = true,
+        }));
+        try std.testing.expectEqual(@as(u64, 2), rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        const d = collector.list.items[0];
+        try std.testing.expectEqual(diag.Code.EINCLUDEMISSING, d.code);
+        try std.testing.expectEqualStrings("index.md", d.source_path);
+        try std.testing.expectEqual(@as(u32, 10), d.line);
+        try std.testing.expectEqual(@as(u32, 1), d.column);
+    }
+
+    // 6. Included fragment with its own frontmatter preserves fragment locus and line.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-line-nested", .{tmp.sub_path});
+        defer gpa.free(work);
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+        try writeTreeFile(io, work, "content/guide.md", guide_src);
+        try writeTreeFile(io, work, "content/includes/frag.md",
+            \\---
+            \\title: Fragment
+            \\---
+            \\Intro line.
+            \\Broken fragment wiki: [[missing/from-frag]].
+            \\
+        );
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\title: Home
+            \\status: published
+            \\---
+            \\See [Guide](guide.md#real-section).
+            \\
+            \\{{include includes/frag.md}}
+            \\
+        );
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .diagnostics = &collector,
+            .quiet = true,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        const d = collector.list.items[0];
+        try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, d.code);
+        try std.testing.expectEqualStrings("includes/frag.md", d.source_path);
+        try std.testing.expectEqual(@as(u32, 5), d.line);
+        try std.testing.expectEqual(@as(u32, 23), d.column);
+    }
+}
