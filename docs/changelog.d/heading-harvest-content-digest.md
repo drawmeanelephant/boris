@@ -7,6 +7,6 @@
   hashing, disk re-reads, and fragment-target rescans without over-invalidating
   on layout, theme, or site-nav changes; explicit cache migrations bump
   `boris-heading-harvest-v1` → `boris-heading-harvest-v2` and
-  `boris-cache-v4-table-viewport` → `boris-cache-v5-content-digest`
+  `boris-cache-v5-constant-digests` → `boris-cache-v6-content-digest`
   ([heading ids contract](/docs/contracts/heading-ids.md),
   [HTML output contract](/docs/contracts/html-output.md)).

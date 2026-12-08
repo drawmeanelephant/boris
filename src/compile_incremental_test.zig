@@ -1005,3 +1005,298 @@ test "content-local assets: byte change does not re-render HTML" {
     defer gpa.free(asset);
     try std.testing.expectEqualStrings("v2-bytes-changed", asset);
 }
+
+test "incremental: prior v4 cache format forces exactly one cold rebuild then reuses" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-cache-v5-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\ntitle: Beta\n---\n\n# Beta\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Downgrade on-disk manifest format_version to v4 to simulate pre-upgrade cache.
+    const man_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(man_path);
+    const man_v5 = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(man_v5);
+    try std.testing.expect(std.mem.indexOf(u8, man_v5, cache.CACHE_FORMAT_VERSION) != null);
+    const man_v4 = try std.mem.replaceOwned(u8, gpa, man_v5, cache.CACHE_FORMAT_VERSION, "boris-cache-v4-table-viewport");
+    defer gpa.free(man_v4);
+    try cwd.writeFile(io, .{ .sub_path = man_path, .data = man_v4 });
+
+    // One cold rebuild migrates the cache back to v5; the next unchanged build reuses all pages.
+    const cold = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 2), cold.pages_written);
+    try std.testing.expectEqual(@as(usize, 2), cold.pages_attempted);
+
+    const migrated = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(migrated);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expectEqualStrings(man_v5, migrated);
+
+    const warm = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
+}
+
+test "incremental: constant layout and theme digests preserve per-layout invalidation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-const-per-layout", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><link href=\"{{asset-url assets/css/main.css}}\">{{content}}{{footer}}</html>");
+    try writeTreeFile(io, work, "theme/layouts/alt.html", "<html><link href=\"{{asset-url assets/css/alt.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme/footer.html", "<footer>v1</footer>");
+    try writeTreeFile(io, work, "theme/assets/css/main.css", "/* main v1 */");
+    try writeTreeFile(io, work, "theme/assets/css/alt.css", "/* alt v1 */");
+    try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\ntitle: Beta\n---\n\n# Beta\n");
+    try writeTreeFile(io, work, "content/gamma.md", "---\ntitle: Gamma\n---\n\n# Gamma\n");
+
+    const main_layout = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/main.html", .{work});
+    defer gpa.free(main_layout);
+    const alt_layout = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/alt.html", .{work});
+    defer gpa.free(alt_layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    const rules = [_]layout_select.LayoutRule{
+        .{ .kind = .id, .value = "beta", .layout_path = alt_layout },
+    };
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = main_layout,
+        .layout_rules = &rules,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing alt.html invalidates only beta.
+    try writeTreeFile(io, work, "theme/layouts/alt.html", "<html><link href=\"{{asset-url assets/css/alt.css}}\"><section>{{content}}</section></html>");
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing main.css invalidates only alpha and gamma (layouts referencing main.css).
+    try writeTreeFile(io, work, "theme/assets/css/main.css", "/* main v2 */");
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing footer.html invalidates only alpha and gamma (main.html has {{footer}}, alt.html does not).
+    try writeTreeFile(io, work, "theme/footer.html", "<footer>v2</footer>");
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing alt.css invalidates only beta.
+    try writeTreeFile(io, work, "theme/assets/css/alt.css", "/* alt v2 */");
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Unchanged run reuses every page.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+}
+
+test "incremental: constant layout and theme digests preserve multi-target isolation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-const-multitarget", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "theme-a/layouts/main.html", "<html data-t=\"a\"><link href=\"{{asset-url assets/css/a.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme-a/assets/css/a.css", "/* a v1 */");
+    try writeTreeFile(io, work, "theme-b/layouts/main.html", "<html data-t=\"b\"><link href=\"{{asset-url assets/css/b.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme-b/assets/css/b.css", "/* b v1 */");
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\n");
+    try writeTreeFile(io, work, "content/about.md", "---\ntitle: About\n---\n\n# About\n");
+
+    const layout_a = try std.fmt.allocPrint(gpa, "{s}/theme-a/layouts/main.html", .{work});
+    defer gpa.free(layout_a);
+    const layout_b = try std.fmt.allocPrint(gpa, "{s}/theme-b/layouts/main.html", .{work});
+    defer gpa.free(layout_b);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist_a = try std.fmt.allocPrint(gpa, "{s}/dist-a", .{work});
+    defer gpa.free(dist_a);
+    const dist_b = try std.fmt.allocPrint(gpa, "{s}/dist-b", .{work});
+    defer gpa.free(dist_b);
+
+    const targets = [_]target_mod.TargetSpec{
+        .{ .name = "alpha", .output_dir = dist_a, .layout_path = layout_a },
+        .{ .name = "beta", .output_dir = dist_b, .layout_path = layout_b },
+    };
+    const base_opts: CompileOptions = .{
+        .content_root = content,
+        .layout_path = layout_a,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 4), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+
+    // Theme-a asset edit rebuilds only target alpha (2 pages), leaving beta cached.
+    try writeTreeFile(io, work, "theme-a/assets/css/a.css", "/* a v2 */");
+    try std.testing.expectEqual(@as(usize, 2), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+
+    // Theme-b layout edit rebuilds only target beta (2 pages), leaving alpha cached.
+    try writeTreeFile(io, work, "theme-b/layouts/main.html", "<html data-t=\"b2\"><link href=\"{{asset-url assets/css/b.css}}\">{{content}}</html>");
+    try std.testing.expectEqual(@as(usize, 2), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+
+    // Subsequent unchanged build reuses both targets; both manifests carry v5.
+    try std.testing.expectEqual(@as(usize, 0), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+    const man_a_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist_a});
+    defer gpa.free(man_a_path);
+    const man_b_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist_b});
+    defer gpa.free(man_b_path);
+    const man_a = try readFileAlloc(io, cwd, man_a_path, gpa);
+    defer gpa.free(man_a);
+    const man_b = try readFileAlloc(io, cwd, man_b_path, gpa);
+    defer gpa.free(man_b);
+    try std.testing.expect(std.mem.indexOf(u8, man_a, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, man_b, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(!std.mem.eql(u8, man_a, man_b));
+}
+
+test "incremental: layout/theme-heavy corpus hashes constant inputs once per build" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-const-hash-bytes", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const layout_pad_len: usize = 16 * 1024;
+    const css_pad_len: usize = 32 * 1024;
+    const footer_pad_len: usize = 4 * 1024;
+    const page_count: usize = 24;
+
+    var layout_buf: std.ArrayList(u8) = .empty;
+    defer layout_buf.deinit(gpa);
+    try layout_buf.appendSlice(gpa, "<html><link href=\"{{asset-url assets/css/site.css}}\"><body>{{content}}{{footer}}<!-- ");
+    try layout_buf.appendNTimes(gpa, 'L', layout_pad_len);
+    try layout_buf.appendSlice(gpa, " --></body></html>");
+
+    var css_buf: std.ArrayList(u8) = .empty;
+    defer css_buf.deinit(gpa);
+    try css_buf.appendSlice(gpa, "/* ");
+    try css_buf.appendNTimes(gpa, 'C', css_pad_len);
+    try css_buf.appendSlice(gpa, " */");
+
+    var footer_buf: std.ArrayList(u8) = .empty;
+    defer footer_buf.deinit(gpa);
+    try footer_buf.appendSlice(gpa, "<footer>");
+    try footer_buf.appendNTimes(gpa, 'F', footer_pad_len);
+    try footer_buf.appendSlice(gpa, "</footer>");
+
+    try writeTreeFile(io, work, "theme/layouts/main.html", layout_buf.items);
+    try writeTreeFile(io, work, "theme/assets/css/site.css", css_buf.items);
+    try writeTreeFile(io, work, "theme/footer.html", footer_buf.items);
+
+    for (0..page_count) |i| {
+        const rel = try std.fmt.allocPrint(gpa, "content/page-{d:0>2}.md", .{i});
+        defer gpa.free(rel);
+        const body = try std.fmt.allocPrint(gpa, "---\ntitle: Page {d}\n---\n\n# Page {d}\n\nShort body.\n", .{ i, i });
+        defer gpa.free(body);
+        try writeTreeFile(io, work, rel, body);
+    }
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    const constant_payload_bytes: u64 = layout_buf.items.len + css_buf.items.len + footer_buf.items.len;
+
+    // Cold build, then measured incremental no-op build.
+    try std.testing.expectEqual(page_count, (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+
+    var recorder = timings.Recorder.init(io);
+    const warm = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .timings = &recorder,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
+
+    const hashed = recorder.counters[@backingInt(timings.Counter.hash_bytes)];
+    // Constant layout/theme bytes are hashed once (included in hash_bytes),
+    // not repeated for each of the 24 pages.
+    try std.testing.expect(hashed > constant_payload_bytes);
+    try std.testing.expect(hashed < constant_payload_bytes * 2);
+
+    // Editing layout still invalidates every page sharing it.
+    try layout_buf.appendSlice(gpa, "<!-- edit -->");
+    try writeTreeFile(io, work, "theme/layouts/main.html", layout_buf.items);
+    try std.testing.expectEqual(page_count, (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+
+    // Editing theme CSS still invalidates every page referencing it.
+    try css_buf.appendSlice(gpa, "\n/* edit */");
+    try writeTreeFile(io, work, "theme/assets/css/site.css", css_buf.items);
+    try std.testing.expectEqual(page_count, (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+
+    // Unchanged rebuild reuses all pages.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+}

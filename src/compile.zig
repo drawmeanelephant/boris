@@ -235,9 +235,8 @@ pub fn freezeSiteFromPageDb(
     if (include_nav_material) {
         const material = try html_nav.siteNavMaterial(gpa, g.nodes);
         defer gpa.free(material);
-        const digest = try gpa.alloc(u8, cache.hashBytes(material).len);
-        @memcpy(digest, &cache.hashBytes(material));
-        site_nav_digest = digest;
+        const hashed = cache.hashBytes(material);
+        site_nav_digest = try gpa.dupe(u8, &hashed);
     }
     if (recorder) |t| t.stop(.graph_validate);
 
@@ -3445,6 +3444,11 @@ const PageFingerprint = struct {
     hashed: u64,
 };
 
+const LayoutConstantDigests = struct {
+    layout: [32]u8,
+    theme: ?[32]u8,
+};
+
 fn fingerprintPage(
     gpa: std.mem.Allocator,
     page: DurablePage,
@@ -3453,8 +3457,8 @@ fn fingerprintPage(
     shared: *const SharedCompileState,
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
-    page_layout_bytes: []const []const u8,
-    page_theme_material: []const []const u8,
+    layout_digest: [32]u8,
+    theme_digest: ?[32]u8,
     site: *const FrozenSite,
     ref_node_map: *const wikilink.NodeMap,
     fragment_hits: *std.ArrayList(wikilink.IdLoc),
@@ -3537,7 +3541,8 @@ fn fingerprintPage(
 
     // Hash heading-/body-producing inputs once into the shared content digest
     // (reused by heading harvest), then fold that fixed 32-byte digest with
-    // target/layout/chrome/profile inputs into the page fingerprint (#1216).
+    // target, per-page non-body materials, and once-per-build constant
+    // layout/theme/nav digests into the outer page fingerprint (#1215, #1216).
     var content_hashed: u64 = 0;
     const content_digest = cache.computePageContentDigestCounted(
         page.entity_id,
@@ -3548,7 +3553,7 @@ fn fingerprintPage(
         &content_hashed,
     );
     var fp_hashed: u64 = 0;
-    const fp_bytes = cache.computePageFingerprintFromContentDigestCounted(
+    const fp_bytes = cache.computePageFingerprintFromDigestsCounted(
         options.target_name,
         page_sel_paths[page_idx],
         content_digest,
@@ -3557,9 +3562,9 @@ fn fingerprintPage(
             .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
             .head_material = head_material,
         },
-        page_layout_bytes[page_idx],
+        layout_digest,
         nav_material,
-        page_theme_material[page_idx],
+        theme_digest,
         &fp_hashed,
     );
     const hex = try fingerprintHex(fp_bytes, gpa);
@@ -3675,7 +3680,37 @@ fn computeFingerprintsAndDirty(
     var ref_node_map = try wikilink.buildNodeMap(gpa, site.nodes);
     defer ref_node_map.deinit(gpa);
 
+    // Hash each distinct selected layout's bytes and theme material once per
+    // target build; every page using that layout mixes the fixed-size digests.
+    var constant_digests: std.StringHashMapUnmanaged(LayoutConstantDigests) = .empty;
+    defer constant_digests.deinit(gpa);
+
     for (db.items(), 0..) |page, page_idx| {
+        const sel_path = page_sel_paths[page_idx];
+        const gop = try constant_digests.getOrPut(gpa, sel_path);
+        if (!gop.found_existing) {
+            var layout_hashed: u64 = 0;
+            const layout_digest = cache.constantDigestCounted(
+                cache.LAYOUT_DIGEST_DOMAIN,
+                page_layout_bytes[page_idx],
+                &layout_hashed,
+            );
+            var theme_hashed: u64 = 0;
+            const theme_digest: ?[32]u8 = if (page_theme_material[page_idx].len > 0)
+                cache.constantDigestCounted(
+                    cache.THEME_DIGEST_DOMAIN,
+                    page_theme_material[page_idx],
+                    &theme_hashed,
+                )
+            else
+                null;
+            if (options.timings) |t| t.bump(.hash_bytes, layout_hashed + theme_hashed);
+            gop.value_ptr.* = .{
+                .layout = layout_digest,
+                .theme = theme_digest,
+            };
+        }
+
         const fp = try fingerprintPage(
             gpa,
             page,
@@ -3684,8 +3719,8 @@ fn computeFingerprintsAndDirty(
             shared,
             page_layouts,
             page_sel_paths,
-            page_layout_bytes,
-            page_theme_material,
+            gop.value_ptr.layout,
+            gop.value_ptr.theme,
             site,
             &ref_node_map,
             &page_fragment_hits[page_idx],
