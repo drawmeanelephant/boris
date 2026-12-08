@@ -46,7 +46,6 @@ const nostr_emit = @import("nostr_emit.zig");
 const standard_site_reconcile = @import("standard_site_reconcile.zig");
 const standard_site_publish = @import("standard_site_publish.zig");
 const html_body = @import("html_body.zig");
-const source_io = @import("source_io.zig");
 const atproto_authorization = @import("atproto_authorization.zig");
 const atproto_dns_std = @import("atproto_dns_std.zig");
 const atproto_handle = @import("atproto_handle.zig");
@@ -1630,10 +1629,13 @@ fn buildStandardSiteProjection(io: Io, gpa: std.mem.Allocator, opts: Options, ou
         .textile => identity.InputFormat.textile,
         .cook => identity.InputFormat.cook,
     };
+    var retained_sources = pipeline.RetainedSources.init(gpa);
+    defer retained_sources.deinit();
     var result = pipeline.compile(io, gpa, .{
         .content_root = content_root,
         .quiet = opts.quiet,
         .input_format = input_format,
+        .retained_sources = &retained_sources,
     }) catch |err| {
         errPrint("error: unable to compile content: {s}\n", .{@errorName(err)});
         return .io_error;
@@ -1649,6 +1651,8 @@ fn buildStandardSiteProjection(io: Io, gpa: std.mem.Allocator, opts: Options, ou
             .content, .none => .content_error,
         };
     }
+    const preloaded_sources = retained_sources.slice();
+    std.debug.assert(preloaded_sources.len == result.pages.items.len);
 
     // Map the compiled page set onto the projection input shape. Output paths
     // are derived from the final entity ids exactly as the scanner does, so
@@ -1663,7 +1667,7 @@ fn buildStandardSiteProjection(io: Io, gpa: std.mem.Allocator, opts: Options, ou
     defer content_dir.close(io);
     var page_inputs: std.ArrayList(standard_site.PageInput) = .empty;
     defer page_inputs.deinit(gpa);
-    for (result.pages.items) |node| {
+    for (result.pages.items, 0..) |node, page_idx| {
         const output_path = identity.safeOutputRelativePath(arena, node.id) catch |err| {
             errPrint("error: unable to derive page output path: {s}\n", .{@errorName(err)});
             return .content_error;
@@ -1673,8 +1677,7 @@ fn buildStandardSiteProjection(io: Io, gpa: std.mem.Allocator, opts: Options, ou
         // the record bound; otherwise omit it — never substitute raw source or
         // rendered HTML for the projection.
         const text_content: ?[]const u8 = blk: {
-            const source = source_io.readPageAlloc(io, content_dir, node.source_path, gpa) catch break :blk null;
-            defer gpa.free(source);
+            const source = preloaded_sources[page_idx];
             const text = html_body.renderSourcePlainText(io, gpa, content_dir, &input_arena, source, node.source_path, output_path, .{
                 .input_format = input_format,
                 .nodes = result.pages.items,
@@ -4352,6 +4355,75 @@ test "runPipeline: --timings leaves exit codes and artifacts unchanged" {
     const manifest_bytes = try cwd.readFileAlloc(io, manifest_path, gpa, .unlimited);
     defer gpa.free(manifest_bytes);
     try std.testing.expect(std.mem.indexOf(u8, manifest_bytes, "\"pageCount\": 3") != null);
+}
+
+test "CLI black-box --timings page_reads == N for --rag-dir, --rag --complete, --context-dir, and --llms-path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const boris_bin = if (builtin.os.tag == .windows) "zig-out/bin/boris.exe" else "./zig-out/bin/boris";
+    const fixture = "docs/contracts/fixtures/valid/content";
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/cli-proj-reads", .{tmp.sub_path});
+    defer gpa.free(base);
+    try Io.Dir.cwd().createDirPath(io, base);
+
+    const rag_dir = try std.fmt.allocPrint(gpa, "{s}/rag", .{base});
+    defer gpa.free(rag_dir);
+    const rag_complete_dir = try std.fmt.allocPrint(gpa, "{s}/rag-complete", .{base});
+    defer gpa.free(rag_complete_dir);
+    const context_dir = try std.fmt.allocPrint(gpa, "{s}/context", .{base});
+    defer gpa.free(context_dir);
+    const llms_path = try std.fmt.allocPrint(gpa, "{s}/llms.txt", .{base});
+    defer gpa.free(llms_path);
+
+    const Case = struct {
+        mode: []const u8,
+        argv: []const []const u8,
+    };
+    const cases = [_]Case{
+        .{ .mode = "rag", .argv = &.{ boris_bin, "--input", fixture, "--rag-dir", rag_dir, "--timings", "--quiet" } },
+        .{ .mode = "rag", .argv = &.{ boris_bin, "--input", fixture, "--rag", "--complete", "--rag-dir", rag_complete_dir, "--timings", "--quiet" } },
+        .{ .mode = "context", .argv = &.{ boris_bin, "--input", fixture, "--context-dir", context_dir, "--timings", "--quiet" } },
+        .{ .mode = "llms", .argv = &.{ boris_bin, "--input", fixture, "--llms-path", llms_path, "--timings", "--quiet" } },
+    };
+
+    const TimingsReport = struct {
+        format: []const u8,
+        mode: []const u8,
+        counters: struct {
+            page_reads: u64,
+        },
+    };
+
+    for (cases) |c| {
+        const res = try std.process.run(gpa, io, .{ .argv = c.argv });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        try std.testing.expectEqualStrings("", res.stderr);
+
+        var parsed = try std.json.parseFromSlice(TimingsReport, gpa, res.stdout, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("boris-timings", parsed.value.format);
+        try std.testing.expectEqualStrings(c.mode, parsed.value.mode);
+        try std.testing.expectEqual(@as(u64, 3), parsed.value.counters.page_reads);
+    }
+
+    // Verify expected projection outputs were actually emitted.
+    const cwd = Io.Dir.cwd();
+    const rag_pack = try std.fmt.allocPrint(gpa, "{s}/working-1.md", .{rag_dir});
+    defer gpa.free(rag_pack);
+    const rag_catalog = try std.fmt.allocPrint(gpa, "{s}/catalog.jsonl", .{rag_complete_dir});
+    defer gpa.free(rag_catalog);
+    const ctx_bundle = try std.fmt.allocPrint(gpa, "{s}/bundle.md", .{context_dir});
+    defer gpa.free(ctx_bundle);
+    for ([_][]const u8{ rag_pack, rag_catalog, ctx_bundle, llms_path }) |p| {
+        const bytes = try cwd.readFileAlloc(io, p, gpa, .unlimited);
+        defer gpa.free(bytes);
+        try std.testing.expect(bytes.len > 0);
+    }
 }
 
 test "runPipeline: HTML missing content root exits 3" {

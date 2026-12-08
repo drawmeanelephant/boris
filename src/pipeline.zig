@@ -51,6 +51,42 @@ pub const Options = struct {
     sink: ?artifact_sink.Sink = null,
 };
 
+/// GPA-owned immutable page source buffers retained across `pipeline.compile`.
+///
+/// Positional invariant: populated only when `compile` succeeds (`result.ok`),
+/// and reordered after `graph.freeze` so `items.items.len == result.pages.items.len`
+/// and `items.items[i]` holds the raw source bytes for frozen
+/// `result.pages.items[i]` (indexed by `page.index`). On failure, `items`
+/// remains empty.
+///
+/// Ownership is explicit and decoupled from `Result`: the caller initializes
+/// `RetainedSources.init(gpa)` and owns `defer retained.deinit()`, so downstream
+/// projections reuse already-read sources and release them as soon as emission
+/// finishes instead of pinning raw source bytes inside `Result`.
+pub const RetainedSources = struct {
+    gpa: std.mem.Allocator,
+    items: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) RetainedSources {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn clear(self: *RetainedSources) void {
+        for (self.items.items) |buf| self.gpa.free(buf);
+        self.items.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *RetainedSources) void {
+        for (self.items.items) |buf| self.gpa.free(buf);
+        self.items.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    pub fn slice(self: *const RetainedSources) []const []const u8 {
+        return self.items.items;
+    }
+};
+
 /// Shared load options for IR and RAG (no output paths).
 pub const CompileOptions = struct {
     content_root: []const u8 = "content",
@@ -64,6 +100,11 @@ pub const CompileOptions = struct {
     /// model. Default false so publication and analysis compiles do not pay
     /// for a second metadata copy they never emit.
     collect_source_model: bool = false,
+    /// Optional caller-owned container to receive already-read raw page source
+    /// bytes aligned 1:1 with frozen `result.pages.items` on success. Default
+    /// null so IR/graph/scan/RSS callers release source bytes before `compile`
+    /// returns.
+    retained_sources: ?*RetainedSources = null,
 };
 
 pub const PageEntry = graph_mod.Node;
@@ -431,8 +472,11 @@ fn resolveDependencies(
 pub const PopulateDependencyOptions = struct {
     quiet: bool = false,
     input_format: identity.InputFormat = .markdown,
-    /// Optional preloaded immutable source bytes parallel to `nodes`. When set,
-    /// dependency indexing reuses them instead of rereading pages from disk.
+    /// Optional preloaded immutable source bytes matching `nodes` positionally
+    /// 1:1 (`preloaded[i]` must hold the raw source bytes for `nodes[i]`).
+    /// Callers constructing `nodes` from `PageDb.items()` must preserve `PageDb`
+    /// scan order rather than frozen `id` order; debug builds assert equal lengths.
+    /// When set, dependency indexing reuses them instead of rereading pages from disk.
     preloaded_sources: ?[]const []const u8 = null,
     recorder: ?*timings.Recorder = null,
     sink: ?*diag.Collector = null,
@@ -478,6 +522,10 @@ pub fn populateDependencyIndexFormat(
     });
 }
 
+/// Populate `index` with direct parent, wiki-link, documentation-link, and
+/// include edges for `nodes`. When `options.preloaded_sources` is non-null, it
+/// must match `nodes` positionally 1:1 (`preloaded[i]` is the raw source for
+/// `nodes[i]`, matching `PageDb.items()` order when called from `compile.zig`).
 pub fn populateDependencyIndexWithOptions(
     io: Io,
     gpa: std.mem.Allocator,
@@ -874,6 +922,8 @@ fn promoteSourcePage(
 }
 
 pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result {
+    if (options.retained_sources) |rs| rs.clear();
+
     var result: Result = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
         .pages = .empty,
@@ -1012,18 +1062,20 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
     // --- 2–3. Read, parse, promote durable metadata only --------------------
     var db = page_mod.PageDb.init(gpa, retain);
     defer db.deinit();
-    // Retain promoted page sources only until `resolveDependencies` completes
-    // below, then release them before returning `Result`.
+    // Retain promoted page sources across `resolveDependencies`, and transfer
+    // them (in frozen `result.pages` order) to `options.retained_sources` when
+    // requested; otherwise release them before returning `Result`.
+    const source_gpa = if (options.retained_sources) |rs| rs.gpa else gpa;
     var page_sources: std.ArrayList([]const u8) = .empty;
     defer {
-        for (page_sources.items) |s| gpa.free(s);
-        page_sources.deinit(gpa);
+        for (page_sources.items) |s| source_gpa.free(s);
+        page_sources.deinit(source_gpa);
     }
 
     // Per-file scratch: freed after each promote unless handed to `page_sources`.
     if (options.timings) |t| t.start(.parse);
     for (scan_list.items()) |disc| {
-        const source = sources.readPage(disc.source_path, gpa) catch |err| {
+        const source = sources.readPage(disc.source_path, source_gpa) catch |err| {
             try result.diagnostics.append(gpa, .{
                 .severity = .error_,
                 .code = .EIO,
@@ -1039,7 +1091,7 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         };
         if (options.timings) |t| t.bump(.page_reads, 1);
         var keep_source = false;
-        defer if (!keep_source) gpa.free(source);
+        defer if (!keep_source) source_gpa.free(source);
 
         const parsed = parser.parse(source);
         if (options.collect_source_model) {
@@ -1180,7 +1232,7 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
 
         // Promote copies all durable strings into retain before source free.
         try db.promote(disc, final_id, parsed.doc.meta.id != null, parsed.doc.meta, parsed.doc.body_offset, recipe);
-        try page_sources.append(gpa, source);
+        try page_sources.append(source_gpa, source);
         keep_source = true;
     }
     if (options.timings) |t| t.stop(.parse);
@@ -1239,12 +1291,34 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         return result;
     }
 
+    // Capture pre-freeze id -> source mapping before `graph_mod.freeze` sorts
+    // `result.pages.items` by entity id in place. Validation succeeded above,
+    // so every entity id is unique.
+    var source_by_id: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer source_by_id.deinit(gpa);
+    if (options.retained_sources != null) {
+        try source_by_id.ensureTotalCapacity(gpa, @intCast(result.pages.items.len));
+        for (result.pages.items, page_sources.items) |page, src| {
+            source_by_id.putAssumeCapacityNoClobber(page.id, src);
+        }
+    }
+
     // --- 6. Freeze only after clean validation ------------------------------
     // TODO: wire layout_path when CompileOptions gains one; layouts not on IR options yet.
     const frozen = try graph_mod.freeze(gpa, result.pages.items, null);
     defer gpa.free(frozen.edges);
     try freezeDependencyIndex(gpa, &result);
     result.graph_frozen = frozen.frozen;
+
+    if (options.retained_sources) |rs| {
+        try rs.items.ensureTotalCapacity(source_gpa, result.pages.items.len);
+        for (result.pages.items) |page| {
+            rs.items.appendAssumeCapacity(source_by_id.get(page.id).?);
+        }
+        // Ownership of every source slice moved to `rs.items`; clear
+        // `page_sources` so its defer only releases the temporary slice header.
+        page_sources.clearRetainingCapacity();
+    }
     return result;
 }
 
@@ -2489,4 +2563,70 @@ test "IR compile counts page reads on parse and UTF-8 failures and resolveDepend
         try std.testing.expectEqual(@as(u64, 2), fb_rec.counters[@backingInt(timings.Counter.page_reads)]);
         try std.testing.expectEqual(pre_res.edges.items.len, fb_res.edges.items.len);
     }
+}
+
+test "RetainedSources aligns with frozen pages across id overrides and clears on failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const a_src = "---\nid: z-last\ntitle: Last\n---\nBody for z-last.\n";
+    const m_src = "---\nid: a-first\ntitle: First\n---\nBody for a-first.\n";
+    const z_src = "---\nid: m-mid\ntitle: Mid\nparent: a-first\n---\nBody for m-mid.\n";
+    const files = [_]source_provider.File{
+        .{ .path = "a.md", .bytes = a_src },
+        .{ .path = "m.md", .bytes = m_src },
+        .{ .path = "z.md", .bytes = z_src },
+    };
+    var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+    defer mem.deinit();
+
+    var retained = RetainedSources.init(gpa);
+    defer retained.deinit();
+    var rec = timings.Recorder.init(io);
+    var result = try compile(io, gpa, .{
+        .content_root = "memory://id-order",
+        .quiet = true,
+        .timings = &rec,
+        .sources = .{ .memory = &mem },
+        .retained_sources = &retained,
+    });
+    defer result.deinit();
+
+    try std.testing.expect(result.ok);
+    try std.testing.expectEqual(@as(u64, 3), rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(usize, 3), result.pages.items.len);
+    try std.testing.expectEqual(@as(usize, 3), retained.slice().len);
+
+    // Frozen order is by entity id (`a-first`, `m-mid`, `z-last`), which inverts
+    // scan order (`a.md`, `m.md`, `z.md`). Retained sources must follow frozen order.
+    try std.testing.expectEqualStrings("a-first", result.pages.items[0].id);
+    try std.testing.expectEqual(@as(u32, 0), result.pages.items[0].index);
+    try std.testing.expectEqualStrings(m_src, retained.slice()[0]);
+
+    try std.testing.expectEqualStrings("m-mid", result.pages.items[1].id);
+    try std.testing.expectEqual(@as(u32, 1), result.pages.items[1].index);
+    try std.testing.expectEqualStrings(z_src, retained.slice()[1]);
+
+    try std.testing.expectEqualStrings("z-last", result.pages.items[2].id);
+    try std.testing.expectEqual(@as(u32, 2), result.pages.items[2].index);
+    try std.testing.expectEqualStrings(a_src, retained.slice()[2]);
+
+    // Reusing `retained` on a failing compile clears prior buffers and leaves it empty.
+    const bad_files = [_]source_provider.File{
+        .{ .path = "bad.md", .bytes = "---\nunknown_key: nope\n---\n# Bad\n" },
+    };
+    var bad_mem = try source_provider.Memory.init(gpa, &bad_files, .markdown);
+    defer bad_mem.deinit();
+    var bad_rec = timings.Recorder.init(io);
+    var bad_result = try compile(io, gpa, .{
+        .content_root = "memory://bad",
+        .quiet = true,
+        .timings = &bad_rec,
+        .sources = .{ .memory = &bad_mem },
+        .retained_sources = &retained,
+    });
+    defer bad_result.deinit();
+    try std.testing.expect(!bad_result.ok);
+    try std.testing.expectEqual(@as(u64, 1), bad_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(usize, 0), retained.slice().len);
 }

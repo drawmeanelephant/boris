@@ -13,7 +13,6 @@ const pipeline = @import("pipeline.zig");
 const identity = @import("identity.zig");
 const export_scope = @import("export_scope.zig");
 const target_mod = @import("target.zig");
-const source_io = @import("source_io.zig");
 const timings = @import("timings.zig");
 
 pub const format = "boris-context";
@@ -451,19 +450,22 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: ContextOptions) !ContextResult 
     if (std.fs.path.isAbsolute(opts.content_root)) return error.AbsoluteContentRoot;
     try target_mod.validateExportPath(io, gpa, opts.content_root, opts.out_dir);
 
+    var retained_sources = pipeline.RetainedSources.init(gpa);
+    defer retained_sources.deinit();
+
     var result = ContextResult{ .compile = try pipeline.compile(io, gpa, .{
         .content_root = opts.content_root,
         .quiet = opts.quiet,
         .input_format = opts.input_format,
         .timings = opts.timings,
+        .retained_sources = &retained_sources,
     }) };
     errdefer result.deinit();
     if (!result.compile.ok) return result;
+    const preloaded_sources = retained_sources.slice();
+    std.debug.assert(preloaded_sources.len == result.compile.pages.items.len);
 
-    const arena = result.compile.arena.allocator();
     const cwd = Io.Dir.cwd();
-    var content_dir = try cwd.openDir(io, opts.content_root, .{});
-    defer content_dir.close(io);
 
     var artifacts: std.ArrayList(PageArtifact) = .empty;
     defer artifacts.deinit(gpa);
@@ -481,7 +483,8 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: ContextOptions) !ContextResult 
     result.selected_pages = selected.len;
     result.relation_count = relationCountPages(selected);
     for (selected) |page| {
-        const source = try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
+        std.debug.assert(page.index < preloaded_sources.len);
+        const source = preloaded_sources[page.index];
         const digest = cache.hexDigest(cache.hashBytes(source));
         const page_doc = try renderPageDoc(gpa, page, source, &digest);
         const page_hash = hexDigest(page_doc);
@@ -604,4 +607,76 @@ test "scoped context explicitly marks its graph as full" {
     defer gpa.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"graph_scope\": \"full\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"selected_page_count\": 1") != null);
+}
+
+test "context export reuses compile sources with page_reads == N across unscoped, scoped, split, and id overrides" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/ctx-reads", .{tmp.sub_path});
+    defer gpa.free(base);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{base});
+    defer gpa.free(content);
+    const out_all = try std.fmt.allocPrint(gpa, "{s}/all", .{base});
+    defer gpa.free(out_all);
+    const out_scoped = try std.fmt.allocPrint(gpa, "{s}/scoped", .{base});
+    defer gpa.free(out_scoped);
+
+    const a_src = "---\nid: z-last\ntitle: Last\n---\n# Last\n\nContext Z-LAST.\n";
+    const m_src = "---\nid: a-first\ntitle: First\n---\n# First\n\nContext A-FIRST.\n";
+    const z_src = "---\nid: m-mid\ntitle: Mid\nparent: a-first\n---\n# Mid\n\nContext M-MID.\n";
+
+    try Io.Dir.cwd().createDirPath(io, content);
+    var content_dir = try Io.Dir.cwd().openDir(io, content, .{});
+    defer content_dir.close(io);
+    try content_dir.writeFile(io, .{ .sub_path = "a.md", .data = a_src });
+    try content_dir.writeFile(io, .{ .sub_path = "m.md", .data = m_src });
+    try content_dir.writeFile(io, .{ .sub_path = "z.md", .data = z_src });
+
+    var all_rec = timings.Recorder.init(io);
+    var all_res = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = out_all,
+        .quiet = true,
+        .timings = &all_rec,
+    });
+    defer all_res.deinit();
+    try std.testing.expect(all_res.ok());
+    try std.testing.expectEqual(@as(u64, 3), all_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    var all_dir = try Io.Dir.cwd().openDir(io, out_all, .{});
+    defer all_dir.close(io);
+    const first_doc = try readFileAlloc(io, all_dir, "pages/a-first.md", gpa);
+    defer gpa.free(first_doc);
+    try std.testing.expect(std.mem.indexOf(u8, first_doc, "Context A-FIRST.") != null);
+    const mid_doc = try readFileAlloc(io, all_dir, "pages/m-mid.md", gpa);
+    defer gpa.free(mid_doc);
+    try std.testing.expect(std.mem.indexOf(u8, mid_doc, "Context M-MID.") != null);
+    const last_doc = try readFileAlloc(io, all_dir, "pages/z-last.md", gpa);
+    defer gpa.free(last_doc);
+    try std.testing.expect(std.mem.indexOf(u8, last_doc, "Context Z-LAST.") != null);
+
+    var scoped_rec = timings.Recorder.init(io);
+    var scoped_res = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = out_scoped,
+        .scope = "m-mid",
+        .split_size = 1024,
+        .quiet = true,
+        .timings = &scoped_rec,
+    });
+    defer scoped_res.deinit();
+    try std.testing.expect(scoped_res.ok());
+    try std.testing.expectEqual(@as(u64, 3), scoped_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(usize, 2), scoped_res.selected_pages);
+    try std.testing.expect(scoped_res.part_count >= 1);
+
+    var scoped_dir = try Io.Dir.cwd().openDir(io, out_scoped, .{});
+    defer scoped_dir.close(io);
+    const part1 = try readFileAlloc(io, scoped_dir, "parts/part-1.md", gpa);
+    defer gpa.free(part1);
+    try std.testing.expect(std.mem.indexOf(u8, part1, "Context A-FIRST.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, part1, "Context Z-LAST.") == null);
 }

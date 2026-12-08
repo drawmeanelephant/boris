@@ -660,7 +660,15 @@ fn adapterIdentity(input_format: identity.InputFormat) []const u8 {
 }
 
 /// GPA-owned page source buffers retained from `promoteScannedPages` for the
-/// duration of a single compile run, parallel to `PageDb.items()`.
+/// duration of a single compile run.
+///
+/// Positional invariant: `items.items` is aligned 1:1 with `PageDb.items()`
+/// (`items.items[i]` holds the immutable raw source bytes for `db.items()[i]`).
+/// Each entry is appended immediately after `db.promote(...)`, and `PageDb`
+/// preserves scan order throughout the run (`FrozenSite.nodes` is sorted
+/// separately by entity id). Callers passing `items.items` to
+/// `SharedCompileState.init` or `pipeline.populateDependencyIndexWithOptions`
+/// must index by `PageDb` position, never by frozen graph index.
 const RetainedSources = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList([]const u8) = .empty,
@@ -1012,9 +1020,11 @@ fn buildSharedDoclinkNodeMap(gpa: std.mem.Allocator, site: ?*const FrozenSite) !
 /// this function returns (success or error). This function never resets the
 /// arena; it only allocates into it.
 ///
-/// PageDb metadata must already be durable (from `loadAndPromote`). This
-/// function re-reads source for the body only — parse views stay on the
-/// Whiteboard until return.
+/// PageDb metadata must already be durable (from `loadAndPromote`). When
+/// `render_opts.source_bytes` is provided, rendering reuses those immutable
+/// bytes directly; otherwise it falls back to reading source for the body
+/// only (and bumps `page_reads`). Parse views stay on the Whiteboard until
+/// return.
 ///
 /// `{{toc}}` is built from rendered body HTML (page-local; no graph required).
 fn renderPageSlots(
