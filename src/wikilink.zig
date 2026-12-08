@@ -450,6 +450,10 @@ pub const ResolveOptions = struct {
     /// `null` keeps the site's relative hrefs byte-for-byte. `base_url`
     /// carries no trailing slash.
     base_url: ?[]const u8 = null,
+    /// When non-null, fragment-bearing hits are appended here during the same
+    /// body scan so callers can build and validate against a heading index
+    /// after fingerprinting (#1216). Views into the scanned bodies.
+    fragment_hits: ?*std.ArrayList(IdLoc) = null,
 };
 
 fn failFragmentDetail(
@@ -496,6 +500,32 @@ fn checkFragment(
             if (fail_out) |f| f.set(line, column, entity_id, locus);
             return error.ReferenceMissing;
         },
+    }
+}
+
+/// Validate previously captured fragment hits against a heading index. Used by
+/// callers that build the index after fingerprinting (#1216). Mirrors
+/// `checkFragment` diagnostics exactly: an unknown entity is reported without
+/// the fragment so the message names the missing page, and an unknown fragment
+/// names the `entity#fragment` pair.
+pub fn validateFragmentHits(
+    hits: []const IdLoc,
+    heading_index: *const HeadingIndex,
+    fail_out: ?*FailInfo,
+) WikiError!void {
+    for (hits) |loc| {
+        const frag = loc.fragment orelse continue;
+        switch (heading_index.lookup(loc.id, frag)) {
+            .ok => {},
+            .unknown_fragment => {
+                failFragmentDetail(fail_out, loc.line, loc.column, loc.id, frag, loc.locus);
+                return error.ReferenceMissing;
+            },
+            .unknown_entity => {
+                if (fail_out) |f| f.set(loc.line, loc.column, loc.id, loc.locus);
+                return error.ReferenceMissing;
+            },
+        }
     }
 }
 
@@ -621,8 +651,9 @@ fn rewriteWithNodeMap(
     return try out.toOwnedSlice(allocator);
 }
 
-/// First-seen location of a wiki entity id (for fingerprint diagnostics).
-const IdLoc = struct {
+/// First-seen location of a wiki entity id (for fingerprint diagnostics)
+/// or a captured fragment-bearing hit for deferred fragment validation.
+pub const IdLoc = struct {
     id: []const u8,
     line: u32,
     column: u32,
@@ -647,6 +678,15 @@ fn collectIdsFromBody(
     for (hits.items) |h| {
         if (h.fragment) |frag| {
             try checkFragment(opts, h.entity_id, frag, h.line, h.column, body_path, fail_out);
+            if (opts.fragment_hits) |fh| {
+                try fh.append(allocator, .{
+                    .id = h.entity_id,
+                    .line = h.line,
+                    .column = h.column,
+                    .locus = body_path,
+                    .fragment = h.fragment,
+                });
+            }
         }
         try appendUniqueIdLocHashed(locs, seen, allocator, .{
             .id = h.entity_id,
@@ -1413,6 +1453,99 @@ test "HeadingIndex lookup distinguishes unknown entity from unknown fragment" {
     try std.testing.expectEqual(HeadingIndex.Lookup.ok, idx.lookup("p", "sec"));
     try std.testing.expectEqual(HeadingIndex.Lookup.unknown_fragment, idx.lookup("p", "nope"));
     try std.testing.expectEqual(HeadingIndex.Lookup.unknown_entity, idx.lookup("gone", "sec"));
+}
+
+test "validateFragmentHits mirrors checkFragment diagnostics and line_base" {
+    const gpa = std.testing.allocator;
+    var idx: HeadingIndex = .{};
+    defer idx.deinit(gpa);
+    try idx.putOwned(gpa, "guides/overview", &.{"section-one"});
+
+    // Valid hits pass and fragment-less hits are ignored.
+    var ok_hits = [_]IdLoc{
+        .{ .id = "guides/overview", .line = 1, .column = 1, .locus = "a.md", .fragment = "section-one" },
+        .{ .id = "guides/overview", .line = 2, .column = 1, .locus = "a.md", .fragment = null },
+    };
+    var ok_fail: FailInfo = .{};
+    try validateFragmentHits(&ok_hits, &idx, &ok_fail);
+
+    // Unknown fragment names entity#fragment and respects line_base.
+    var frag_fail: FailInfo = .{ .line_base = 4 };
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{.{
+            .id = "guides/overview",
+            .line = 3,
+            .column = 4,
+            .locus = "b.md",
+            .fragment = "nope",
+        }},
+        &idx,
+        &frag_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/overview#nope", frag_fail.detail());
+    try std.testing.expectEqualStrings("b.md", frag_fail.locus());
+    try std.testing.expectEqual(@as(u32, 7), frag_fail.line);
+    try std.testing.expectEqual(@as(u32, 4), frag_fail.column);
+
+    // Unknown entity names the page without '#'.
+    var ent_fail: FailInfo = .{};
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{.{
+            .id = "guides/typo",
+            .line = 5,
+            .column = 6,
+            .locus = "c.md",
+            .fragment = "section-one",
+        }},
+        &idx,
+        &ent_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/typo", ent_fail.detail());
+    try std.testing.expect(std.mem.indexOfScalar(u8, ent_fail.detail(), '#') == null);
+
+    // Failure stops at the first bad hit in order.
+    var ordered_fail: FailInfo = .{};
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{
+            .{ .id = "guides/overview", .line = 7, .column = 1, .locus = "d.md", .fragment = "first-bad" },
+            .{ .id = "guides/overview", .line = 8, .column = 1, .locus = "d.md", .fragment = "second-bad" },
+        },
+        &idx,
+        &ordered_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/overview#first-bad", ordered_fail.detail());
+}
+
+test "referenceMaterialMulti captures repeated fragment hits across page and includes" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{
+        .id = "guides/overview",
+        .source_path = "guides/overview.md",
+        .title = "Overview",
+        .role = .trunk,
+        .index = 0,
+    }};
+    const bodies = [_][]const u8{
+        "First [[guides/overview#sec-a]] and [[guides/overview#sec-b]] and [[guides/overview]].",
+        "Included [[guides/overview#sec-c]].",
+    };
+    const paths = [_][]const u8{ "index.md", "includes/part.md" };
+    var captured: std.ArrayList(IdLoc) = .empty;
+    defer captured.deinit(gpa);
+
+    const material = try referenceMaterialMulti(gpa, &bodies, &paths, &nodes, null, .{
+        .heading_index = null,
+        .validate_fragments = false,
+        .fragment_hits = &captured,
+    });
+    defer gpa.free(material);
+
+    try std.testing.expectEqual(@as(usize, 3), captured.items.len);
+    try std.testing.expectEqualStrings("sec-a", captured.items[0].fragment.?);
+    try std.testing.expectEqualStrings("index.md", captured.items[0].locus);
+    try std.testing.expectEqualStrings("sec-b", captured.items[1].fragment.?);
+    try std.testing.expectEqualStrings("sec-c", captured.items[2].fragment.?);
+    try std.testing.expectEqualStrings("includes/part.md", captured.items[2].locus);
 }
 
 test "plan path reports missing entity, not missing heading, for [[typo#frag]]" {

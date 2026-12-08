@@ -391,7 +391,9 @@ published as IR or RAG semantic edges.
 On `--incremental`, a page is **reused** only when all of the following hold:
 
 1. Prior `dist/.boris-cache/manifest.json` parses and its `format_version`
-   equals the fingerprint discriminator (`boris-cache-v5-constant-digests`).
+   equals the fingerprint discriminator (`boris-cache-v6-content-digest`,
+   which folds a shared per-page content digest reused by heading harvest
+   alongside the once-per-build constant layout/theme digests).
 2. A manifest entry matches the page’s `entity_id`, `output_path`, effective
    `selected_layout`, and current **input** fingerprint (source / includes /
    selected layout path + digest / target / nav digest / theme digest).

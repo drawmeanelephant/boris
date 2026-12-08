@@ -41,7 +41,7 @@ Expected `data-layout` markers:
 
 Rule order permutations must produce byte-identical HTML. Full vs
 `--incremental` repeated runs must match (cache format
-`boris-cache-v5-constant-digests`).
+`boris-cache-v6-content-digest`).
 
 ## Failure cases
 
