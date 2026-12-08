@@ -252,6 +252,259 @@ const Inputs = struct {
     touches: FileBinding,
 };
 
+const edge_kind_count = std.meta.fieldNames(EdgeKind).len;
+
+const ArtifactRelations = struct {
+    check_ids: []const []const u8 = &.{},
+    claim_ids: []const []const u8 = &.{},
+};
+
+const CheckRelations = struct {
+    finding_ids: []const []const u8 = &.{},
+    subject_artifact_ids: []const []const u8 = &.{},
+    supporting_artifact_ids: []const []const u8 = &.{},
+    supported_claim_ids: []const []const u8 = &.{},
+    supported_claim_names: []const []const u8 = &.{},
+};
+
+fn artifactIndexOf(
+    index_by_path: *const std.StringHashMapUnmanaged(usize),
+    artifact_node_id: []const u8,
+) ?usize {
+    if (!std.mem.startsWith(u8, artifact_node_id, "artifact:")) return null;
+    return index_by_path.get(artifact_node_id["artifact:".len..]);
+}
+
+fn findCheckIndex(checks: *const [3]ParsedCheck, check_node_id: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, check_node_id, "check:")) return null;
+    const id = check_node_id["check:".len..];
+    for (checks, 0..) |check, idx| {
+        if (std.mem.eql(u8, check.id, id)) return idx;
+    }
+    return null;
+}
+
+const RelationIndex = struct {
+    artifacts: []const ArtifactRelations,
+    checks: [3]CheckRelations,
+    edges_by_kind: [edge_kind_count][]const Edge,
+
+    fn build(
+        gpa: std.mem.Allocator,
+        inventory: *const artifact_inventory.Inventory,
+        parsed_checks: *const ParsedChecks,
+        edges: []const Edge,
+    ) std.mem.Allocator.Error!RelationIndex {
+        const artifact_count = inventory.records.len;
+        var artifact_index_by_path: std.StringHashMapUnmanaged(usize) = .empty;
+        defer artifact_index_by_path.deinit(gpa);
+        if (std.math.cast(u32, artifact_count)) |cap| {
+            try artifact_index_by_path.ensureTotalCapacity(gpa, cap);
+        }
+        for (inventory.records, 0..) |record, idx| {
+            try artifact_index_by_path.put(gpa, record.path, idx);
+        }
+
+        const CheckCounts = struct {
+            finding: usize = 0,
+            subject: usize = 0,
+            supporting: usize = 0,
+            claim: usize = 0,
+        };
+        var kind_counts: [edge_kind_count]usize = @splat(0);
+        var check_counts: [3]CheckCounts = @splat(.{});
+        const artifact_check_counts = try gpa.alloc(usize, artifact_count);
+        defer gpa.free(artifact_check_counts);
+        @memset(artifact_check_counts, 0);
+
+        for (edges) |edge| {
+            kind_counts[@backingInt(edge.kind)] += 1;
+            switch (edge.kind) {
+                .target_owns_artifact, .claim_limited_by => {},
+                .artifact_subject_of_check => {
+                    if (artifactIndexOf(&artifact_index_by_path, edge.from)) |a_idx| {
+                        artifact_check_counts[a_idx] += 1;
+                    }
+                    if (findCheckIndex(&parsed_checks.checks, edge.to)) |c_idx| {
+                        check_counts[c_idx].subject += 1;
+                    }
+                },
+                .artifact_supports_check => {
+                    if (artifactIndexOf(&artifact_index_by_path, edge.from)) |a_idx| {
+                        artifact_check_counts[a_idx] += 1;
+                    }
+                    if (findCheckIndex(&parsed_checks.checks, edge.to)) |c_idx| {
+                        check_counts[c_idx].supporting += 1;
+                    }
+                },
+                .check_reported_finding => {
+                    if (findCheckIndex(&parsed_checks.checks, edge.from)) |c_idx| {
+                        check_counts[c_idx].finding += 1;
+                    }
+                },
+                .check_supports_claim => {
+                    if (findCheckIndex(&parsed_checks.checks, edge.from)) |c_idx| {
+                        check_counts[c_idx].claim += 1;
+                    }
+                },
+            }
+        }
+
+        const edges_storage = try gpa.alloc(Edge, edges.len);
+        var edges_by_kind_mut: [edge_kind_count][]Edge = undefined;
+        var kind_cursors: [edge_kind_count]usize = @splat(0);
+        var edge_offset: usize = 0;
+        for (kind_counts, 0..) |count, k| {
+            edges_by_kind_mut[k] = edges_storage[edge_offset .. edge_offset + count];
+            edge_offset += count;
+        }
+
+        var check_finding_bufs: [3][][]const u8 = undefined;
+        var check_subject_bufs: [3][][]const u8 = undefined;
+        var check_supporting_bufs: [3][][]const u8 = undefined;
+        var check_claim_bufs: [3][][]const u8 = undefined;
+        var check_claim_name_bufs: [3][][]const u8 = undefined;
+        var total_check_refs: usize = 0;
+        for (check_counts) |cc| {
+            total_check_refs += cc.finding + cc.subject + cc.supporting + cc.claim * 2;
+        }
+        const check_refs_storage = try gpa.alloc([]const u8, total_check_refs);
+        var check_ref_offset: usize = 0;
+        for (check_counts, 0..) |cc, c_idx| {
+            check_finding_bufs[c_idx] = check_refs_storage[check_ref_offset .. check_ref_offset + cc.finding];
+            check_ref_offset += cc.finding;
+            check_subject_bufs[c_idx] = check_refs_storage[check_ref_offset .. check_ref_offset + cc.subject];
+            check_ref_offset += cc.subject;
+            check_supporting_bufs[c_idx] = check_refs_storage[check_ref_offset .. check_ref_offset + cc.supporting];
+            check_ref_offset += cc.supporting;
+            check_claim_bufs[c_idx] = check_refs_storage[check_ref_offset .. check_ref_offset + cc.claim];
+            check_ref_offset += cc.claim;
+            check_claim_name_bufs[c_idx] = check_refs_storage[check_ref_offset .. check_ref_offset + cc.claim];
+            check_ref_offset += cc.claim;
+        }
+        var check_cursors: [3]CheckCounts = @splat(.{});
+
+        var total_artifact_checks: usize = 0;
+        for (artifact_check_counts) |count| total_artifact_checks += count;
+        const all_artifact_check_ids = try gpa.alloc([]const u8, total_artifact_checks);
+        const all_artifact_check_indices = try gpa.alloc(?usize, total_artifact_checks);
+        defer gpa.free(all_artifact_check_indices);
+        const artifact_check_cursors = try gpa.alloc(usize, artifact_count);
+        defer gpa.free(artifact_check_cursors);
+        var artifact_check_offset: usize = 0;
+        for (artifact_check_counts, 0..) |count, a_idx| {
+            artifact_check_cursors[a_idx] = artifact_check_offset;
+            artifact_check_offset += count;
+        }
+
+        for (edges) |edge| {
+            const k = @backingInt(edge.kind);
+            edges_by_kind_mut[k][kind_cursors[k]] = edge;
+            kind_cursors[k] += 1;
+            switch (edge.kind) {
+                .target_owns_artifact, .claim_limited_by => {},
+                .artifact_subject_of_check => {
+                    const maybe_c_idx = findCheckIndex(&parsed_checks.checks, edge.to);
+                    if (artifactIndexOf(&artifact_index_by_path, edge.from)) |a_idx| {
+                        const pos = artifact_check_cursors[a_idx];
+                        artifact_check_cursors[a_idx] += 1;
+                        all_artifact_check_ids[pos] = stripPrefix(edge.to, "check:");
+                        all_artifact_check_indices[pos] = maybe_c_idx;
+                    }
+                    if (maybe_c_idx) |c_idx| {
+                        const pos = check_cursors[c_idx].subject;
+                        check_cursors[c_idx].subject += 1;
+                        check_subject_bufs[c_idx][pos] = edge.from;
+                    }
+                },
+                .artifact_supports_check => {
+                    const maybe_c_idx = findCheckIndex(&parsed_checks.checks, edge.to);
+                    if (artifactIndexOf(&artifact_index_by_path, edge.from)) |a_idx| {
+                        const pos = artifact_check_cursors[a_idx];
+                        artifact_check_cursors[a_idx] += 1;
+                        all_artifact_check_ids[pos] = stripPrefix(edge.to, "check:");
+                        all_artifact_check_indices[pos] = maybe_c_idx;
+                    }
+                    if (maybe_c_idx) |c_idx| {
+                        const pos = check_cursors[c_idx].supporting;
+                        check_cursors[c_idx].supporting += 1;
+                        check_supporting_bufs[c_idx][pos] = edge.from;
+                    }
+                },
+                .check_reported_finding => {
+                    if (findCheckIndex(&parsed_checks.checks, edge.from)) |c_idx| {
+                        const pos = check_cursors[c_idx].finding;
+                        check_cursors[c_idx].finding += 1;
+                        check_finding_bufs[c_idx][pos] = edge.to;
+                    }
+                },
+                .check_supports_claim => {
+                    if (findCheckIndex(&parsed_checks.checks, edge.from)) |c_idx| {
+                        const pos = check_cursors[c_idx].claim;
+                        check_cursors[c_idx].claim += 1;
+                        check_claim_bufs[c_idx][pos] = edge.to;
+                        check_claim_name_bufs[c_idx][pos] = stripPrefix(edge.to, "claim:");
+                    }
+                },
+            }
+        }
+
+        var total_artifact_claims: usize = 0;
+        for (all_artifact_check_indices) |maybe_c_idx| {
+            if (maybe_c_idx) |c_idx| {
+                total_artifact_claims += check_claim_name_bufs[c_idx].len;
+            }
+        }
+        const all_artifact_claim_ids = try gpa.alloc([]const u8, total_artifact_claims);
+        const artifacts = try gpa.alloc(ArtifactRelations, artifact_count);
+        var check_cursor: usize = 0;
+        var claim_cursor: usize = 0;
+        for (artifact_check_counts, 0..) |count, a_idx| {
+            const check_start = check_cursor;
+            const check_end = check_start + count;
+            const claim_start = claim_cursor;
+            for (all_artifact_check_indices[check_start..check_end]) |maybe_c_idx| {
+                if (maybe_c_idx) |c_idx| {
+                    const claims = check_claim_name_bufs[c_idx];
+                    @memcpy(all_artifact_claim_ids[claim_cursor..][0..claims.len], claims);
+                    claim_cursor += claims.len;
+                }
+            }
+            artifacts[a_idx] = .{
+                .check_ids = all_artifact_check_ids[check_start..check_end],
+                .claim_ids = all_artifact_claim_ids[claim_start..claim_cursor],
+            };
+            check_cursor = check_end;
+        }
+
+        var checks_out: [3]CheckRelations = undefined;
+        for (0..3) |c_idx| {
+            checks_out[c_idx] = .{
+                .finding_ids = check_finding_bufs[c_idx],
+                .subject_artifact_ids = check_subject_bufs[c_idx],
+                .supporting_artifact_ids = check_supporting_bufs[c_idx],
+                .supported_claim_ids = check_claim_bufs[c_idx],
+                .supported_claim_names = check_claim_name_bufs[c_idx],
+            };
+        }
+
+        var edges_by_kind: [edge_kind_count][]const Edge = undefined;
+        for (edges_by_kind_mut, 0..) |slice, k| {
+            edges_by_kind[k] = slice;
+        }
+
+        return .{
+            .artifacts = artifacts,
+            .checks = checks_out,
+            .edges_by_kind = edges_by_kind,
+        };
+    }
+
+    fn edgesForKind(self: *const RelationIndex, kind: EdgeKind) []const Edge {
+        return self.edges_by_kind[@backingInt(kind)];
+    }
+};
+
 const Model = struct {
     arena: std.heap.ArenaAllocator,
     target: []const u8,
@@ -259,6 +512,7 @@ const Model = struct {
     parsed_checks: *const ParsedChecks,
     parsed_claims: *const ParsedClaims,
     parsed_touches: *const ParsedTouches,
+    relations: RelationIndex,
     overall_status: []const u8,
     /// Additive build provenance (#781): the opaque VCS revision token the
     /// producing binary was compiled from ("" when undetected). Never read
@@ -487,6 +741,8 @@ pub fn writeAfterTouches(
     try validateAllBindings(artifacts_binding, checks_binding, claims_binding, &inventory, &parsed_checks, &parsed_claims, &parsed_touches);
     try validateSemantics(arena_gpa, &inventory, &parsed_checks, &parsed_claims, &parsed_touches, checks_binding);
 
+    const relations = try RelationIndex.build(arena_gpa, &inventory, &parsed_checks, parsed_touches.edges);
+
     const model = Model{
         .arena = arena,
         .target = target,
@@ -494,6 +750,7 @@ pub fn writeAfterTouches(
         .parsed_checks = &parsed_checks,
         .parsed_claims = &parsed_claims,
         .parsed_touches = &parsed_touches,
+        .relations = relations,
         .overall_status = deriveOverallStatus(&parsed_checks.checks, &parsed_claims.claims),
         .vcs_revision = options.vcs_revision,
         .bindings = .{
@@ -762,55 +1019,6 @@ fn stripPrefix(value: []const u8, prefix: []const u8) []const u8 {
     return value;
 }
 
-/// Collect related check ids (without the `check:` prefix) for an artifact,
-/// from validated Touch Atlas edges only, in canonical edge order.
-fn relatedCheckIdsForArtifact(
-    gpa: std.mem.Allocator,
-    model: *const Model,
-    artifact_id: []const u8,
-) ![][]const u8 {
-    var ids: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (ids.items) |id| gpa.free(id);
-        ids.deinit(gpa);
-    }
-    for (model.parsed_touches.edges) |edge| {
-        if (edge.kind != .artifact_subject_of_check and edge.kind != .artifact_supports_check) continue;
-        if (!std.mem.eql(u8, edge.from, artifact_id)) continue;
-        try ids.append(gpa, try gpa.dupe(u8, stripPrefix(edge.to, "check:")));
-    }
-    return ids.toOwnedSlice(gpa);
-}
-
-/// Collect related claim ids (without the `claim:` prefix) for an artifact,
-/// from the claims supported by its related checks, in canonical edge order.
-fn relatedClaimIdsForArtifact(
-    gpa: std.mem.Allocator,
-    model: *const Model,
-    artifact_id: []const u8,
-) ![][]const u8 {
-    var related_checks: std.ArrayList([]const u8) = .empty;
-    defer related_checks.deinit(gpa);
-    for (model.parsed_touches.edges) |edge| {
-        if (edge.kind != .artifact_subject_of_check and edge.kind != .artifact_supports_check) continue;
-        if (!std.mem.eql(u8, edge.from, artifact_id)) continue;
-        try related_checks.append(gpa, edge.to);
-    }
-    var ids: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (ids.items) |id| gpa.free(id);
-        ids.deinit(gpa);
-    }
-    for (related_checks.items) |check_id| {
-        for (model.parsed_touches.edges) |edge| {
-            if (edge.kind != .check_supports_claim) continue;
-            if (!std.mem.eql(u8, edge.from, check_id)) continue;
-            try ids.append(gpa, try gpa.dupe(u8, stripPrefix(edge.to, "claim:")));
-        }
-    }
-    return ids.toOwnedSlice(gpa);
-}
-
 fn writeRelationArray(
     out: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
@@ -826,18 +1034,7 @@ fn writeRelationArray(
 fn renderArtifacts(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *const Model) !void {
     try out.appendSlice(gpa, "  \"artifacts\": [\n");
     for (model.inventory.records, 0..) |record, index| {
-        const artifact_id = try std.mem.concat(gpa, u8, &.{ "artifact:", record.path });
-        defer gpa.free(artifact_id);
-        const related_checks = try relatedCheckIdsForArtifact(gpa, model, artifact_id);
-        defer {
-            for (related_checks) |id| gpa.free(id);
-            gpa.free(related_checks);
-        }
-        const related_claims = try relatedClaimIdsForArtifact(gpa, model, artifact_id);
-        defer {
-            for (related_claims) |id| gpa.free(id);
-            gpa.free(related_claims);
-        }
+        const relations = model.relations.artifacts[index];
 
         try out.appendSlice(gpa, "    {\n");
         try out.appendSlice(gpa, "      \"inventory_index\": ");
@@ -857,9 +1054,9 @@ fn renderArtifacts(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *cons
             try json_out.writeString(out, gpa, &record.sha256);
         }
         try out.appendSlice(gpa, ",\n");
-        try writeRelationArray(out, gpa, "related_check_ids", related_checks);
+        try writeRelationArray(out, gpa, "related_check_ids", relations.check_ids);
         try out.appendSlice(gpa, ",\n");
-        try writeRelationArray(out, gpa, "related_claim_ids", related_claims);
+        try writeRelationArray(out, gpa, "related_claim_ids", relations.claim_ids);
         try out.appendSlice(gpa, "\n    }");
         if (index + 1 < model.inventory.records.len) try out.append(gpa, ',');
         try out.append(gpa, '\n');
@@ -870,29 +1067,7 @@ fn renderArtifacts(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *cons
 fn renderChecks(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *const Model) !void {
     try out.appendSlice(gpa, "  \"checks\": [\n");
     for (model.parsed_checks.checks, 0..) |check, check_index| {
-        const check_id = try std.mem.concat(gpa, u8, &.{ "check:", check.id });
-        defer gpa.free(check_id);
-
-        var finding_ids: std.ArrayList([]const u8) = .empty;
-        defer finding_ids.deinit(gpa);
-        var subject_artifacts: std.ArrayList([]const u8) = .empty;
-        defer subject_artifacts.deinit(gpa);
-        var supporting_artifacts: std.ArrayList([]const u8) = .empty;
-        defer supporting_artifacts.deinit(gpa);
-        var supported_claims: std.ArrayList([]const u8) = .empty;
-        defer supported_claims.deinit(gpa);
-
-        for (model.parsed_touches.edges) |edge| {
-            if (edge.kind == .check_reported_finding and std.mem.eql(u8, edge.from, check_id)) {
-                try finding_ids.append(gpa, edge.to);
-            } else if (edge.kind == .artifact_subject_of_check and std.mem.eql(u8, edge.to, check_id)) {
-                try subject_artifacts.append(gpa, edge.from);
-            } else if (edge.kind == .artifact_supports_check and std.mem.eql(u8, edge.to, check_id)) {
-                try supporting_artifacts.append(gpa, edge.from);
-            } else if (edge.kind == .check_supports_claim and std.mem.eql(u8, edge.from, check_id)) {
-                try supported_claims.append(gpa, edge.to);
-            }
-        }
+        const relations = model.relations.checks[check_index];
 
         try out.appendSlice(gpa, "    {\n");
         try out.appendSlice(gpa, "      \"check_index\": ");
@@ -915,13 +1090,13 @@ fn renderChecks(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *const M
         try out.appendSlice(gpa, ",\n        \"findings\": ");
         try json_out.writeUsize(out, gpa, check.counts_findings);
         try out.appendSlice(gpa, "\n      },\n");
-        try writeRelationArray(out, gpa, "finding_ids", finding_ids.items);
+        try writeRelationArray(out, gpa, "finding_ids", relations.finding_ids);
         try out.appendSlice(gpa, ",\n");
-        try writeRelationArray(out, gpa, "subject_artifact_ids", subject_artifacts.items);
+        try writeRelationArray(out, gpa, "subject_artifact_ids", relations.subject_artifact_ids);
         try out.appendSlice(gpa, ",\n");
-        try writeRelationArray(out, gpa, "supporting_artifact_ids", supporting_artifacts.items);
+        try writeRelationArray(out, gpa, "supporting_artifact_ids", relations.supporting_artifact_ids);
         try out.appendSlice(gpa, ",\n");
-        try writeRelationArray(out, gpa, "supported_claim_ids", supported_claims.items);
+        try writeRelationArray(out, gpa, "supported_claim_ids", relations.supported_claim_ids);
         try out.appendSlice(gpa, "\n    }");
         if (check_index + 1 < model.parsed_checks.checks.len) try out.append(gpa, ',');
         try out.append(gpa, '\n');
@@ -1049,8 +1224,7 @@ fn renderRelationships(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *
         try json_out.writeString(out, gpa, kind.name());
         try out.appendSlice(gpa, ",\n        \"edges\": [\n");
         var first_in_group = true;
-        for (model.parsed_touches.edges) |edge| {
-            if (edge.kind != kind) continue;
+        for (model.relations.edgesForKind(kind)) |edge| {
             if (!first_in_group) try out.appendSlice(gpa, ",\n");
             first_in_group = false;
             try out.appendSlice(gpa, "          { \"from\": ");
@@ -1353,18 +1527,7 @@ fn renderHtmlArtifacts(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *
     try writeHtmlNumber(out, gpa, model.inventory.records.len);
     try out.appendSlice(gpa, " records)</summary>\n    <div class=\"table-wrap\">\n    <table>\n      <thead>\n        <tr>\n          <th>#</th><th>Path</th><th>Kind</th><th>Status</th><th>Required</th><th>Bytes</th><th>SHA-256</th><th>Related checks</th><th>Related claims</th>\n        </tr>\n      </thead>\n      <tbody>\n");
     for (model.inventory.records, 0..) |record, index| {
-        const artifact_id = try std.mem.concat(gpa, u8, &.{ "artifact:", record.path });
-        defer gpa.free(artifact_id);
-        const related_checks = try relatedCheckIdsForArtifact(gpa, model, artifact_id);
-        defer {
-            for (related_checks) |id| gpa.free(id);
-            gpa.free(related_checks);
-        }
-        const related_claims = try relatedClaimIdsForArtifact(gpa, model, artifact_id);
-        defer {
-            for (related_claims) |id| gpa.free(id);
-            gpa.free(related_claims);
-        }
+        const relations = model.relations.artifacts[index];
         try out.appendSlice(gpa, "        <tr>\n          <td>");
         try writeHtmlNumber(out, gpa, index);
         try out.appendSlice(gpa, "</td>\n          <td>");
@@ -1388,9 +1551,9 @@ fn renderHtmlArtifacts(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *
             try out.appendSlice(gpa, "          <td colspan=\"2\" class=\"empty\">no committed bytes — omitted from this target</td>\n");
         }
         try out.appendSlice(gpa, "          <td>");
-        try joinHtmlList(out, gpa, related_checks, "—");
+        try joinHtmlList(out, gpa, relations.check_ids, "—");
         try out.appendSlice(gpa, "</td>\n          <td>");
-        try joinHtmlList(out, gpa, related_claims, "—");
+        try joinHtmlList(out, gpa, relations.claim_ids, "—");
         try out.appendSlice(gpa, "</td>\n        </tr>\n");
     }
     try out.appendSlice(gpa, "      </tbody>\n    </table>\n    </div>\n    <p>Records that are not committed carry no committed-byte properties; no zero values are invented for them.</p>\n    </details>\n  </section>\n\n");
@@ -1399,27 +1562,7 @@ fn renderHtmlArtifacts(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *
 fn renderHtmlChecks(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *const Model) !void {
     try out.appendSlice(gpa, "  <section id=\"checks\">\n    <h2>Checks</h2>\n    <div class=\"table-wrap\">\n    <table>\n      <thead>\n        <tr>\n          <th>#</th><th>Check</th><th>Status</th><th>Coverage</th><th>Eligible</th><th>Ran</th><th>Counts (eligible / checked / findings)</th><th>Subject artifacts</th><th>Supporting artifacts</th><th>Supported claims</th>\n        </tr>\n      </thead>\n      <tbody>\n");
     for (model.parsed_checks.checks, 0..) |check, check_index| {
-        const check_id = try std.mem.concat(gpa, u8, &.{ "check:", check.id });
-        defer gpa.free(check_id);
-        var finding_ids: std.ArrayList([]const u8) = .empty;
-        defer finding_ids.deinit(gpa);
-        var subject_artifacts: std.ArrayList([]const u8) = .empty;
-        defer subject_artifacts.deinit(gpa);
-        var supporting_artifacts: std.ArrayList([]const u8) = .empty;
-        defer supporting_artifacts.deinit(gpa);
-        var supported_claims: std.ArrayList([]const u8) = .empty;
-        defer supported_claims.deinit(gpa);
-        for (model.parsed_touches.edges) |edge| {
-            if (edge.kind == .check_reported_finding and std.mem.eql(u8, edge.from, check_id)) {
-                try finding_ids.append(gpa, edge.to);
-            } else if (edge.kind == .artifact_subject_of_check and std.mem.eql(u8, edge.to, check_id)) {
-                try subject_artifacts.append(gpa, edge.from);
-            } else if (edge.kind == .artifact_supports_check and std.mem.eql(u8, edge.to, check_id)) {
-                try supporting_artifacts.append(gpa, edge.from);
-            } else if (edge.kind == .check_supports_claim and std.mem.eql(u8, edge.from, check_id)) {
-                try supported_claims.append(gpa, edge.to);
-            }
-        }
+        const relations = model.relations.checks[check_index];
         try out.appendSlice(gpa, "        <tr>\n          <td>");
         try writeHtmlNumber(out, gpa, check_index);
         try out.appendSlice(gpa, "</td>\n          <td>");
@@ -1441,11 +1584,11 @@ fn renderHtmlChecks(out: *std.ArrayList(u8), gpa: std.mem.Allocator, model: *con
         try out.appendSlice(gpa, " / ");
         try writeHtmlNumber(out, gpa, check.counts_findings);
         try out.appendSlice(gpa, "</td>\n          <td>");
-        try joinHtmlList(out, gpa, subject_artifacts.items, "—");
+        try joinHtmlList(out, gpa, relations.subject_artifact_ids, "—");
         try out.appendSlice(gpa, "</td>\n          <td>");
-        try joinHtmlList(out, gpa, supporting_artifacts.items, "—");
+        try joinHtmlList(out, gpa, relations.supporting_artifact_ids, "—");
         try out.appendSlice(gpa, "</td>\n          <td>");
-        try joinHtmlList(out, gpa, supported_claims.items, "—");
+        try joinHtmlList(out, gpa, relations.supported_claim_ids, "—");
         try out.appendSlice(gpa, "</td>\n        </tr>\n");
     }
     try out.appendSlice(gpa, "      </tbody>\n    </table>\n    </div>\n  </section>\n\n");
@@ -1574,28 +1717,24 @@ fn renderHtmlRelationships(out: *std.ArrayList(u8), gpa: std.mem.Allocator, mode
         .claim_limited_by,
     };
     for (group_kinds, edge_kind_explanations) |kind, explanation| {
-        var count: usize = 0;
-        for (model.parsed_touches.edges) |edge| {
-            if (edge.kind == kind) count += 1;
-        }
+        const kind_edges = model.relations.edgesForKind(kind);
         // Each edge group is a potentially large area; collapse it behind
         // native <details> with the exact edge count in the summary label.
         try out.appendSlice(gpa, "    <details>\n      <summary>");
         try writeHtmlEscaped(out, gpa, kind.name());
         try out.appendSlice(gpa, " (");
-        try writeHtmlNumber(out, gpa, count);
+        try writeHtmlNumber(out, gpa, kind_edges.len);
         try out.appendSlice(gpa, " edges)</summary>\n");
         try out.appendSlice(gpa, "      <p class=\"edge-explain\">");
         try writeHtmlEscaped(out, gpa, explanation);
         try out.appendSlice(gpa, "</p>\n");
-        if (count == 0) {
+        if (kind_edges.len == 0) {
             try out.appendSlice(gpa, "      <p class=\"empty\">No edges are present in this relationship group.</p>\n");
             try out.appendSlice(gpa, "    </details>\n");
             continue;
         }
         try out.appendSlice(gpa, "      <ul class=\"plain\">\n");
-        for (model.parsed_touches.edges) |edge| {
-            if (edge.kind != kind) continue;
+        for (kind_edges) |edge| {
             try out.appendSlice(gpa, "        <li>");
             try writeHtmlEscaped(out, gpa, edge.from);
             try out.appendSlice(gpa, " → ");
@@ -1927,6 +2066,125 @@ test "clean fixture derives the canonical verified Proof Pack" {
         "verified",
         root.get("summary").?.object.get("overall_presentation_status").?.string,
     );
+}
+
+test "artifact and check relation rows preserve Touch Atlas edges and canonical order" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const records = [_]artifact_inventory.Record{
+        publication_touches.recordFor("_boris/search/search-index.json", .rendered_search, "{}"),
+        publication_touches.recordFor("about.html", .html_page, "<main>about</main>"),
+        publication_touches.recordFor("assets/site.css", .theme_asset, "body{}"),
+        publication_touches.recordFor("index.html", .html_page, "<main>home</main>"),
+        publication_touches.recordForStatus("sitemap.xml", .sitemap, "", .omitted_by_plan),
+    };
+    const spec = publication_touches.TestFixtureSpec{
+        .artifact_count = records.len,
+        .checks = .{
+            .{ .subject_kinds = &.{}, .status = "failed", .findings = &.{
+                .{ .code = "ARTIFACT_DIGEST_MISMATCH", .severity = "error", .subject_kind = "artifact", .subject_id = "assets/site.css" },
+            } },
+            .{ .subject_kinds = &.{"html-page"}, .status = "passed" },
+            .{ .subject_kinds = &.{"rendered-search"}, .supporting_kinds = &.{"html-page"}, .status = "failed", .findings = &.{
+                .{ .code = "SEARCH_CONTENT_MISMATCH", .severity = "error", .subject_kind = "rendered-search", .subject_id = "_boris/search/search-index.json" },
+            } },
+        },
+    };
+
+    var out = try runProofPack(io, gpa, tmp.dir, "target", "default", &records, spec, .{});
+    defer out.deinit(gpa);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+
+    const artifacts = root.get("artifacts").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), artifacts.len);
+
+    // 0: _boris/search/search-index.json — subject of artifact-integrity + rendered-search
+    try expectJsonStrings(artifacts[0].object.get("related_check_ids").?, &.{ "artifact-integrity", "rendered-search" });
+    try expectJsonStrings(artifacts[0].object.get("related_claim_ids").?, &.{
+        "committed-artifacts-match-inventory",
+        "rendered-search-matches-selected-html",
+    });
+
+    // 1: about.html — subject of artifact-integrity + rendered-html, supporting rendered-search
+    try expectJsonStrings(artifacts[1].object.get("related_check_ids").?, &.{
+        "artifact-integrity",
+        "rendered-html",
+        "rendered-search",
+    });
+    try expectJsonStrings(artifacts[1].object.get("related_claim_ids").?, &.{
+        "committed-artifacts-match-inventory",
+        "rendered-html-passed-declared-audit",
+        "rendered-search-matches-selected-html",
+    });
+
+    // 2: assets/site.css — subject of artifact-integrity only
+    try expectJsonStrings(artifacts[2].object.get("related_check_ids").?, &.{"artifact-integrity"});
+    try expectJsonStrings(artifacts[2].object.get("related_claim_ids").?, &.{"committed-artifacts-match-inventory"});
+
+    // 3: index.html — same canonical relation order as about.html
+    try expectJsonStrings(artifacts[3].object.get("related_check_ids").?, &.{
+        "artifact-integrity",
+        "rendered-html",
+        "rendered-search",
+    });
+    try expectJsonStrings(artifacts[3].object.get("related_claim_ids").?, &.{
+        "committed-artifacts-match-inventory",
+        "rendered-html-passed-declared-audit",
+        "rendered-search-matches-selected-html",
+    });
+
+    // 4: sitemap.xml (omitted-by-plan) — no check or claim relations
+    try expectJsonStrings(artifacts[4].object.get("related_check_ids").?, &.{});
+    try expectJsonStrings(artifacts[4].object.get("related_claim_ids").?, &.{});
+
+    const checks = root.get("checks").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), checks.len);
+
+    // artifact-integrity
+    try expectJsonStrings(checks[0].object.get("finding_ids").?, &.{"finding:artifact-integrity:0"});
+    try expectJsonStrings(checks[0].object.get("subject_artifact_ids").?, &.{
+        "artifact:_boris/search/search-index.json",
+        "artifact:about.html",
+        "artifact:assets/site.css",
+        "artifact:index.html",
+    });
+    try expectJsonStrings(checks[0].object.get("supporting_artifact_ids").?, &.{});
+    try expectJsonStrings(checks[0].object.get("supported_claim_ids").?, &.{"claim:committed-artifacts-match-inventory"});
+
+    // rendered-html
+    try expectJsonStrings(checks[1].object.get("finding_ids").?, &.{});
+    try expectJsonStrings(checks[1].object.get("subject_artifact_ids").?, &.{
+        "artifact:about.html",
+        "artifact:index.html",
+    });
+    try expectJsonStrings(checks[1].object.get("supporting_artifact_ids").?, &.{});
+    try expectJsonStrings(checks[1].object.get("supported_claim_ids").?, &.{"claim:rendered-html-passed-declared-audit"});
+
+    // rendered-search
+    try expectJsonStrings(checks[2].object.get("finding_ids").?, &.{"finding:rendered-search:0"});
+    try expectJsonStrings(checks[2].object.get("subject_artifact_ids").?, &.{"artifact:_boris/search/search-index.json"});
+    try expectJsonStrings(checks[2].object.get("supporting_artifact_ids").?, &.{
+        "artifact:about.html",
+        "artifact:index.html",
+    });
+    try expectJsonStrings(checks[2].object.get("supported_claim_ids").?, &.{"claim:rendered-search-matches-selected-html"});
+
+    // HTML artifacts and checks tables mirror the exact relation lists and empty fallbacks.
+    const artifacts_html = try htmlSectionSlice(out.html, "artifacts");
+    try std.testing.expect(std.mem.indexOf(u8, artifacts_html, "<td>artifact-integrity, rendered-html, rendered-search</td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts_html, "<td>committed-artifacts-match-inventory, rendered-html-passed-declared-audit, rendered-search-matches-selected-html</td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts_html, "<td>artifact-integrity, rendered-search</td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts_html, "<td>—</td>\n          <td>—</td>") != null);
+
+    const checks_html = try htmlSectionSlice(out.html, "checks");
+    try std.testing.expect(std.mem.indexOf(u8, checks_html, "<td>artifact:about.html, artifact:index.html</td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, checks_html, "<td>claim:rendered-search-matches-selected-html</td>") != null);
 }
 
 test "failed, incomplete, and not-applicable fixtures derive their exact statuses" {
