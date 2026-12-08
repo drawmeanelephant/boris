@@ -190,12 +190,29 @@ fn reverseBucketLess(_: void, a: ReverseBucket, b: ReverseBucket) bool {
     return endpointLess(a.target, b.target);
 }
 
-fn findPage(nodes: []const PageEntry, id: []const u8) bool {
-    for (nodes) |node| {
-        if (std.mem.eql(u8, node.id, id)) return true;
+const PageIndex = struct {
+    map: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn build(allocator: std.mem.Allocator, nodes: []const PageEntry) !PageIndex {
+        var index: PageIndex = .{};
+        errdefer index.map.deinit(allocator);
+        try index.map.ensureTotalCapacity(allocator, @intCast(nodes.len));
+        for (nodes) |node| {
+            const gop = index.map.getOrPutAssumeCapacity(node.id);
+            if (!gop.found_existing) gop.value_ptr.* = {};
+        }
+        return index;
     }
-    return false;
-}
+
+    fn deinit(self: *PageIndex, allocator: std.mem.Allocator) void {
+        self.map.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn contains(self: *const PageIndex, id: []const u8) bool {
+        return self.map.contains(id);
+    }
+};
 
 const DependencyResolver = struct {
     gpa: std.mem.Allocator,
@@ -205,6 +222,10 @@ const DependencyResolver = struct {
     edges: *std.ArrayList(DependencyEdge),
     diagnostics: *std.ArrayList(diag.Diagnostic),
     scanned_sources: std.StringHashMapUnmanaged(void) = .empty,
+    /// Lazily built once per resolver (#1212). Replaces the per-hit linear
+    /// page scan in `scanWiki` with O(1) membership lookups while skipping
+    /// allocation when a pass sees no wiki-links.
+    page_index: ?PageIndex = null,
     /// Lazily built once per resolver (#731). Rebuilding the same source→node
     /// map for every page made dependency resolution O(pages × nodes); with
     /// the map shared, the whole pass stays linear like every other consumer
@@ -213,7 +234,15 @@ const DependencyResolver = struct {
 
     fn deinit(self: *DependencyResolver) void {
         self.scanned_sources.deinit(self.gpa);
+        if (self.page_index) |*idx| idx.deinit(self.gpa);
         if (self.doclink_source_map) |*m| m.deinit(self.gpa);
+    }
+
+    fn pageIndex(self: *DependencyResolver) !*const PageIndex {
+        if (self.page_index == null) {
+            self.page_index = try PageIndex.build(self.gpa, self.nodes);
+        }
+        return &self.page_index.?;
     }
 
     fn doclinkMap(self: *DependencyResolver) !*const doclink.SourceNodeMap {
@@ -244,8 +273,10 @@ const DependencyResolver = struct {
             },
         };
 
+        if (hits.items.len == 0) return;
+        const page_index = try self.pageIndex();
         for (hits.items) |hit| {
-            if (!findPage(self.nodes, hit.entity_id)) {
+            if (!page_index.contains(hit.entity_id)) {
                 fail.set(hit.line, hit.column, hit.entity_id, locus);
                 if (wikilink.nearestNodeIdInNodes(self.gpa, self.nodes, hit.entity_id)) |s| fail.setHint(s);
                 try self.diagnostics.append(self.gpa, try wikilink.makeDiagnostic(
@@ -1792,6 +1823,230 @@ test "Feature 9 IR: wiki fragment still emits page reference edge only" {
         try std.testing.expectEqualStrings("guides/t", e.to.value);
     }
     try std.testing.expectEqual(@as(usize, 1), ref_count);
+}
+
+test "wiki-link target index: dense complete digraph resolves deterministically" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try outRel(gpa, &tmp, "content");
+    defer gpa.free(content);
+    const out_a = try outRel(gpa, &tmp, "out-a");
+    defer gpa.free(out_a);
+    const out_b = try outRel(gpa, &tmp, "out-b");
+    defer gpa.free(out_b);
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, content);
+    var dir = try cwd.openDir(io, content, .{});
+    defer dir.close(io);
+
+    const page_count: usize = 24;
+    for (0..page_count) |i| {
+        var id_buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "page-{d:0>3}", .{i});
+        var path_buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "page-{d:0>3}.md", .{i});
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        try body.appendSlice(gpa, "---\nid: ");
+        try body.appendSlice(gpa, id);
+        try body.appendSlice(gpa, "\ntitle: Page ");
+        try body.appendSlice(gpa, id);
+        try body.appendSlice(gpa, "\n---\n\n# Page\n\n");
+        var target_buf: [32]u8 = undefined;
+        for (0..page_count) |j| {
+            if (i == j) continue;
+            const target = try std.fmt.bufPrint(&target_buf, "page-{d:0>3}", .{j});
+            try body.appendSlice(gpa, "- [[");
+            try body.appendSlice(gpa, target);
+            try body.appendSlice(gpa, "]]\n");
+        }
+        try dir.writeFile(io, .{ .sub_path = path, .data = body.items });
+    }
+
+    var ra = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = out_a,
+        .quiet = true,
+    });
+    defer ra.deinit();
+    var rb = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = out_b,
+        .quiet = true,
+    });
+    defer rb.deinit();
+
+    try std.testing.expect(ra.ok and rb.ok);
+    try std.testing.expect(ra.graph_frozen and ra.published_graph_ir);
+    for (ra.diagnostics.items) |d| {
+        try std.testing.expect(d.code != .EREFERENCEMISSING);
+    }
+
+    var ref_edges: usize = 0;
+    for (ra.edges.items) |e| {
+        if (std.mem.eql(u8, e.kind, "reference")) ref_edges += 1;
+    }
+    try std.testing.expectEqual(page_count * (page_count - 1), ref_edges);
+    try std.testing.expectEqual(page_count, ra.reverse_index.items.len);
+
+    const graph_a = try readOutFile(io, gpa, out_a, "graph.json");
+    defer gpa.free(graph_a);
+    const graph_b = try readOutFile(io, gpa, out_b, "graph.json");
+    defer gpa.free(graph_b);
+    try std.testing.expectEqualStrings(graph_a, graph_b);
+}
+
+test "wiki-link target index: missing targets preserve diagnostic order and hints" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const files = [_]source_provider.File{
+        .{
+            .path = "guides/intro.md",
+            .bytes = "---\ntitle: Intro\n---\n\n# Intro\n",
+        },
+        .{
+            .path = "a.md",
+            .bytes = "---\ntitle: A\n---\nSee [[guides/intro]] and [[no-such-page]].\nAlso [[guides/intr]].\n",
+        },
+        .{
+            .path = "b.md",
+            .bytes = "---\ntitle: B\n---\n{{include includes/frag.md}}\nBroken [[guides/intrx]] then [[guides/intry]].\n",
+        },
+        .{
+            .path = "includes/frag.md",
+            .bytes = "Include ref [[guides/intrz]].\n",
+        },
+    };
+    var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+    defer mem.deinit();
+
+    var result = try compile(io, gpa, .{
+        .content_root = "memory://missing-wiki",
+        .quiet = true,
+        .sources = .{ .memory = &mem },
+    });
+    defer result.deinit();
+
+    try std.testing.expect(!result.ok);
+    try std.testing.expect(!result.graph_frozen);
+    try std.testing.expectEqual(@as(usize, 5), result.diagnostics.items.len);
+
+    const Expected = struct {
+        path: []const u8,
+        line: u32,
+        column: u32,
+        id: []const u8,
+        expect_hint: bool,
+    };
+    const expected = [_]Expected{
+        .{ .path = "a.md", .line = 4, .column = 26, .id = "no-such-page", .expect_hint = false },
+        .{ .path = "a.md", .line = 5, .column = 6, .id = "guides/intr", .expect_hint = true },
+        .{ .path = "b.md", .line = 5, .column = 8, .id = "guides/intrx", .expect_hint = true },
+        .{ .path = "b.md", .line = 5, .column = 30, .id = "guides/intry", .expect_hint = true },
+        .{ .path = "includes/frag.md", .line = 1, .column = 13, .id = "guides/intrz", .expect_hint = true },
+    };
+
+    for (expected, result.diagnostics.items) |exp, got| {
+        try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, got.code);
+        try std.testing.expectEqualStrings(exp.path, got.source_path);
+        try std.testing.expectEqual(exp.line, got.line.?);
+        try std.testing.expectEqual(exp.column, got.column.?);
+        try std.testing.expectEqualStrings(exp.id, got.id);
+        const has_hint = std.mem.indexOf(u8, got.message, "(did you mean \"guides/intro\"?)") != null;
+        try std.testing.expectEqual(exp.expect_hint, has_hint);
+    }
+}
+
+test "wiki-link target index: duplicate ids preserve first-wins membership and diagnostic order" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const first_id = try gpa.dupe(u8, "shared");
+    defer gpa.free(first_id);
+    const second_id = try gpa.dupe(u8, "shared");
+    defer gpa.free(second_id);
+
+    const dup_nodes = [_]PageEntry{
+        .{ .id = first_id, .source_path = "a.md" },
+        .{ .id = second_id, .source_path = "b.md" },
+        .{ .id = "index", .source_path = "index.md" },
+    };
+
+    var page_index = try PageIndex.build(gpa, &dup_nodes);
+    defer page_index.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), page_index.map.count());
+    try std.testing.expect(page_index.contains("shared"));
+    try std.testing.expect(page_index.contains("index"));
+    try std.testing.expect(!page_index.contains("missing"));
+    try std.testing.expectEqual(first_id.ptr, page_index.map.getKey("shared").?.ptr);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try outRel(gpa, &tmp, "dup-dep-content");
+    defer gpa.free(content);
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, content);
+    var dir = try cwd.openDir(io, content, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "a.md", .data = "# A\n" });
+    try dir.writeFile(io, .{ .sub_path = "b.md", .data = "# B\n" });
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = "See [[shared]] and [[shared]].\n" });
+
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    try populateDependencyIndex(io, gpa, retain_arena.allocator(), content, &dup_nodes, true, &dep_index, null);
+
+    const deps = dep_index.forward.get("index") orelse return error.TestUnexpectedResult;
+    var ref_to_shared: usize = 0;
+    for (deps.items) |dep| {
+        if (dep.kind == .reference and std.mem.eql(u8, dep.path, "shared")) ref_to_shared += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), ref_to_shared);
+
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = "See [[sharex]] and [[shared]] and [[sharez]].\n" });
+    const prev_suppressed = diag.text_suppressed.swap(true, .acq_rel);
+    defer _ = diag.text_suppressed.swap(prev_suppressed, .acq_rel);
+    var collector = diag.Collector.init(gpa, io);
+    defer collector.deinit();
+    var err_index = dependency.DependencyIndex.init(gpa);
+    defer err_index.deinit();
+    try std.testing.expectError(
+        error.ReferenceFailed,
+        populateDependencyIndex(io, gpa, retain_arena.allocator(), content, &dup_nodes, true, &err_index, &collector),
+    );
+    try std.testing.expectEqual(@as(usize, 2), collector.list.items.len);
+    try std.testing.expectEqualStrings("sharex", collector.list.items[0].id);
+    try std.testing.expectEqual(@as(u32, 5), collector.list.items[0].column.?);
+    try std.testing.expect(std.mem.indexOf(u8, collector.list.items[0].message, "(did you mean \"shared\"?)") != null);
+    try std.testing.expectEqualStrings("sharez", collector.list.items[1].id);
+    try std.testing.expectEqual(@as(u32, 35), collector.list.items[1].column.?);
+    try std.testing.expect(std.mem.indexOf(u8, collector.list.items[1].message, "(did you mean \"shared\"?)") != null);
+
+    const files = [_]source_provider.File{
+        .{ .path = "alpha.md", .bytes = "---\nid: shared\ntitle: Alpha\n---\n# Alpha\n" },
+        .{ .path = "beta.md", .bytes = "---\nid: shared\ntitle: Beta\n---\n# Beta\n" },
+        .{ .path = "index.md", .bytes = "---\ntitle: Home\n---\nSee [[shared]].\n" },
+    };
+    var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+    defer mem.deinit();
+    var compiled = try compile(io, gpa, .{
+        .content_root = "memory://dup-wiki",
+        .quiet = true,
+        .sources = .{ .memory = &mem },
+    });
+    defer compiled.deinit();
+    try std.testing.expect(!compiled.ok);
+    try std.testing.expect(!compiled.graph_frozen);
+    try std.testing.expectEqual(@as(usize, 1), compiled.diagnostics.items.len);
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, compiled.diagnostics.items[0].code);
+    try std.testing.expectEqualStrings("beta.md", compiled.diagnostics.items[0].source_path);
+    try std.testing.expect(std.mem.indexOf(u8, compiled.diagnostics.items[0].message, "alpha.md") != null);
 }
 
 test "duplicate id fails and does not publish graph-dependent IR" {
