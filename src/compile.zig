@@ -3605,13 +3605,18 @@ fn fingerprintPage(
     defer gpa.free(wiki_bodies);
     var wiki_paths = try gpa.alloc([]const u8, 1 + inc_owned.len);
     defer gpa.free(wiki_paths);
+    var wiki_line_bases = try gpa.alloc(u32, 1 + inc_owned.len);
+    defer gpa.free(wiki_line_bases);
     wiki_bodies[0] = body_for_wiki;
     wiki_paths[0] = page.source_path;
+    wiki_line_bases[0] = fail_line_base;
     for (inc_owned, 0..) |inc_file, j| {
-        wiki_bodies[1 + j] = include_mod.bodyOfSource(inc_file);
+        const inc = include_mod.bodyAndLineBase(inc_file);
+        wiki_bodies[1 + j] = inc.body;
         wiki_paths[1 + j] = inc_paths[j];
+        wiki_line_bases[1 + j] = inc.line_base;
     }
-    var wiki_fail: wikilink.FailInfo = .{ .line_base = fail_line_base };
+    var wiki_fail: wikilink.FailInfo = .{};
     const ref_material = wikilink.referenceMaterialMultiWithMap(
         gpa,
         wiki_bodies,
@@ -3624,6 +3629,7 @@ fn fingerprintPage(
             .heading_index = null,
             .validate_fragments = false,
             .fragment_hits = fragment_hits,
+            .body_line_bases = wiki_line_bases,
         },
     ) catch |err| {
         if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
@@ -3887,9 +3893,8 @@ fn validateDeferredFragmentsAndAssets(
     content_assets: *const content_asset.SiteAssetInventory,
 ) !void {
     for (db.items(), 0..) |page, page_idx| {
-        const fail_line_base = page_line_bases[page_idx];
         if (page_fragment_hits[page_idx].items.len > 0) {
-            var wiki_fail: wikilink.FailInfo = .{ .line_base = fail_line_base };
+            var wiki_fail: wikilink.FailInfo = .{};
             wikilink.validateFragmentHits(page_fragment_hits[page_idx].items, heading_index, &wiki_fail) catch |err| {
                 if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
                     wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
@@ -3902,6 +3907,7 @@ fn validateDeferredFragmentsAndAssets(
         // Validate content-local Markdown images every build (even when HTML is
         // cached). Asset *bytes* are not fingerprint inputs: a byte-only change
         // republishes the file without re-rendering HTML.
+        const fail_line_base = page_line_bases[page_idx];
         const body_for_assets = shared.source_bytes[page_idx][page_body_offsets[page_idx]..];
         var asset_fail: content_asset.FailInfo = .{ .line_base = fail_line_base };
         const rewritten = content_asset.rewriteImageLinks(
