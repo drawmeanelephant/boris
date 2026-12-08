@@ -957,6 +957,152 @@ test "P4 indexed manifest freshness preserves duplicate first-match-wins and sam
     }
 }
 
+test "P4 indexed manifest freshness isolates JSON-escaped NUL boundary-shifted entries" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-p4-nul-boundary", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\ntitle: Beta\n---\n\n# Beta\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const man_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(man_path);
+
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    const man = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(man);
+    const pm = try std.json.parseFromSlice(compile_cache.ParsedCacheManifest, gpa, man, .{ .ignore_unknown_fields = true });
+    defer pm.deinit();
+    try std.testing.expectEqual(@as(usize, 2), pm.value.entries.len);
+
+    const alpha = if (std.mem.eql(u8, pm.value.entries[0].entity_id, "alpha")) pm.value.entries[0] else pm.value.entries[1];
+    const beta = if (std.mem.eql(u8, pm.value.entries[0].entity_id, "beta")) pm.value.entries[0] else pm.value.entries[1];
+
+    // Construct boundary-shifted keys that share alpha's exact NUL-delimited concatenation:
+    //   `alpha.fingerprint || '\0' || alpha.entity_id || '\0' || alpha.output_path`
+    const fp_plus_id = try std.fmt.allocPrint(gpa, "{s}\x00{s}", .{ alpha.fingerprint, alpha.entity_id });
+    defer gpa.free(fp_plus_id);
+    const id_plus_out = try std.fmt.allocPrint(gpa, "{s}\x00{s}", .{ alpha.entity_id, alpha.output_path });
+    defer gpa.free(id_plus_out);
+
+    const writeManifest = struct {
+        fn call(
+            gpa_: std.mem.Allocator,
+            io_: Io,
+            cwd_: Io.Dir,
+            path_: []const u8,
+            entries: []const compile_cache.CacheEntry,
+        ) !void {
+            var m_buf: std.ArrayList(u8) = .empty;
+            defer m_buf.deinit(gpa_);
+            var sink = ManifestBufferSink{ .buf = &m_buf, .gpa = gpa_ };
+            try compile_cache.writeCacheManifest(gpa_, &sink, .{
+                .format_version = cache.CACHE_FORMAT_VERSION,
+                .entries = entries,
+            });
+            try std.testing.expect(std.mem.indexOf(u8, m_buf.items, "\\u0000") != null);
+            try cwd_.writeFile(io_, .{ .sub_path = path_, .data = m_buf.items });
+        }
+    }.call;
+
+    // Boundary-shifted entries carrying alpha's real output digest must NOT
+    // match alpha; alpha rebuilds while beta stays cached.
+    {
+        const shifted_only = [_]compile_cache.CacheEntry{
+            .{
+                .entity_id = "",
+                .fingerprint = fp_plus_id,
+                .output_path = alpha.output_path,
+                .selected_layout = alpha.selected_layout,
+                .output_size = alpha.output_size,
+                .output_digest = alpha.output_digest,
+            },
+            .{
+                .entity_id = id_plus_out,
+                .fingerprint = alpha.fingerprint,
+                .output_path = "",
+                .selected_layout = alpha.selected_layout,
+                .output_size = alpha.output_size,
+                .output_digest = alpha.output_digest,
+            },
+            .{
+                .entity_id = beta.entity_id,
+                .fingerprint = beta.fingerprint,
+                .output_path = beta.output_path,
+                .selected_layout = beta.selected_layout,
+                .output_size = beta.output_size,
+                .output_digest = beta.output_digest,
+            },
+        };
+        try writeManifest(gpa, io, cwd, man_path, &shifted_only);
+        const stats = try compileHtmlSite(io, gpa, opts);
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+
+    // Hostile manifest containing a family of C(24, 2) = 276 boundary-shifted
+    // NUL-containing junk entries plus valid alpha/beta entries still reuses both.
+    {
+        const nul_buf: [24]u8 = @splat(0);
+        var entries: std.ArrayList(compile_cache.CacheEntry) = .empty;
+        defer entries.deinit(gpa);
+        for (0..nul_buf.len) |i| {
+            for (i + 1..nul_buf.len) |j| {
+                try entries.append(gpa, .{
+                    .fingerprint = nul_buf[0..i],
+                    .entity_id = nul_buf[i + 1 .. j],
+                    .output_path = nul_buf[j + 1 ..],
+                    .selected_layout = alpha.selected_layout,
+                    .output_size = alpha.output_size,
+                    .output_digest = alpha.output_digest,
+                });
+            }
+        }
+        try entries.append(gpa, .{
+            .entity_id = alpha.entity_id,
+            .fingerprint = alpha.fingerprint,
+            .output_path = alpha.output_path,
+            .selected_layout = alpha.selected_layout,
+            .output_size = alpha.output_size,
+            .output_digest = alpha.output_digest,
+        });
+        try entries.append(gpa, .{
+            .entity_id = beta.entity_id,
+            .fingerprint = beta.fingerprint,
+            .output_path = beta.output_path,
+            .selected_layout = beta.selected_layout,
+            .output_size = beta.output_size,
+            .output_digest = beta.output_digest,
+        });
+
+        try writeManifest(gpa, io, cwd, man_path, entries.items);
+        const stats = try compileHtmlSite(io, gpa, opts);
+        try std.testing.expectEqual(@as(usize, 0), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+}
+
 test "incremental evidence reuse skips derivation and --refresh-evidence forces it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

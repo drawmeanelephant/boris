@@ -4787,6 +4787,7 @@ test "targetFailureLocus: every usage-class error maps off the layout fallback" 
 
 test {
     _ = @import("html4_strict.zig");
+    _ = @import("compile_cache.zig");
     _ = @import("compile_test_kit.zig");
     _ = @import("compile_site_core_test.zig");
     _ = @import("compile_failures_parallel_test.zig");
