@@ -43,6 +43,104 @@ pub const ParsedCacheManifest = struct {
     entries: []ParsedCacheEntry,
 };
 
+pub const FreshnessIndex = struct {
+    const Key = struct {
+        fingerprint: []const u8,
+        entity_id: []const u8,
+        output_path: []const u8,
+    };
+
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, key: Key) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(key.fingerprint);
+            h.update(&.{0});
+            h.update(key.entity_id);
+            h.update(&.{0});
+            h.update(key.output_path);
+            return h.final();
+        }
+
+        pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+            return std.mem.eql(u8, a.fingerprint, b.fingerprint) and
+                std.mem.eql(u8, a.entity_id, b.entity_id) and
+                std.mem.eql(u8, a.output_path, b.output_path);
+        }
+    };
+
+    const Chain = struct {
+        head: usize,
+        tail: usize,
+    };
+
+    entries: []const ParsedCacheEntry,
+    chains: std.HashMapUnmanaged(Key, Chain, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    next: []?usize = &.{},
+
+    pub fn init(gpa: std.mem.Allocator, entries: []const ParsedCacheEntry) !FreshnessIndex {
+        var self: FreshnessIndex = .{ .entries = entries };
+        if (entries.len == 0) return self;
+
+        const cap = std.math.cast(u32, entries.len) orelse return error.OutOfMemory;
+        const next = try gpa.alloc(?usize, entries.len);
+        errdefer gpa.free(next);
+        @memset(next, null);
+
+        var chains: std.HashMapUnmanaged(Key, Chain, KeyContext, std.hash_map.default_max_load_percentage) = .empty;
+        errdefer chains.deinit(gpa);
+        try chains.ensureTotalCapacity(gpa, cap);
+
+        for (entries, 0..) |entry, i| {
+            const gop = chains.getOrPutAssumeCapacity(.{
+                .fingerprint = entry.fingerprint,
+                .entity_id = entry.entity_id,
+                .output_path = entry.output_path,
+            });
+            if (gop.found_existing) {
+                next[gop.value_ptr.tail] = i;
+                gop.value_ptr.tail = i;
+            } else {
+                gop.value_ptr.* = .{ .head = i, .tail = i };
+            }
+        }
+
+        self.chains = chains;
+        self.next = next;
+        return self;
+    }
+
+    pub fn deinit(self: *FreshnessIndex, gpa: std.mem.Allocator) void {
+        self.chains.deinit(gpa);
+        if (self.next.len > 0) gpa.free(self.next);
+        self.* = undefined;
+    }
+
+    pub const ChainIterator = struct {
+        index: *const FreshnessIndex,
+        current: ?usize,
+
+        pub fn nextEntry(self: *ChainIterator) ?ParsedCacheEntry {
+            const i = self.current orelse return null;
+            self.current = self.index.next[i];
+            return self.index.entries[i];
+        }
+    };
+
+    pub fn matchChain(
+        self: *const FreshnessIndex,
+        fingerprint: []const u8,
+        entity_id: []const u8,
+        output_path: []const u8,
+    ) ChainIterator {
+        const chain = self.chains.get(.{
+            .fingerprint = fingerprint,
+            .entity_id = entity_id,
+            .output_path = output_path,
+        }) orelse return .{ .index = self, .current = null };
+        return .{ .index = self, .current = chain.head };
+    }
+};
+
 fn compareStrings(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }

@@ -3573,49 +3573,63 @@ fn pageOutputIsFresh(
     options: CompileOptions,
     fingerprint: []const u8,
     selected_layout: []const u8,
-    parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
+    freshness_index: ?*const compile_cache.FreshnessIndex,
 ) bool {
-    var output_size: u64 = 0;
-    var output_exists = false;
-    if (dist_dir.openFile(io, page.output_path, .{})) |file| {
-        if (file.stat(io)) |st| {
-            if (st.size > 0) {
-                output_exists = true;
-                output_size = st.size;
-            }
-        } else |_| {}
-        file.close(io);
-    } else |_| {}
+    if (!options.incremental) return false;
+    const index = freshness_index orelse return false;
 
-    var skip_render = false;
-    if (options.incremental) {
-        if (parsed_manifest) |pm| {
-            for (pm.value.entries) |entry| {
-                if (std.mem.eql(u8, entry.entity_id, page.entity_id) and
-                    std.mem.eql(u8, entry.output_path, page.output_path) and
-                    std.mem.eql(u8, entry.fingerprint, fingerprint) and
-                    (entry.selected_layout.len == 0 or std.mem.eql(u8, entry.selected_layout, selected_layout)))
-                {
-                    // Content-addressed output freshness: require a non-empty
-                    // digest that matches on-disk HTML. Size is a cheap
-                    // prefilter only (same-size corruption still fails digest).
-                    if (output_exists and entry.output_digest.len > 0 and
-                        (entry.output_size == 0 or entry.output_size == output_size))
-                    {
-                        if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
-                            defer gpa.free(out_bytes);
-                            const dig_hex = cache.hexDigest(cache.hashBytes(out_bytes));
-                            if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
-                                skip_render = true;
-                                break;
-                            }
-                        } else |_| {}
+    var it = index.matchChain(fingerprint, page.entity_id, page.output_path);
+    if (it.current == null) return false;
+
+    var stat_checked = false;
+    var output_exists = false;
+    var output_size: u64 = 0;
+
+    var digest_checked = false;
+    var output_digest: ?[64]u8 = null;
+
+    while (it.nextEntry()) |entry| {
+        if (entry.selected_layout.len != 0 and !std.mem.eql(u8, entry.selected_layout, selected_layout)) {
+            continue;
+        }
+        if (entry.output_digest.len == 0) continue;
+
+        if (!stat_checked) {
+            stat_checked = true;
+            if (dist_dir.openFile(io, page.output_path, .{})) |file| {
+                if (file.stat(io)) |st| {
+                    if (st.size > 0) {
+                        output_exists = true;
+                        output_size = st.size;
                     }
-                }
+                } else |_| {}
+                file.close(io);
+            } else |_| {}
+            if (!output_exists) return false;
+        }
+
+        // Content-addressed output freshness: require a non-empty
+        // digest that matches on-disk HTML. Size is a cheap
+        // prefilter only (same-size corruption still fails digest).
+        if (entry.output_size != 0 and entry.output_size != output_size) continue;
+
+        if (!digest_checked) {
+            digest_checked = true;
+            if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
+                defer gpa.free(out_bytes);
+                output_digest = cache.hexDigest(cache.hashBytes(out_bytes));
+            } else |_| {}
+        }
+
+        if (output_digest) |dig_hex| {
+            if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
+                return true;
             }
+        } else {
+            return false;
         }
     }
-    return skip_render;
+    return false;
 }
 
 fn computeFingerprintsAndDirty(
@@ -3654,6 +3668,14 @@ fn computeFingerprintsAndDirty(
     var ref_node_map = try wikilink.buildNodeMap(gpa, site.nodes);
     defer ref_node_map.deinit(gpa);
 
+    var freshness_index: ?compile_cache.FreshnessIndex = null;
+    defer if (freshness_index) |*idx| idx.deinit(gpa);
+    if (options.incremental) {
+        if (parsed_manifest) |pm| {
+            freshness_index = try compile_cache.FreshnessIndex.init(gpa, pm.value.entries);
+        }
+    }
+
     for (db.items(), 0..) |page, page_idx| {
         const fp = try fingerprintPage(
             gpa,
@@ -3686,7 +3708,7 @@ fn computeFingerprintsAndDirty(
             options,
             fingerprints[page_idx],
             page_sel_paths[page_idx],
-            parsed_manifest,
+            if (freshness_index) |*idx| idx else null,
         );
         is_dirty[page_idx] = !skip_render;
         if (skip_render) {
