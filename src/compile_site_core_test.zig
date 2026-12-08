@@ -960,15 +960,28 @@ test "--timings zero-page site publishes successfully with honest zero counters 
         .timings = &recorder,
     });
 
-    // Empty sites stay successful (rendered-search.md), so every counter is
-    // legitimately zero: no page was read, fingerprinted, rendered, or audited.
+    // Empty sites stay successful (rendered-search.md), so every page-scoped
+    // counter is legitimately zero: no page was read, fingerprinted, rendered,
+    // skipped, or audited. Non-page artifacts (search index + inventory) are
+    // still committed and verified.
     try std.testing.expectEqual(@as(usize, 0), stats.pages_attempted);
-    inline for (@typeInfo(timings.Counter).@"enum".field_names) |field| {
+    for ([_]timings.Counter{
+        .page_reads,
+        .include_reads,
+        .hash_bytes,
+        .link_resolutions,
+        .fast_path_hits,
+        .dirty_pages,
+        .cached_page_skips,
+    }) |counter| {
         try std.testing.expectEqual(
             @as(u64, 0),
-            recorder.counters[@backingInt(@field(timings.Counter, field))],
+            recorder.counters[@backingInt(counter)],
         );
     }
+    try std.testing.expectEqual(@as(u64, 2), recorder.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.output_reads)] > 0);
+    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.output_hashes)] > 0);
 
     // The target still publishes its non-page artifacts.
     var dist_dir = try cwd.openDir(io, dist, .{});

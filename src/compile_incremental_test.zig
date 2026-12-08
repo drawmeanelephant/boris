@@ -1005,3 +1005,142 @@ test "content-local assets: byte change does not re-render HTML" {
     defer gpa.free(asset);
     try std.testing.expectEqualStrings("v2-bytes-changed", asset);
 }
+
+test "--timings attributes dependency_expand and distinguishes leaf, cascade, include, and unchanged incremental builds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-inc-attr", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v1.\n");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n\nNext: [[page-1]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Ring One\nparent: page-0\n---\n\n# Ring One\n\nNext: [[page-2]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v1\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    // 1. Cold non-incremental build: no dependency_expand phase, all 4 pages dirty.
+    var cold_rec = timings.Recorder.init(io);
+    const cold_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = false,
+        .timings = &cold_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), cold_stats.pages_written);
+    try std.testing.expect(!cold_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), cold_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), cold_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expect(cold_rec.counters[@backingInt(timings.Counter.output_reads)] > 0);
+    try std.testing.expect(cold_rec.counters[@backingInt(timings.Counter.output_hashes)] > 0);
+    try std.testing.expectEqual(@as(u64, 6), cold_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    const cold_json = try cold_rec.renderJson(gpa, "html");
+    defer gpa.free(cold_json);
+    try std.testing.expect(std.mem.indexOf(u8, cold_json, "\"dependency_expand\"") == null);
+
+    // 2. Seed incremental cache (first incremental build).
+    var seed_rec = timings.Recorder.init(io);
+    const seed_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &seed_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), seed_stats.pages_written);
+    try std.testing.expect(seed_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), seed_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), seed_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 8), seed_rec.counters[@backingInt(timings.Counter.committed_files)]);
+
+    // 3. Unchanged incremental rebuild: dependency_expand still attributed, 0 dirty, 4 cached.
+    var unchanged_rec = timings.Recorder.init(io);
+    const unchanged_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &unchanged_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), unchanged_stats.pages_written);
+    try std.testing.expect(unchanged_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 0), unchanged_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expect(unchanged_rec.counters[@backingInt(timings.Counter.output_reads)] > 0);
+    try std.testing.expect(unchanged_rec.counters[@backingInt(timings.Counter.output_hashes)] > 0);
+
+    // 4. True-leaf edit: only the unreferenced leaf renders (1 dirty, 3 cached skips, 5 committed files).
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v2\n");
+    var leaf_rec = timings.Recorder.init(io);
+    const leaf_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &leaf_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 1), leaf_stats.pages_written);
+    try std.testing.expect(leaf_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 3), leaf_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 5), leaf_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    const leaf_json = try leaf_rec.renderJson(gpa, "html");
+    defer gpa.free(leaf_json);
+    try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"dependency_expand\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"dirty_pages\": 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"cached_page_skips\": 3") != null);
+
+    // 5. Ring-cascade edit: editing page-2 cascades through page-1 -> page-0 -> leaf.
+    //    fast_path_hits still records pre-expansion freshness hits, while dirty_pages /
+    //    cached_page_skips report the true post-expansion render set (4 dirty, 0 skips).
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n\nCascade v2\n");
+    var cascade_rec = timings.Recorder.init(io);
+    const cascade_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &cascade_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), cascade_stats.pages_written);
+    try std.testing.expect(cascade_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), cascade_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), cascade_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expect(cascade_rec.counters[@backingInt(timings.Counter.fast_path_hits)] > 0);
+    try std.testing.expectEqual(@as(u64, 8), cascade_rec.counters[@backingInt(timings.Counter.committed_files)]);
+
+    // 6. Shared include edit: invalidates all 4 consumer pages directly at fingerprint time.
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v2.\n");
+    var include_rec = timings.Recorder.init(io);
+    const include_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &include_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), include_stats.pages_written);
+    try std.testing.expect(include_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), include_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), include_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 8), include_rec.counters[@backingInt(timings.Counter.committed_files)]);
+}

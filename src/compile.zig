@@ -2585,7 +2585,10 @@ fn validatePrepublicationTarget(
         );
         if (options.timings) |t| t.stop(.link_audit);
 
-        if (options.timings) |t| t.bump(.page_reads, 1);
+        if (options.timings) |t| {
+            t.bump(.page_reads, 1);
+            t.bump(.dirty_pages, 1);
+        }
         stats.pages_attempted += 1;
         const cap = doc_arena.queryCapacity();
         if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
@@ -3274,7 +3277,17 @@ fn publishEvidenceReports(
     // `--refresh-evidence` always derives; any mismatch falls back to the
     // full chain, so reuse is an optimization and never an authority.
     if (!options.refresh_evidence and
-        publication_evidence_state.reuseValid(io, dist_dir, gpa, options.target_name, pipeline.compiler_id))
+        publication_evidence_state.reuseValidCounted(
+            io,
+            dist_dir,
+            gpa,
+            options.target_name,
+            pipeline.compiler_id,
+            if (options.timings) |t| .{
+                .output_reads = t.counterPtr(.output_reads),
+                .output_hashes = t.counterPtr(.output_hashes),
+            } else .{},
+        ))
     {
         if (options.timings) |t| {
             t.start(.checks);
@@ -3299,6 +3312,8 @@ fn publishEvidenceReports(
         .test_fail_execution = options.test_fail_publication_checks,
         .test_fail_write = options.test_fail_publication_checks_write,
         .outcomes_out = &check_outcomes,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         // Prose suppression is active under --watch-json and in unit-test
         // binaries (#768): the same failure still fails the compile and
@@ -3403,7 +3418,17 @@ fn publishEvidenceReports(
     // chain above. Incremental-only, mirroring the .boris-cache write rule;
     // best-effort — no state simply means the next build re-derives.
     if (options.incremental) {
-        publication_evidence_state.record(io, dist_dir, gpa, options.target_name, pipeline.compiler_id);
+        publication_evidence_state.recordCounted(
+            io,
+            dist_dir,
+            gpa,
+            options.target_name,
+            pipeline.compiler_id,
+            if (options.timings) |t| .{
+                .output_reads = t.counterPtr(.output_reads),
+                .output_hashes = t.counterPtr(.output_hashes),
+            } else .{},
+        );
     }
 }
 
@@ -3604,7 +3629,9 @@ fn pageOutputIsFresh(
                     {
                         if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
                             defer gpa.free(out_bytes);
+                            if (options.timings) |t| t.bump(.output_reads, 1);
                             const dig_hex = cache.hexDigest(cache.hashBytes(out_bytes));
+                            if (options.timings) |t| t.bump(.output_hashes, 1);
                             if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
                                 skip_render = true;
                                 break;
@@ -3699,7 +3726,19 @@ fn computeFingerprintsAndDirty(
     // dependency story expands those seeds to parent/reference dependents.
     // This happens before workers and mutates only coordinator-owned state.
     if (options.incremental) {
+        if (options.timings) |t| t.start(.dependency_expand);
+        defer if (options.timings) |t| t.stop(.dependency_expand);
         try expandDirtySet(gpa, is_dirty, db.items(), site.nodes, &shared.dep_index);
+    }
+
+    if (options.timings) |t| {
+        var dirty_count: u64 = 0;
+        var cached_count: u64 = 0;
+        for (is_dirty) |dirty| {
+            if (dirty) dirty_count += 1 else cached_count += 1;
+        }
+        t.bump(.dirty_pages, dirty_count);
+        t.bump(.cached_page_skips, cached_count);
     }
 
     return .{ .fingerprints = fingerprints, .is_dirty = is_dirty };
@@ -3891,8 +3930,10 @@ fn writeIncrementalCaches(
         else |_| if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |b| b else |_| null;
         if (maybe_bytes) |bytes| {
             defer gpa.free(bytes);
+            if (options.timings) |t| t.bump(.output_reads, 1);
             out_size = bytes.len;
             const dig_hex = cache.hexDigest(cache.hashBytes(bytes));
+            if (options.timings) |t| t.bump(.output_hashes, 1);
             output_digests[page_idx] = try gpa.dupe(u8, &dig_hex);
             out_digest = output_digests[page_idx];
         }
@@ -3979,7 +4020,15 @@ fn writeSearchSitemapAndStandardSite(
         search_page_paths.appendAssumeCapacity(page.output_path);
     }
     if (options.timings) |t| t.start(.search);
-    try search_index.writeOverlay(io, gpa, stage_dir, dist_dir, search_page_paths.items, false);
+    try search_index.writeOverlayCounted(
+        io,
+        gpa,
+        stage_dir,
+        dist_dir,
+        search_page_paths.items,
+        false,
+        if (options.timings) |t| t.counterPtr(.output_reads) else null,
+    );
     if (options.timings) |t| t.stop(.search);
 
     var sitemap_page_paths: std.ArrayList([]const u8) = .empty;
@@ -4046,6 +4095,7 @@ fn auditOutputLinks(
     if (options.timings) |t| {
         link_audit_opts.resolution_counter = t.counterPtr(.link_resolutions);
         link_audit_opts.fast_path_counter = t.counterPtr(.fast_path_hits);
+        link_audit_opts.output_reads_counter = t.counterPtr(.output_reads);
     }
     if (options.timings) |t| t.start(.link_audit);
     try link_audit.audit(io, gpa, stage_dir, dist_dir, live_page_paths, audit_assets.items, link_audit_opts, &findings);
@@ -4136,13 +4186,17 @@ fn writeInventoryOverlay(
     }
     if (options.test_fail_before_inventory_write) return error.TestInjectedInventoryWriteFailure;
     if (options.timings) |t| t.start(.inventory);
-    try artifact_inventory.writeOverlay(
+    try artifact_inventory.writeOverlayCounted(
         io,
         gpa,
         stage_dir,
         dist_dir,
         options.target_name,
         inventory_specs.items,
+        if (options.timings) |t| .{
+            .output_reads = t.counterPtr(.output_reads),
+            .output_hashes = t.counterPtr(.output_hashes),
+        } else .{},
     );
     if (options.timings) |t| t.stop(.inventory);
 }
@@ -4156,6 +4210,7 @@ fn commitStagedTree(
     prior_sitemap_path: ?[]const u8,
     sitemap_path: ?[]const u8,
     dist_dir_rel: []const u8,
+    recorder: ?*timings.Recorder,
 ) !void {
     // Move an obsolete compiler-owned sitemap aside immediately before commit.
     // A failed commit restores it; a successful commit removes the backup with
@@ -4185,7 +4240,14 @@ fn commitStagedTree(
 
     // Search, sitemap, and ownership metadata are members of the same staged
     // target commit as HTML.
-    publishStageTree(io, gpa, stage_dir, dist_dir, artifact_inventory.output_path) catch |err| {
+    compile_stage.publishStageTreeCounted(
+        io,
+        gpa,
+        stage_dir,
+        dist_dir,
+        artifact_inventory.output_path,
+        if (recorder) |t| t.counterPtr(.committed_files) else null,
+    ) catch |err| {
         if (sitemap_backed_up) {
             try cwd.rename(sitemap_backup_rel, dist_dir, prior_sitemap_path.?, io);
         }
@@ -4591,7 +4653,7 @@ fn compilePagesInner(
     const prior_feed_paths = try static_files.readPriorKindPaths(io, gpa, dist_dir, options.target_name, .rss);
     defer static_files.freePriorStaticPaths(gpa, prior_feed_paths);
 
-    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir);
+    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir, options.timings);
     for (prior_feed_paths) |path| {
         // Do not remove a route that another current producer now owns.
         if (options.feed) |feed| if (std.mem.eql(u8, path, feed.path)) continue;

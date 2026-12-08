@@ -46,10 +46,18 @@ fn stateSubPath(gpa: std.mem.Allocator, target_name: []const u8) ?[]u8 {
     return std.fmt.allocPrint(gpa, state_dir_sub_path ++ "/{s}.json", .{target_name}) catch null;
 }
 
-fn sha256HexOfFile(io: Io, root: Io.Dir, gpa: std.mem.Allocator, sub_path: []const u8) ?[64]u8 {
+pub const CounterHooks = struct {
+    output_reads: ?*u64 = null,
+    output_hashes: ?*u64 = null,
+};
+
+fn sha256HexOfFile(io: Io, root: Io.Dir, gpa: std.mem.Allocator, sub_path: []const u8, hooks: CounterHooks) ?[64]u8 {
     const bytes = readFileBounded(io, root, sub_path, gpa) orelse return null;
+    if (hooks.output_reads) |c| c.* += 1;
     defer gpa.free(bytes);
-    return cache.hexDigest(cache.hashBytes(bytes));
+    const digest = cache.hexDigest(cache.hashBytes(bytes));
+    if (hooks.output_hashes) |c| c.* += 1;
+    return digest;
 }
 
 fn readFileBounded(io: Io, root: Io.Dir, sub_path: []const u8, gpa: std.mem.Allocator) ?[]u8 {
@@ -136,15 +144,26 @@ pub fn reuseValid(
     target_name: []const u8,
     current_compiler_id: []const u8,
 ) bool {
+    return reuseValidCounted(io, dist_dir, gpa, target_name, current_compiler_id, .{});
+}
+
+pub fn reuseValidCounted(
+    io: Io,
+    dist_dir: Io.Dir,
+    gpa: std.mem.Allocator,
+    target_name: []const u8,
+    current_compiler_id: []const u8,
+    hooks: CounterHooks,
+) bool {
     // loadState validates compiler_id match; absent or stale identity falls
     // back to full derivation (fail-closed).
     const state = loadState(io, dist_dir, gpa, target_name, current_compiler_id) orelse return false;
 
-    const current_artifacts = sha256HexOfFile(io, dist_dir, gpa, artifacts_path) orelse return false;
+    const current_artifacts = sha256HexOfFile(io, dist_dir, gpa, artifacts_path, hooks) orelse return false;
     if (!std.mem.eql(u8, &current_artifacts, &state.artifacts_hex)) return false;
 
     for (report_paths, 0..) |path, i| {
-        const hex = sha256HexOfFile(io, dist_dir, gpa, path) orelse return false;
+        const hex = sha256HexOfFile(io, dist_dir, gpa, path, hooks) orelse return false;
         if (!std.mem.eql(u8, &hex, &state.report_hex[i])) return false;
     }
     return true;
@@ -160,13 +179,24 @@ pub fn record(
     target_name: []const u8,
     current_compiler_id: []const u8,
 ) void {
+    recordCounted(io, dist_dir, gpa, target_name, current_compiler_id, .{});
+}
+
+pub fn recordCounted(
+    io: Io,
+    dist_dir: Io.Dir,
+    gpa: std.mem.Allocator,
+    target_name: []const u8,
+    current_compiler_id: []const u8,
+    hooks: CounterHooks,
+) void {
     const sub = stateSubPath(gpa, target_name) orelse return;
     defer gpa.free(sub);
 
-    const artifacts_hex = sha256HexOfFile(io, dist_dir, gpa, artifacts_path) orelse return;
+    const artifacts_hex = sha256HexOfFile(io, dist_dir, gpa, artifacts_path, hooks) orelse return;
     var report_hex: [report_paths.len][64]u8 = undefined;
     for (report_paths, 0..) |path, i| {
-        report_hex[i] = sha256HexOfFile(io, dist_dir, gpa, path) orelse return;
+        report_hex[i] = sha256HexOfFile(io, dist_dir, gpa, path, hooks) orelse return;
     }
 
     var buf: std.ArrayList(u8) = .empty;

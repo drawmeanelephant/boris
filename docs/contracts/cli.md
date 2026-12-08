@@ -587,6 +587,8 @@ The report uses the versioned `boris-timings` schema:
   "mode": "html",
   "phases": {
     "scan": 123456,
+    "fingerprint": 234567,
+    "dependency_expand": 34567,
     "render": 654321
   },
   "counters": {
@@ -594,24 +596,63 @@ The report uses the versioned `boris-timings` schema:
     "include_reads": 0,
     "hash_bytes": 39064,
     "link_resolutions": 7,
-    "fast_path_hits": 0
+    "fast_path_hits": 0,
+    "dirty_pages": 1,
+    "cached_page_skips": 0,
+    "output_reads": 4,
+    "output_hashes": 3,
+    "committed_files": 3
   },
   "totalNs": 44142167
 }
 ```
 
 `phases` contains only phases that ran, in canonical order: `scan`, `parse`,
-`graph_validate`, `dependency_resolve`, `fingerprint`, `render`,
-`heading_harvest`, `search`, `link_audit`, `inventory`, `checks`, `claims`,
-`touches`, `proof_pack`. IR, RAG, context, llms, and RSS modes stop at the
-compiler-core phases; the HTML publication phases are recorded on the HTML
-path. Durations and `totalNs` are integer nanoseconds from the monotonic
-clock, so the shape and key order are deterministic even though wall times
-vary between runs. `counters` always appears with every key in canonical
-order: `page_reads`, `include_reads`, `hash_bytes`, `link_resolutions`,
-`fast_path_hits`. The last counter includes route-audit references that take
-the canonical, caller-scratch fast path, in addition to the existing
-heading-harvest and incremental-cache fast paths.
+`graph_validate`, `dependency_resolve`, `fingerprint`, `dependency_expand`,
+`render`, `heading_harvest`, `search`, `link_audit`, `inventory`, `checks`,
+`claims`, `touches`, `proof_pack`. IR, RAG, context, llms, and RSS modes stop
+at the compiler-core phases; the HTML publication phases are recorded on the
+HTML path. `dependency_expand` runs in every incremental HTML build to
+attribute reverse-dependency expansion (including builds where no pages are
+dirty); non-incremental and non-HTML builds omit it. Durations and `totalNs`
+are integer nanoseconds from the monotonic clock, so the shape and key order
+are deterministic even though wall times vary between runs.
+
+`counters` always appears with every key in canonical order:
+
+- `page_reads`: page source file reads (load, shared state, heading harvest,
+  render).
+- `include_reads`: transitive include file reads (each unique fragment counted
+  once per build via memoization).
+- `hash_bytes`: payload bytes fed into page fingerprints.
+- `link_resolutions`: local references resolved by the output link audit.
+- `fast_path_hits`: aggregate fast-path hits covering heading-harvest cache-key
+  hits, pre-expansion fingerprint freshness hits, and link-audit references
+  resolved in caller-owned scratch. Because this mixes multiple fast paths and
+  counts pre-expansion freshness hits before reverse-dependency cascade, it
+  **must not** be interpreted as a dirty-page or final cached-page count.
+- `dirty_pages`: pages marked dirty and sent to render after fingerprinting and
+  any incremental reverse-dependency expansion.
+- `cached_page_skips`: pages whose HTML render was skipped because their cached
+  output remained fresh after fingerprinting and reverse-dependency expansion.
+- `output_reads`: reads of generated, staged, or committed output files across
+  HTML publication and verification (freshness digest verification, incremental
+  cache manifest hashing, rendered search indexing, output link audit, artifact
+  inventory collection, evidence-reuse verification, and publication checks).
+- `output_hashes`: SHA-256 hashes computed over generated, staged, or committed
+  output files across those passes.
+- `committed_files`: staged files committed into the target output directory by
+  the staged payload transaction (including the deferred artifact inventory).
+
+**Schema versioning decision (`schemaVersion: "1"`):** Adding
+`dependency_expand` (emitted only when incremental expansion runs, preserving
+the relative order of all existing phases) and appending `dirty_pages`,
+`cached_page_skips`, `output_reads`, `output_hashes`, and `committed_files`
+after `fast_path_hits` is strictly additive under the
+[Compatibility rule](#compatibility-rule). Every existing key keeps its name,
+type, relative order, and semantics (including `fast_path_hits`), so
+`boris-timings` retains `schemaVersion` `"1"` without breaking existing
+consumers.
 
 ## RSS mode
 

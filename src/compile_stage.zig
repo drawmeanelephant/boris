@@ -89,6 +89,17 @@ pub fn publishStageTree(
     final_dir: Io.Dir,
     deferred_path: ?[]const u8,
 ) !void {
+    return publishStageTreeCounted(io, gpa, stage_dir, final_dir, deferred_path, null);
+}
+
+pub fn publishStageTreeCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    stage_dir: Io.Dir,
+    final_dir: Io.Dir,
+    deferred_path: ?[]const u8,
+    committed_counter: ?*u64,
+) !void {
     var walker = try stage_dir.walkSelectively(gpa);
     defer walker.deinit();
 
@@ -102,9 +113,11 @@ pub fn publishStageTree(
             if (publishPathsEqual(entry.path, path)) continue;
         }
         try publishStageFile(io, entry.dir, entry.basename, final_dir, entry.path);
+        if (committed_counter) |c| c.* += 1;
     }
 
     if (deferred_path) |path| {
         try publishStageFile(io, stage_dir, path, final_dir, path);
+        if (committed_counter) |c| c.* += 1;
     }
 }
