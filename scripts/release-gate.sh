@@ -500,11 +500,11 @@ if "${BORIS}" --input="${LR_CONTENT}" --theme="${LR_THEME}" \
   --layout-rule default role:trunk "${LR_THEME}/layouts/section.html" \
   --html-dir="${LR_OUT_INC}" --incremental --quiet; then
   if [[ -f "${LR_OUT_INC}/.boris-cache/manifest.json" ]] \
-    && grep -q 'boris-cache-v4-table-viewport' "${LR_OUT_INC}/.boris-cache/manifest.json" \
+    && grep -q 'boris-cache-v5-content-digest' "${LR_OUT_INC}/.boris-cache/manifest.json" \
     && grep -q 'selected_layout' "${LR_OUT_INC}/.boris-cache/manifest.json"; then
-    pass "layout-rules: incremental cache v4 + selected_layout"
+    pass "layout-rules: incremental cache v5 + selected_layout"
   else
-    fail "layout-rules: cache manifest missing v3 discriminator or selected_layout"
+    fail "layout-rules: cache manifest missing v5 discriminator or selected_layout"
   fi
 else
   fail "layout-rules: incremental compile failed"

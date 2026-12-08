@@ -2093,23 +2093,6 @@ const ParsedHeadingHarvest = compile_heading.ParsedHeadingHarvest;
 const HeadingHarvestWriteEntry = compile_heading.HeadingHarvestWriteEntry;
 const HeadingHarvestSnapshot = compile_heading.HeadingHarvestSnapshot;
 
-fn collectFragmentTargetSet(
-    gpa: std.mem.Allocator,
-    db: *const PageDb,
-    shared: *const SharedCompileState,
-) !std.StringHashMapUnmanaged(void) {
-    return compile_heading.collectFragmentTargetSet(gpa, db.items(), shared.source_bytes, shared.include_bytes, shared.include_paths);
-}
-
-fn headingHarvestKey(
-    entity_id: []const u8,
-    source_bytes: []const u8,
-    include_bytes: []const []const u8,
-    input_material: []const u8,
-) [32]u8 {
-    return compile_heading.headingHarvestKey(entity_id, source_bytes, include_bytes, input_material);
-}
-
 fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entries: []const HeadingHarvestWriteEntry) !void {
     return compile_heading.writeHeadingHarvestCache(allocator, writer, entries);
 }
@@ -2119,9 +2102,9 @@ fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entri
 /// Wiki fragments are emitted but not validated here (index bootstrapping).
 /// When no fragment links exist, returns an empty index (no render work).
 ///
-/// When `prior_harvest` is non-null (incremental) and a page's harvest key
-/// matches a prior entry, Oliver is skipped for that page (#58). Callers may
-/// write the returned harvest snapshot under `.boris-cache/heading-harvest.json`.
+/// When `content_digests` is non-null (incremental), each page's already-computed
+/// shared content digest doubles as its harvest key (#1216), and matching entries
+/// in `prior_harvest` skip Oliver rendering (#58).
 fn buildSiteHeadingIndex(
     io: Io,
     gpa: std.mem.Allocator,
@@ -2131,11 +2114,29 @@ fn buildSiteHeadingIndex(
     shared: *const SharedCompileState,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
+    content_digests: ?[]const [32]u8,
+    page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
     include_cache: ?*include_mod.IncludeCache,
 ) !struct { wikilink.HeadingIndex, HeadingHarvestSnapshot } {
-    return compile_heading.buildSiteHeadingIndex(io, gpa, content_dir, db.items(), site.nodes, shared.source_bytes, shared.include_bytes, shared.include_paths, input_format, prior_harvest, recorder, sink, include_cache);
+    return compile_heading.buildSiteHeadingIndex(
+        io,
+        gpa,
+        content_dir,
+        db.items(),
+        site.nodes,
+        shared.source_bytes,
+        shared.include_bytes,
+        shared.include_paths,
+        input_format,
+        prior_harvest,
+        content_digests,
+        page_fragment_hits,
+        recorder,
+        sink,
+        include_cache,
+    );
 }
 
 fn expandDirtySet(
@@ -2481,6 +2482,8 @@ fn validatePrepublicationTarget(
         site,
         shared,
         options.input_format,
+        null,
+        null,
         null,
         options.timings,
         options.diagnostics,
@@ -3409,19 +3412,36 @@ fn publishEvidenceReports(
 
 const FingerprintPlan = struct {
     fingerprints: [][]const u8,
+    content_digests: [][32]u8,
     is_dirty: []bool,
+    /// Fragment-bearing wiki hits captured during the fingerprint scan,
+    /// consumed by heading harvest and deferred fragment validation (#1216).
+    /// Views into shared source/include bytes — live for the build.
+    page_fragment_hits: []std.ArrayList(wikilink.IdLoc),
+    /// Per-page body byte offset and frontmatter line shift captured once
+    /// during fingerprinting so deferred validation does not re-parse sources.
+    page_body_offsets: []usize,
+    page_line_bases: []u32,
 
     fn deinit(self: *FingerprintPlan, gpa: std.mem.Allocator) void {
         for (self.fingerprints) |fp| {
             if (fp.len > 0) gpa.free(fp);
         }
         gpa.free(self.fingerprints);
+        gpa.free(self.content_digests);
         gpa.free(self.is_dirty);
+        for (self.page_fragment_hits) |*list| list.deinit(gpa);
+        gpa.free(self.page_fragment_hits);
+        gpa.free(self.page_body_offsets);
+        gpa.free(self.page_line_bases);
     }
 };
 
 const PageFingerprint = struct {
     hex: []u8,
+    content_digest: [32]u8,
+    body_offset: usize,
+    line_base: u32,
     hashed: u64,
 };
 
@@ -3436,9 +3456,8 @@ fn fingerprintPage(
     page_layout_bytes: []const []const u8,
     page_theme_material: []const []const u8,
     site: *const FrozenSite,
-    heading_index: *wikilink.HeadingIndex,
-    content_assets: *const content_asset.SiteAssetInventory,
     ref_node_map: *const wikilink.NodeMap,
+    fragment_hits: *std.ArrayList(wikilink.IdLoc),
 ) !PageFingerprint {
     // Convert owned []u8 include lists to []const u8 views for the hasher.
     const inc_owned = shared.include_bytes[page_idx];
@@ -3467,10 +3486,15 @@ fn fingerprintPage(
     defer if (relation_material.len > 0) gpa.free(relation_material);
     // Wiki reference material from page body + transitive include fragment bodies
     // so title/path renames dirty parents that only wiki-link via includes.
-    const body_for_wiki = include_mod.bodyOfSource(shared.source_bytes[page_idx]);
+    // Parse once here so both body slice and frontmatter line shift are reused
+    // by deferred validation without reparsing the full source buffer.
+    const page_source = shared.source_bytes[page_idx];
+    const parsed_src = parser.parse(page_source);
+    const body_offset: usize = if (parsed_src.diagnostic == null) parsed_src.doc.body_offset else 0;
+    const body_for_wiki: []const u8 = if (parsed_src.diagnostic == null) parsed_src.doc.body else page_source;
     // Scanners measure offsets in the body; the diagnostics contract
     // specifies the full-source line. Shift by the frontmatter.
-    const fail_line_base = include_mod.lineBaseOfSource(shared.source_bytes[page_idx]);
+    const fail_line_base = include_mod.frontmatterLineBase(page_source, body_offset);
     const inc_paths = shared.include_paths[page_idx];
     var wiki_bodies = try gpa.alloc([]const u8, 1 + inc_owned.len);
     defer gpa.free(wiki_bodies);
@@ -3489,7 +3513,13 @@ fn fingerprintPage(
         wiki_paths,
         ref_node_map,
         &wiki_fail,
-        .{ .heading_index = heading_index, .validate_fragments = true },
+        .{
+            // Fragment validation is deferred until the heading index is built
+            // after fingerprinting (#1216); hits are captured in the same scan.
+            .heading_index = null,
+            .validate_fragments = false,
+            .fragment_hits = fragment_hits,
+        },
     ) catch |err| {
         if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
             wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
@@ -3499,70 +3529,47 @@ fn fingerprintPage(
     };
     defer gpa.free(ref_material);
 
-    // Validate content-local Markdown images every build (even when HTML is
-    // cached). Asset *bytes* are not fingerprint inputs: a byte-only change
-    // republishes the file without re-rendering HTML.
-    {
-        var asset_fail: content_asset.FailInfo = .{ .line_base = fail_line_base };
-        const rewritten = content_asset.rewriteImageLinks(
-            gpa,
-            body_for_wiki,
-            &content_assets.pages[page_idx],
-            page.output_path,
-            &asset_fail,
-            null,
-        ) catch |err| {
-            content_asset.printDiagnostic(gpa, err, page.source_path, asset_fail, options.diagnostics);
-            return error.AssetFailed;
-        };
-        if (rewritten.ptr != body_for_wiki.ptr) gpa.free(rewritten);
-    }
-
     const head_material = if (options.head) |cfg|
         try head_metadata.emit(gpa, cfg, &page, options.output_profile, options.feed)
     else
         try gpa.dupe(u8, "");
     defer gpa.free(head_material);
-    var inc_with_ref = try gpa.alloc([]const u8, inc_views.len +
-        (if (ref_material.len > 0) @as(usize, 1) else 0) +
-        (if (relation_material.len > 0) @as(usize, 1) else 0) +
-        (if (head_material.len > 0) @as(usize, 1) else 0) +
-        (if (options.output_profile == .html) @as(usize, 0) else 1));
-    defer gpa.free(inc_with_ref);
-    @memcpy(inc_with_ref[0..inc_views.len], inc_views);
-    var inc_with_ref_count = inc_views.len;
-    if (ref_material.len > 0) {
-        inc_with_ref[inc_with_ref_count] = ref_material;
-        inc_with_ref_count += 1;
-    }
-    if (relation_material.len > 0) {
-        inc_with_ref[inc_with_ref_count] = relation_material;
-        inc_with_ref_count += 1;
-    }
-    if (options.output_profile != .html) {
-        inc_with_ref[inc_with_ref_count] = options.output_profile.jsonName();
-        inc_with_ref_count += 1;
-    }
-    if (head_material.len > 0) {
-        inc_with_ref[inc_with_ref_count] = head_material;
-    }
 
-    // Fingerprint uses the effective selected layout identity and bytes.
-    var fp_hashed: u64 = 0;
-    const fp_bytes = cache.computePageFingerprintThemeInputCounted(
-        options.target_name,
-        page_sel_paths[page_idx],
+    // Hash heading-/body-producing inputs once into the shared content digest
+    // (reused by heading harvest), then fold that fixed 32-byte digest with
+    // target/layout/chrome/profile inputs into the page fingerprint (#1216).
+    var content_hashed: u64 = 0;
+    const content_digest = cache.computePageContentDigestCounted(
         page.entity_id,
         shared.source_bytes[page_idx],
-        inc_with_ref,
+        inc_views,
+        ref_material,
+        adapterIdentity(options.input_format),
+        &content_hashed,
+    );
+    var fp_hashed: u64 = 0;
+    const fp_bytes = cache.computePageFingerprintFromContentDigestCounted(
+        options.target_name,
+        page_sel_paths[page_idx],
+        content_digest,
+        .{
+            .relation_material = relation_material,
+            .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
+            .head_material = head_material,
+        },
         page_layout_bytes[page_idx],
         nav_material,
         page_theme_material[page_idx],
-        adapterIdentity(options.input_format),
         &fp_hashed,
     );
     const hex = try fingerprintHex(fp_bytes, gpa);
-    return .{ .hex = hex, .hashed = fp_hashed };
+    return .{
+        .hex = hex,
+        .content_digest = content_digest,
+        .body_offset = body_offset,
+        .line_base = fail_line_base,
+        .hashed = content_hashed + fp_hashed,
+    };
 }
 
 fn pageOutputIsFresh(
@@ -3629,8 +3636,6 @@ fn computeFingerprintsAndDirty(
     page_layout_bytes: []const []const u8,
     page_theme_material: []const []const u8,
     site: *const FrozenSite,
-    heading_index: *wikilink.HeadingIndex,
-    content_assets: *const content_asset.SiteAssetInventory,
     dist_dir: Io.Dir,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
 ) !FingerprintPlan {
@@ -3643,9 +3648,25 @@ fn computeFingerprintsAndDirty(
         gpa.free(fingerprints);
     }
 
+    const content_digests = try gpa.alloc([32]u8, db.len());
+    errdefer gpa.free(content_digests);
+
     const is_dirty = try gpa.alloc(bool, db.len());
     @memset(is_dirty, false);
     errdefer gpa.free(is_dirty);
+
+    const page_fragment_hits = try gpa.alloc(std.ArrayList(wikilink.IdLoc), db.len());
+    for (page_fragment_hits) |*list| list.* = .empty;
+    errdefer {
+        for (page_fragment_hits) |*list| list.deinit(gpa);
+        gpa.free(page_fragment_hits);
+    }
+
+    const page_body_offsets = try gpa.alloc(usize, db.len());
+    errdefer gpa.free(page_body_offsets);
+
+    const page_line_bases = try gpa.alloc(u32, db.len());
+    errdefer gpa.free(page_line_bases);
 
     if (options.timings) |t| t.start(.fingerprint);
 
@@ -3666,15 +3687,16 @@ fn computeFingerprintsAndDirty(
             page_layout_bytes,
             page_theme_material,
             site,
-            heading_index,
-            content_assets,
             &ref_node_map,
+            &page_fragment_hits[page_idx],
         );
         fingerprints[page_idx] = fp.hex;
+        content_digests[page_idx] = fp.content_digest;
+        page_body_offsets[page_idx] = fp.body_offset;
+        page_line_bases[page_idx] = fp.line_base;
         if (options.timings) |t| {
-            // Exact payload bytes fed to the fingerprint hasher, including the
-            // framed length prefixes and the Textile adapter marker, reported
-            // by the counted cache variant so accounting cannot drift.
+            // Exact payload bytes fed across the shared content digest and
+            // outer page fingerprint hashers so accounting cannot drift.
             t.bump(.hash_bytes, fp.hashed);
         }
 
@@ -3702,7 +3724,63 @@ fn computeFingerprintsAndDirty(
         try expandDirtySet(gpa, is_dirty, db.items(), site.nodes, &shared.dep_index);
     }
 
-    return .{ .fingerprints = fingerprints, .is_dirty = is_dirty };
+    return .{
+        .fingerprints = fingerprints,
+        .content_digests = content_digests,
+        .is_dirty = is_dirty,
+        .page_fragment_hits = page_fragment_hits,
+        .page_body_offsets = page_body_offsets,
+        .page_line_bases = page_line_bases,
+    };
+}
+
+/// Deferred per-page validation that depends on the heading index (#1216).
+/// Runs in page order after heading harvest, checking each page's captured
+/// fragment hits before its content-local images so diagnostic ordering,
+/// loci, line numbers (`line_base`), and exit paths match the prior in-loop
+/// validation exactly.
+fn validateDeferredFragmentsAndAssets(
+    gpa: std.mem.Allocator,
+    db: *const PageDb,
+    options: CompileOptions,
+    shared: *const SharedCompileState,
+    page_fragment_hits: []const std.ArrayList(wikilink.IdLoc),
+    page_body_offsets: []const usize,
+    page_line_bases: []const u32,
+    heading_index: *const wikilink.HeadingIndex,
+    content_assets: *const content_asset.SiteAssetInventory,
+) !void {
+    for (db.items(), 0..) |page, page_idx| {
+        const fail_line_base = page_line_bases[page_idx];
+        if (page_fragment_hits[page_idx].items.len > 0) {
+            var wiki_fail: wikilink.FailInfo = .{ .line_base = fail_line_base };
+            wikilink.validateFragmentHits(page_fragment_hits[page_idx].items, heading_index, &wiki_fail) catch |err| {
+                if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
+                    wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
+                    return error.ReferenceFailed;
+                }
+                return err;
+            };
+        }
+
+        // Validate content-local Markdown images every build (even when HTML is
+        // cached). Asset *bytes* are not fingerprint inputs: a byte-only change
+        // republishes the file without re-rendering HTML.
+        const body_for_assets = shared.source_bytes[page_idx][page_body_offsets[page_idx]..];
+        var asset_fail: content_asset.FailInfo = .{ .line_base = fail_line_base };
+        const rewritten = content_asset.rewriteImageLinks(
+            gpa,
+            body_for_assets,
+            &content_assets.pages[page_idx],
+            page.output_path,
+            &asset_fail,
+            null,
+        ) catch |err| {
+            content_asset.printDiagnostic(gpa, err, page.source_path, asset_fail, options.diagnostics);
+            return error.AssetFailed;
+        };
+        if (rewritten.ptr != body_for_assets.ptr) gpa.free(rewritten);
+    }
 }
 
 fn renderPages(
@@ -4357,11 +4435,14 @@ fn runHeadingHarvest(
     shared: *const SharedCompileState,
     site: *const FrozenSite,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest),
+    content_digests: ?[]const [32]u8,
+    page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     include_cache: ?*include_mod.IncludeCache,
 ) !HeadingIndexes {
     // Heading id index for wiki `[[entity#heading]]` (Oliver-rendered ids only;
     // only pages that are fragment targets are rendered for the index).
-    // Incremental: reuse harvest-cache hits so no-op builds skip rendering (#58).
+    // Incremental: reuse shared per-page content digests as harvest keys (#1216)
+    // so unchanged targets skip Oliver rendering without rehashing bytes (#58).
     const prior_harvest: ?*const ParsedHeadingHarvest = if (parsed_heading_harvest) |*ph| &ph.value else null;
     if (options.timings) |t| t.start(.heading_harvest);
     const heading_built = try buildSiteHeadingIndex(
@@ -4373,6 +4454,8 @@ fn runHeadingHarvest(
         shared,
         options.input_format,
         prior_harvest,
+        content_digests,
+        page_fragment_hits,
         options.timings,
         options.diagnostics,
         include_cache,
@@ -4517,9 +4600,6 @@ fn compilePagesInner(
     var cache_state = loadIncrementalCacheState(io, gpa, dist_dir, options.incremental);
     defer cache_state.deinit(gpa);
 
-    var heading_indexes = try runHeadingHarvest(io, gpa, content_dir, db, options, shared, site, cache_state.parsed_heading_harvest, &include_cache);
-    defer heading_indexes.deinit(gpa);
-
     // Precreate output directories under staging
     {
         var paths: std.ArrayList([]const u8) = .empty;
@@ -4540,14 +4620,43 @@ fn compilePagesInner(
         page_layout_bytes,
         page_theme_material,
         site,
-        &heading_indexes.index,
-        &content_assets,
         dist_dir,
         cache_state.parsed_manifest,
     );
     defer fp_plan.deinit(gpa);
     const fingerprints = fp_plan.fingerprints;
     const is_dirty = fp_plan.is_dirty;
+
+    var heading_indexes = try runHeadingHarvest(
+        io,
+        gpa,
+        content_dir,
+        db,
+        options,
+        shared,
+        site,
+        cache_state.parsed_heading_harvest,
+        if (options.incremental) fp_plan.content_digests else null,
+        fp_plan.page_fragment_hits,
+        &include_cache,
+    );
+    defer heading_indexes.deinit(gpa);
+
+    {
+        if (options.timings) |t| t.start(.fingerprint);
+        defer if (options.timings) |t| t.stop(.fingerprint);
+        try validateDeferredFragmentsAndAssets(
+            gpa,
+            db,
+            options,
+            shared,
+            fp_plan.page_fragment_hits,
+            fp_plan.page_body_offsets,
+            fp_plan.page_line_bases,
+            &heading_indexes.index,
+            &content_assets,
+        );
+    }
 
     const stats = try renderPages(
         io,
