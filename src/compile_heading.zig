@@ -11,14 +11,18 @@ const html_toc = @import("html_toc.zig");
 const timings = @import("timings.zig");
 const diag = @import("diag.zig");
 const identity = @import("identity.zig");
-const textile = @import("textile.zig");
-const cooklang_seam = @import("cooklang_seam.zig");
 
 const DurablePage = page_mod.DurablePage;
 
-/// Side-cache format for heading harvest (separate from page manifest so we
-/// do not force a fingerprint-format bump). See #58.
-pub const HEADING_HARVEST_FORMAT = "boris-heading-harvest-v1";
+/// Side-cache format for heading harvest (separate from page manifest so
+/// harvest-only format moves stay explicit). See #58, #1216.
+/// v2: harvest keys reuse the shared per-page content digest (entity_id +
+/// source + transitive includes + wiki reference material + input adapter),
+/// computed once during fingerprinting and folded into page fingerprints, so
+/// source/include/reference/adapter changes invalidate harvest without
+/// rehashing bytes or over-invalidating on layout/theme/nav changes. One
+/// intentional harvest invalidation on upgrade from v1.
+pub const HEADING_HARVEST_FORMAT = "boris-heading-harvest-v2";
 
 pub const ParsedHeadingHarvestEntry = struct {
     entity_id: []const u8 = "",
@@ -53,16 +57,6 @@ pub const HeadingHarvestSnapshot = struct {
         self.* = undefined;
     }
 };
-
-/// Cache-key material identifying which body adapter produced a page's
-/// Markdown. Empty for Markdown input so existing fingerprints do not move.
-fn adapterIdentity(input_format: identity.InputFormat) []const u8 {
-    return switch (input_format) {
-        .markdown => "",
-        .textile => textile.adapter_identity,
-        .cook => cooklang_seam.adapter_identity,
-    };
-}
 
 /// Collect owned entity ids that are targets of any `[[entity#heading]]` in the site
 /// (page bodies + transitive include bodies). Empty when no fragment links exist.
@@ -114,38 +108,6 @@ pub fn collectFragmentTargetSet(
     return targets;
 }
 
-/// Content-addressed key for a page's harvested heading ids: source + transitive
-/// include bodies + input adapter identity. Unchanged key ⇒ reusable ids without rendering.
-pub fn headingHarvestKey(
-    entity_id: []const u8,
-    source_bytes: []const u8,
-    include_bytes: []const []const u8,
-    input_material: []const u8,
-) [32]u8 {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var len_buf: [8]u8 = undefined;
-    const updateLen = struct {
-        fn go(h: *std.crypto.hash.sha2.Sha256, len: u64, buf: *[8]u8) void {
-            std.mem.writeInt(u64, buf, len, .little);
-            h.update(buf);
-        }
-    }.go;
-    updateLen(&hasher, entity_id.len, &len_buf);
-    hasher.update(entity_id);
-    updateLen(&hasher, source_bytes.len, &len_buf);
-    hasher.update(source_bytes);
-    updateLen(&hasher, include_bytes.len, &len_buf);
-    for (include_bytes) |b| {
-        updateLen(&hasher, b.len, &len_buf);
-        hasher.update(b);
-    }
-    updateLen(&hasher, input_material.len, &len_buf);
-    hasher.update(input_material);
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
-
 pub fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entries: []const HeadingHarvestWriteEntry) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
@@ -174,9 +136,14 @@ pub fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, e
 /// Wiki fragments are emitted but not validated here (index bootstrapping).
 /// When no fragment links exist, returns an empty index (no render work).
 ///
-/// When `prior_harvest` is non-null (incremental) and a page's harvest key
-/// matches a prior entry, Oliver is skipped for that page (#58). Callers may
-/// write the returned harvest snapshot under `.boris-cache/heading-harvest.json`.
+/// When `content_digests` is non-null (incremental HTML builds), each page's
+/// already-computed shared content digest doubles as its harvest key (#1216),
+/// avoiding redundant source/include/adapter hashing. When `prior_harvest` also
+/// matches that key under `HEADING_HARVEST_FORMAT`, Oliver is skipped for that
+/// page (#58). When `page_fragment_hits` is non-null, target ids are derived
+/// directly from the hits captured during fingerprinting instead of rescanning
+/// every page and include body. Source bytes always come from the shared
+/// in-memory copy (`source_bytes`).
 pub fn buildSiteHeadingIndex(
     io: Io,
     gpa: std.mem.Allocator,
@@ -188,6 +155,8 @@ pub fn buildSiteHeadingIndex(
     include_paths: [][][]u8,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
+    content_digests: ?[]const [32]u8,
+    page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
     include_cache: ?*include_mod.IncludeCache,
@@ -195,26 +164,44 @@ pub fn buildSiteHeadingIndex(
     var index: wikilink.HeadingIndex = .{};
     errdefer index.deinit(gpa);
 
-    var needed = try collectFragmentTargetSet(gpa, pages, source_bytes, include_bytes, include_paths);
-    defer {
-        var it = needed.keyIterator();
+    var owned_needed: ?std.StringHashMapUnmanaged(void) = null;
+    defer if (owned_needed) |*m| {
+        var it = m.keyIterator();
         while (it.next()) |k| gpa.free(k.*);
-        needed.deinit(gpa);
-    }
+        m.deinit(gpa);
+    };
+    var borrowed_needed: std.StringHashMapUnmanaged(void) = .empty;
+    defer borrowed_needed.deinit(gpa);
+
+    const needed: *const std.StringHashMapUnmanaged(void) = if (page_fragment_hits) |hits_per_page| blk: {
+        for (hits_per_page) |hits| {
+            for (hits.items) |loc| {
+                if (loc.fragment == null) continue;
+                // Keys view into shared source/include bytes (live for the build).
+                try borrowed_needed.put(gpa, loc.id, {});
+            }
+        }
+        break :blk &borrowed_needed;
+    } else blk: {
+        owned_needed = try collectFragmentTargetSet(gpa, pages, source_bytes, include_bytes, include_paths);
+        break :blk &owned_needed.?;
+    };
 
     var snapshot: HeadingHarvestSnapshot = .{ .entries = &.{}, .gpa = gpa };
     errdefer snapshot.deinit();
 
     if (needed.count() == 0) return .{ index, snapshot };
 
-    // entity_id → prior entry
+    // entity_id → prior entry (only meaningful when harvest keys are supplied).
     var prior_map: std.StringHashMapUnmanaged(*const ParsedHeadingHarvestEntry) = .empty;
     defer prior_map.deinit(gpa);
-    if (prior_harvest) |ph| {
-        if (std.mem.eql(u8, ph.format, HEADING_HARVEST_FORMAT)) {
-            for (ph.entries) |*e| {
-                if (e.entity_id.len == 0 or e.harvest_key.len == 0) continue;
-                try prior_map.put(gpa, e.entity_id, e);
+    if (content_digests != null) {
+        if (prior_harvest) |ph| {
+            if (std.mem.eql(u8, ph.format, HEADING_HARVEST_FORMAT)) {
+                for (ph.entries) |*e| {
+                    if (e.entity_id.len == 0 or e.harvest_key.len == 0) continue;
+                    try prior_map.put(gpa, e.entity_id, e);
+                }
             }
         }
     }
@@ -239,52 +226,49 @@ pub fn buildSiteHeadingIndex(
     var shared_doclink_map = if (nodes.len == 0) null else try doclink.buildSourceNodeMap(gpa, nodes);
     defer if (shared_doclink_map) |*m| m.deinit(gpa);
 
-    // The adapter identity is part of a page's cache key: changing which
-    // language produced the Markdown must invalidate the fingerprint.
-    const input_material: []const u8 = adapterIdentity(input_format);
+    if (content_digests) |digests| std.debug.assert(digests.len == pages.len);
 
     for (pages, 0..) |page, page_idx| {
         if (!needed.contains(page.entity_id)) continue;
 
-        const inc_owned = include_bytes[page_idx];
-        const inc_views = try gpa.alloc([]const u8, inc_owned.len);
-        defer gpa.free(inc_views);
-        for (inc_owned, 0..) |b, j| inc_views[j] = b;
-
-        const key_bytes = headingHarvestKey(
-            page.entity_id,
-            source_bytes[page_idx],
-            inc_views,
-            input_material,
-        );
-        const key_hex = cache_mod.hexDigest(key_bytes);
+        const key_hex_opt: ?[64]u8 = if (content_digests) |digests|
+            cache_mod.hexDigest(digests[page_idx])
+        else
+            null;
 
         // Cache hit: reuse prior ids (no re-render).
-        if (prior_map.get(page.entity_id)) |prior| {
-            if (std.mem.eql(u8, prior.harvest_key, &key_hex)) {
-                if (recorder) |t| t.bump(.fast_path_hits, 1);
-                try index.putOwned(gpa, page.entity_id, prior.ids);
-                const ent_id = try gpa.dupe(u8, page.entity_id);
-                errdefer gpa.free(ent_id);
-                const hk = try gpa.dupe(u8, &key_hex);
-                errdefer gpa.free(hk);
-                const ids_owned = try gpa.alloc([]u8, prior.ids.len);
-                errdefer {
-                    for (ids_owned) |id| gpa.free(id);
-                    gpa.free(ids_owned);
+        if (key_hex_opt) |key_hex| {
+            if (prior_map.get(page.entity_id)) |prior| {
+                if (std.mem.eql(u8, prior.harvest_key, &key_hex)) {
+                    if (recorder) |t| t.bump(.fast_path_hits, 1);
+                    try index.putOwned(gpa, page.entity_id, prior.ids);
+                    const ent_id = try gpa.dupe(u8, page.entity_id);
+                    errdefer gpa.free(ent_id);
+                    const hk = try gpa.dupe(u8, &key_hex);
+                    errdefer gpa.free(hk);
+                    const ids_owned = try gpa.alloc([]u8, prior.ids.len);
+                    var ids_filled: usize = 0;
+                    errdefer {
+                        for (ids_owned[0..ids_filled]) |id| gpa.free(id);
+                        gpa.free(ids_owned);
+                    }
+                    for (prior.ids, 0..) |id, i| {
+                        ids_owned[i] = try gpa.dupe(u8, id);
+                        ids_filled = i + 1;
+                    }
+                    try write_list.append(gpa, .{
+                        .entity_id = ent_id,
+                        .harvest_key = hk,
+                        .ids = ids_owned,
+                    });
+                    continue;
                 }
-                for (prior.ids, 0..) |id, i| ids_owned[i] = try gpa.dupe(u8, id);
-                try write_list.append(gpa, .{
-                    .entity_id = ent_id,
-                    .harvest_key = hk,
-                    .ids = ids_owned,
-                });
-                continue;
             }
         }
 
         _ = doc_arena.reset(.free_all);
-        const html = try html_body.renderSource(io, gpa, content_dir, &doc_arena, source_bytes[page_idx], page.source_path, page.output_path, .{
+        const source = source_bytes[page_idx];
+        const html = try html_body.renderSource(io, gpa, content_dir, &doc_arena, source, page.source_path, page.output_path, .{
             .input_format = input_format,
             .nodes = nodes,
             .shared_node_map = if (shared_wiki_map) |*m| m else null,
@@ -303,30 +287,40 @@ pub fn buildSiteHeadingIndex(
         try html_toc.collectHeadingIds(gpa, html, &ids);
         try index.putOwned(gpa, page.entity_id, ids.items);
 
-        const ent_id = try gpa.dupe(u8, page.entity_id);
-        errdefer gpa.free(ent_id);
-        const hk = try gpa.dupe(u8, &key_hex);
-        errdefer gpa.free(hk);
-        const ids_owned = try gpa.alloc([]u8, ids.items.len);
-        errdefer {
-            for (ids_owned) |id| gpa.free(id);
-            gpa.free(ids_owned);
+        if (key_hex_opt) |key_hex| {
+            const ent_id = try gpa.dupe(u8, page.entity_id);
+            errdefer gpa.free(ent_id);
+            const hk = try gpa.dupe(u8, &key_hex);
+            errdefer gpa.free(hk);
+            const ids_owned = try gpa.alloc([]u8, ids.items.len);
+            var ids_filled: usize = 0;
+            errdefer {
+                for (ids_owned[0..ids_filled]) |id| gpa.free(id);
+                gpa.free(ids_owned);
+            }
+            for (ids.items, 0..) |id, i| {
+                ids_owned[i] = try gpa.dupe(u8, id);
+                ids_filled = i + 1;
+            }
+            try write_list.append(gpa, .{
+                .entity_id = ent_id,
+                .harvest_key = hk,
+                .ids = ids_owned,
+            });
         }
-        for (ids.items, 0..) |id, i| ids_owned[i] = try gpa.dupe(u8, id);
-        try write_list.append(gpa, .{
-            .entity_id = ent_id,
-            .harvest_key = hk,
-            .ids = ids_owned,
-        });
     }
 
-    // Deterministic entry order for the cache file.
-    std.mem.sort(HeadingHarvestWriteEntry, write_list.items, {}, struct {
-        fn less(_: void, a: HeadingHarvestWriteEntry, b: HeadingHarvestWriteEntry) bool {
-            return std.mem.order(u8, a.entity_id, b.entity_id) == .lt;
-        }
-    }.less);
+    if (write_list.items.len > 0) {
+        // Deterministic entry order for the cache file.
+        std.mem.sort(HeadingHarvestWriteEntry, write_list.items, {}, struct {
+            fn less(_: void, a: HeadingHarvestWriteEntry, b: HeadingHarvestWriteEntry) bool {
+                return std.mem.order(u8, a.entity_id, b.entity_id) == .lt;
+            }
+        }.less);
 
-    snapshot.entries = try write_list.toOwnedSlice(gpa);
+        snapshot.entries = try write_list.toOwnedSlice(gpa);
+    } else {
+        write_list.deinit(gpa);
+    }
     return .{ index, snapshot };
 }

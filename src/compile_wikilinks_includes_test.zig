@@ -1453,3 +1453,746 @@ test "doclinks and multi-line frontmatter preserve exact diagnostic line mapping
         try std.testing.expectEqual(@as(u32, 23), d.column);
     }
 }
+
+test "Feature 9 HTML: fragment inside included body validates deferred (#1216)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-f9-include-frag", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/includes/part.md", "See [[guides/target#real-section]].\n");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\
+        \\# Home
+        \\
+        \\{{include includes/part.md}}
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/target.md",
+        \\---
+        \\title: Target
+        \\parent: index
+        \\---
+        \\
+        \\# Target Page
+        \\
+        \\## Real Section
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .quiet = true,
+    });
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    const index_html = try readAllFile(io, dist_dir, "index.html", gpa);
+    defer gpa.free(index_html);
+    try std.testing.expect(std.mem.indexOf(u8, index_html, "guides/target.html#real-section") != null);
+
+    // Break the include's fragment: deferred validation must fail and blame the include locus.
+    try writeTreeFile(io, work, "content/includes/part.md", "See [[guides/target#does-not-exist]].\n");
+    var collector = diag.Collector.init(gpa, io);
+    defer collector.deinit();
+    try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .quiet = true,
+        .diagnostics = &collector,
+    }));
+    const diags = collector.list.items;
+    try std.testing.expect(diags.len >= 1);
+    try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, diags[0].code);
+    try std.testing.expectEqualStrings("includes/part.md", diags[0].source_path);
+    try std.testing.expectEqualStrings("guides/target#does-not-exist", diags[0].id);
+}
+
+test "Feature 9 incremental: heading harvest invalidates on include edit and wiki-referenced title edit (#1216)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-f9-inc-ref-inval", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/includes/section.md", "## Included Heading\n\nBody.\n");
+    try writeTreeFile(io, work, "content/guides/ref.md",
+        \\---
+        \\title: Alpha
+        \\parent: index
+        \\---
+        \\
+        \\# Alpha
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/target.md",
+        \\---
+        \\title: Target
+        \\parent: index
+        \\---
+        \\
+        \\## About [[guides/ref]]
+        \\
+        \\{{include includes/section.md}}
+        \\
+    );
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\
+        \\See [[guides/target#about-alpha]] and [[guides/target#included-heading]].
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const dist_clean = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(dist_clean);
+
+    // Cold incremental build succeeds.
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+
+    // 1. Edit only the transitive include on target: removing the heading must
+    // invalidate heading harvest and fail deferred fragment validation.
+    try writeTreeFile(io, work, "content/includes/section.md", "## Renamed Heading\n\nBody.\n");
+    try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    }));
+
+    // Update caller to the renamed include heading and verify success.
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\
+        \\See [[guides/target#about-alpha]] and [[guides/target#renamed-heading]].
+        \\
+    );
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+
+    // 2. Edit ONLY guides/ref.md's title (leaving guides/target.md untouched).
+    // Because guides/target.md's heading `## About [[guides/ref]]` slugs to
+    // `about-beta`, ref_material in the shared content digest must invalidate
+    // target's heading harvest so `[[guides/target#about-alpha]]` fails loud.
+    try writeTreeFile(io, work, "content/guides/ref.md",
+        \\---
+        \\title: Beta
+        \\parent: index
+        \\---
+        \\
+        \\# Beta
+        \\
+    );
+    try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    }));
+
+    // Point index at the updated heading id and compare byte-for-byte with a clean build.
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\
+        \\See [[guides/target#about-beta]] and [[guides/target#renamed-heading]].
+        \\
+    );
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist_clean,
+        .layout_path = layout_path,
+        .quiet = true,
+    });
+
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    var clean_dir = try cwd.openDir(io, dist_clean, .{});
+    defer clean_dir.close(io);
+    for ([_][]const u8{ "index.html", "guides/target.html", "guides/ref.html" }) |rel| {
+        const got = try readAllFile(io, dist_dir, rel, gpa);
+        defer gpa.free(got);
+        const want = try readAllFile(io, clean_dir, rel, gpa);
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "Feature 9 incremental: layout, theme, and unrelated nav-title edits reuse heading harvest cache (#1216)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-f9-no-overinval", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><body>{{nav}}{{content}}{{footer}}</body></html>");
+    try writeTreeFile(io, work, "theme/footer.html", "<footer>v1</footer>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\
+        \\# Home
+        \\
+        \\See [[guides/target#section-one]].
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/target.md",
+        \\---
+        \\title: Target
+        \\parent: index
+        \\---
+        \\
+        \\## Section One
+        \\
+        \\Target body.
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/unrelated.md",
+        \\---
+        \\title: Unrelated One
+        \\parent: index
+        \\---
+        \\
+        \\# Unrelated
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const dist_clean = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(dist_clean);
+    const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
+    defer gpa.free(harvest_path);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+
+    // Inject a harmless sentinel id into guides/target's cached ids array while
+    // keeping its real v2 harvest_key. A cache hit preserves the sentinel in the
+    // rewritten harvest file; a cache miss re-harvests from Oliver and drops it.
+    const initial_harvest = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(initial_harvest);
+    const needle = "\"ids\": [\"section-one\"]";
+    const sentinel_replacement = "\"ids\": [\"section-one\", \"cached-proof\"]";
+    const pos = std.mem.indexOf(u8, initial_harvest, needle) orelse return error.TestUnexpectedResult;
+    const seeded_harvest = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
+        initial_harvest[0..pos],
+        sentinel_replacement,
+        initial_harvest[pos + needle.len ..],
+    });
+    defer gpa.free(seeded_harvest);
+    try writeTreeFile(io, work, "dist/.boris-cache/heading-harvest.json", seeded_harvest);
+
+    // 1. Layout edit dirties all pages, but must reuse the heading-harvest cache.
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><body class=\"v2\">{{nav}}{{content}}{{footer}}</body></html>");
+    const stats_layout = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 3), stats_layout.pages_written);
+    {
+        const after_layout = try readFileAlloc(io, cwd, harvest_path, gpa);
+        defer gpa.free(after_layout);
+        try std.testing.expect(std.mem.indexOf(u8, after_layout, "cached-proof") != null);
+    }
+
+    // 2. Theme footer edit dirties all pages, but must reuse heading harvest.
+    try writeTreeFile(io, work, "theme/footer.html", "<footer>v2</footer>");
+    const stats_footer = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 3), stats_footer.pages_written);
+    {
+        const after_footer = try readFileAlloc(io, cwd, harvest_path, gpa);
+        defer gpa.free(after_footer);
+        try std.testing.expect(std.mem.indexOf(u8, after_footer, "cached-proof") != null);
+    }
+
+    // 3. Unrelated page title edit changes site_nav_digest for {{nav}} and dirties
+    // all pages, yet must STILL reuse guides/target's heading-harvest entry.
+    try writeTreeFile(io, work, "content/guides/unrelated.md",
+        \\---
+        \\title: Unrelated Two
+        \\parent: index
+        \\---
+        \\
+        \\# Unrelated
+        \\
+    );
+    const stats_nav = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 3), stats_nav.pages_written);
+    {
+        const after_nav = try readFileAlloc(io, cwd, harvest_path, gpa);
+        defer gpa.free(after_nav);
+        try std.testing.expect(std.mem.indexOf(u8, after_nav, "cached-proof") != null);
+    }
+
+    // Rendered HTML matches a clean full build byte-for-byte.
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist_clean,
+        .layout_path = layout_path,
+        .quiet = true,
+    });
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    var clean_dir = try cwd.openDir(io, dist_clean, .{});
+    defer clean_dir.close(io);
+    for ([_][]const u8{ "index.html", "guides/target.html", "guides/unrelated.html" }) |rel| {
+        const got = try readAllFile(io, dist_dir, rel, gpa);
+        defer gpa.free(got);
+        const want = try readAllFile(io, clean_dir, rel, gpa);
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, got);
+    }
+
+    // 4. Control check: editing guides/target.md itself MUST miss harvest cache
+    // and evict the sentinel.
+    try writeTreeFile(io, work, "content/guides/target.md",
+        \\---
+        \\title: Target
+        \\parent: index
+        \\---
+        \\
+        \\## Section One
+        \\
+        \\Target body edited.
+        \\
+    );
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    const after_source = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(after_source);
+    try std.testing.expect(std.mem.indexOf(u8, after_source, "cached-proof") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after_source, "section-one") != null);
+}
+
+test "Feature 9 incremental: heading harvest adapter identity invalidates across Markdown, Textile, and Cooklang (#1216)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-f9-adapter-harvest", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    // 1. End-to-end Textile incremental build: verifies Textile pages build
+    // cleanly, persist v5 fingerprints incorporating textile.adapter_identity,
+    // and reuse cache on no-op incremental rebuild.
+    const textile_src =
+        \\---
+        \\title: Target
+        \\---
+        \\
+        \\h2. Section One
+        \\
+        \\Textile target body.
+        \\
+    ;
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content-textile/index.textile", textile_src);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const textile_content = try std.fmt.allocPrint(gpa, "{s}/content-textile", .{work});
+    defer gpa.free(textile_content);
+    const textile_dist = try std.fmt.allocPrint(gpa, "{s}/dist-textile", .{work});
+    defer gpa.free(textile_dist);
+
+    const cold = try compileHtmlSite(io, gpa, .{
+        .content_root = textile_content,
+        .dist_dir = textile_dist,
+        .layout_path = layout_path,
+        .input_format = .textile,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 1), cold.pages_written);
+    const warm = try compileHtmlSite(io, gpa, .{
+        .content_root = textile_content,
+        .dist_dir = textile_dist,
+        .layout_path = layout_path,
+        .input_format = .textile,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
+
+    // 2. Directly exercise buildSiteHeadingIndex with Textile and Cooklang
+    // adapters: a v2 prior harvest keyed by Markdown's empty adapter identity
+    // must miss under Textile/Cooklang and re-harvest real adapted headings,
+    // whereas a matching adapter digest hits cache.
+    var textile_dir = try cwd.openDir(io, textile_content, .{});
+    defer textile_dir.close(io);
+
+    const pages = [_]page_mod.DurablePage{.{
+        .entity_id = "index",
+        .source_path = "index.textile",
+        .output_path = "index.html",
+        .title = "Target",
+        .body_offset = 0,
+    }};
+    const nodes = [_]graph_mod.Node{.{
+        .id = "index",
+        .source_path = "index.textile",
+        .title = "Target",
+        .role = .trunk,
+        .index = 0,
+    }};
+    const source_bytes = [_][]const u8{textile_src};
+    var inc_bytes = [_][][]u8{&.{}};
+    var inc_paths = [_][][]u8{&.{}};
+
+    var hits_list: std.ArrayList(wikilink.IdLoc) = .empty;
+    defer hits_list.deinit(gpa);
+    try hits_list.append(gpa, .{ .id = "index", .line = 1, .column = 1, .locus = "caller.md", .fragment = "section-one" });
+    const hits_per_page = [_]std.ArrayList(wikilink.IdLoc){hits_list};
+
+    const md_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", "");
+    const textile_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", textile.adapter_identity);
+    try std.testing.expect(!std.mem.eql(u8, &md_digest, &textile_digest));
+
+    const md_key_hex = cache.hexDigest(md_digest);
+    const stale_ids = [_][]const u8{"stale-markdown-only"};
+    var wrong_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
+        .entity_id = "index",
+        .harvest_key = &md_key_hex,
+        .ids = &stale_ids,
+    }};
+    const wrong_prior: compile_heading.ParsedHeadingHarvest = .{
+        .format = HEADING_HARVEST_FORMAT,
+        .entries = &wrong_entries,
+    };
+
+    const textile_digests = [_][32]u8{textile_digest};
+    var rec_miss = timings.Recorder.init(io);
+    const built_miss = try compile_heading.buildSiteHeadingIndex(
+        io,
+        gpa,
+        textile_dir,
+        &pages,
+        &nodes,
+        &source_bytes,
+        &inc_bytes,
+        &inc_paths,
+        .textile,
+        &wrong_prior,
+        &textile_digests,
+        &hits_per_page,
+        &rec_miss,
+        null,
+        null,
+    );
+    var idx_miss = built_miss[0];
+    defer idx_miss.deinit(gpa);
+    var snap_miss = built_miss[1];
+    defer snap_miss.deinit();
+
+    // Mismatched adapter key missed cache and harvested real Textile heading.
+    try std.testing.expectEqual(@as(u64, 0), rec_miss.counters[@backingInt(timings.Counter.fast_path_hits)]);
+    try std.testing.expect(idx_miss.has("index", "section-one"));
+    try std.testing.expect(!idx_miss.has("index", "stale-markdown-only"));
+
+    // Matching Textile adapter digest hits cache (fast_path_hits == 1).
+    const textile_key_hex = cache.hexDigest(textile_digest);
+    const good_ids = [_][]const u8{"section-one"};
+    var good_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
+        .entity_id = "index",
+        .harvest_key = &textile_key_hex,
+        .ids = &good_ids,
+    }};
+    const good_prior: compile_heading.ParsedHeadingHarvest = .{
+        .format = HEADING_HARVEST_FORMAT,
+        .entries = &good_entries,
+    };
+    var rec_hit = timings.Recorder.init(io);
+    const built_hit = try compile_heading.buildSiteHeadingIndex(
+        io,
+        gpa,
+        textile_dir,
+        &pages,
+        &nodes,
+        &source_bytes,
+        &inc_bytes,
+        &inc_paths,
+        .textile,
+        &good_prior,
+        &textile_digests,
+        &hits_per_page,
+        &rec_hit,
+        null,
+        null,
+    );
+    var idx_hit = built_hit[0];
+    defer idx_hit.deinit(gpa);
+    var snap_hit = built_hit[1];
+    defer snap_hit.deinit();
+    try std.testing.expectEqual(@as(u64, 1), rec_hit.counters[@backingInt(timings.Counter.fast_path_hits)]);
+    try std.testing.expect(idx_hit.has("index", "section-one"));
+
+    // Cooklang adapter produces a third distinct digest for the same bytes.
+    const cook_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", cooklang_seam.adapter_identity);
+    try std.testing.expect(!std.mem.eql(u8, &cook_digest, &md_digest));
+    try std.testing.expect(!std.mem.eql(u8, &cook_digest, &textile_digest));
+}
+
+test "Feature 9 incremental: explicit cache migration invalidates v1 heading harvest and v5 manifest once (#1216)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-f9-cache-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\
+        \\See [[guides/target#section-one]].
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/target.md",
+        \\---
+        \\title: Target
+        \\parent: index
+        \\---
+        \\
+        \\## Section One
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
+    defer gpa.free(harvest_path);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    const v2_harvest = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(v2_harvest);
+    const v5_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(v5_manifest);
+    try std.testing.expect(std.mem.indexOf(u8, v2_harvest, "boris-heading-harvest-v2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v5_manifest, cache.CACHE_FORMAT_VERSION) != null);
+
+    // 1. Legacy v1 heading-harvest cache (even with bogus stale ids) is ignored
+    // and cleanly migrated once to v2; the subsequent build reuses v2.
+    const v1_harvest =
+        \\{
+        \\  "format": "boris-heading-harvest-v1",
+        \\  "entries": [
+        \\    {
+        \\      "entity_id": "guides/target",
+        \\      "harvest_key": "0000000000000000000000000000000000000000000000000000000000000000",
+        \\      "ids": ["stale-v1-only"]
+        \\    }
+        \\  ]
+        \\}
+        \\
+    ;
+    try writeTreeFile(io, work, "dist/.boris-cache/heading-harvest.json", v1_harvest);
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    const migrated_harvest = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(migrated_harvest);
+    try std.testing.expectEqualStrings(v2_harvest, migrated_harvest);
+
+    // 2. Legacy v5 page manifest triggers one-time cold rebuild and rewrites v6;
+    // the subsequent incremental build writes 0 pages.
+    const v5_pos = std.mem.indexOf(u8, v5_manifest, cache.CACHE_FORMAT_VERSION) orelse return error.TestUnexpectedResult;
+    const v5_prior_manifest = try std.fmt.allocPrint(gpa, "{s}boris-cache-v5-constant-digests{s}", .{
+        v5_manifest[0..v5_pos],
+        v5_manifest[v5_pos + cache.CACHE_FORMAT_VERSION.len ..],
+    });
+    defer gpa.free(v5_prior_manifest);
+    try writeTreeFile(io, work, "dist/.boris-cache/manifest.json", v5_prior_manifest);
+
+    const rebuilt = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 2), rebuilt.pages_written);
+    const migrated_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(migrated_manifest);
+    try std.testing.expectEqualStrings(v5_manifest, migrated_manifest);
+
+    const noop = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    });
+    try std.testing.expectEqual(@as(usize, 0), noop.pages_written);
+}
+
+test "Feature 9 HTML: deferred fragment diagnostics preserve frontmatter line numbers and page ordering (#1216)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-f9-diag-order", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    // Page 0 (lexicographically first): 4 lines of frontmatter + blank + heading + blank + broken fragment on line 8.
+    try writeTreeFile(io, work, "content/a.md",
+        \\---
+        \\title: A
+        \\status: published
+        \\---
+        \\
+        \\# A
+        \\
+        \\Broken: [[guides/target#missing-heading]].
+        \\
+    );
+    // Page 1: broken content-local asset. Page 0's fragment failure must still win.
+    try writeTreeFile(io, work, "content/b.md",
+        \\---
+        \\title: B
+        \\---
+        \\
+        \\![missing](b.assets/nope.png)
+        \\
+    );
+    try writeTreeFile(io, work, "content/guides/target.md",
+        \\---
+        \\title: Target
+        \\---
+        \\
+        \\## Real Heading
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    var collector = diag.Collector.init(gpa, io);
+    defer collector.deinit();
+    try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .quiet = true,
+        .diagnostics = &collector,
+    }));
+    const diags = collector.list.items;
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, diags[0].code);
+    try std.testing.expectEqualStrings("a.md", diags[0].source_path);
+    try std.testing.expectEqual(@as(?u32, 8), diags[0].line);
+    try std.testing.expectEqualStrings("guides/target#missing-heading", diags[0].id);
+}
