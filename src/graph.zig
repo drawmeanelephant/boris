@@ -519,10 +519,17 @@ pub fn freeNav(list_gpa: std.mem.Allocator, nav: []NavEntry) void {
     for (nav) |e| {
         list_gpa.free(e.breadcrumb);
         list_gpa.free(e.children);
-        list_gpa.free(e.siblings);
+        if (e.siblings.len > 0) list_gpa.free(e.siblings);
     }
     list_gpa.free(nav);
 }
+
+pub const BuildNavOptions = struct {
+    /// Populate per-node `siblings` arrays (required for IR `graph.json`).
+    /// HTML compilation never reads `siblings`, so setting this to `false`
+    /// avoids O(k^2) sibling allocations under wide parent fanout.
+    include_siblings: bool = true,
+};
 
 /// Build per-page navigation from an already-frozen node list.
 ///
@@ -538,6 +545,14 @@ pub fn freeNav(list_gpa: std.mem.Allocator, nav: []NavEntry) void {
 ///
 /// Caller owns the returned slice; free with `freeNav`.
 pub fn buildNav(list_gpa: std.mem.Allocator, nodes: []const Node) ![]NavEntry {
+    return buildNavWithOptions(list_gpa, nodes, .{});
+}
+
+pub fn buildNavWithOptions(
+    list_gpa: std.mem.Allocator,
+    nodes: []const Node,
+    options: BuildNavOptions,
+) ![]NavEntry {
     // Reverse adjacency: children_of[parent_index] in id order.
     // Nodes are already id-sorted, so appending while scanning 0..n-1 yields
     // id-sorted child lists without a separate sort.
@@ -561,7 +576,7 @@ pub fn buildNav(list_gpa: std.mem.Allocator, nodes: []const Node) ![]NavEntry {
         while (j < built) : (j += 1) {
             list_gpa.free(nav[j].breadcrumb);
             list_gpa.free(nav[j].children);
-            list_gpa.free(nav[j].siblings);
+            if (nav[j].siblings.len > 0) list_gpa.free(nav[j].siblings);
         }
         list_gpa.free(nav);
     }
@@ -574,11 +589,14 @@ pub fn buildNav(list_gpa: std.mem.Allocator, nodes: []const Node) ![]NavEntry {
             list_gpa.free(breadcrumb);
             return err;
         };
-        const siblings = buildSiblings(list_gpa, child_lists, n) catch |err| {
-            list_gpa.free(breadcrumb);
-            list_gpa.free(children);
-            return err;
-        };
+        const siblings: []const u32 = if (options.include_siblings)
+            buildSiblings(list_gpa, child_lists, n) catch |err| {
+                list_gpa.free(breadcrumb);
+                list_gpa.free(children);
+                return err;
+            }
+        else
+            &.{};
 
         nav[i] = .{
             .index = n.index,
@@ -1151,4 +1169,102 @@ test "buildNav empty graph" {
     const nav = try buildNav(gpa, &.{});
     defer freeNav(gpa, nav);
     try std.testing.expectEqual(@as(usize, 0), nav.len);
+}
+
+test "buildNavWithOptions skips sibling allocations while preserving breadcrumbs and children" {
+    const gpa = std.testing.allocator;
+
+    const CountingAllocator = struct {
+        backing: std.mem.Allocator,
+        total_bytes: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.total_bytes += len;
+            return res;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+            return true;
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+            return res;
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Wide star: 1 Trunk with 200 direct Satellites.
+    const satellite_count = 200;
+    const total = satellite_count + 1;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const strings = arena.allocator();
+
+    const nodes = try gpa.alloc(Node, total);
+    defer gpa.free(nodes);
+    nodes[0] = .{ .id = "root", .source_path = "root.md" };
+    for (0..satellite_count) |i| {
+        const id = try std.fmt.allocPrint(strings, "sat-{d:0>3}", .{i});
+        const src = try std.fmt.allocPrint(strings, "sat-{d:0>3}.md", .{i});
+        nodes[i + 1] = .{ .id = id, .source_path = src, .parent = "root" };
+    }
+
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try validate(gpa, strings, nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diag.countErrors(diags.items));
+    const g = try freeze(gpa, nodes, null);
+    defer gpa.free(g.edges);
+
+    var full_counter = CountingAllocator{ .backing = gpa };
+    const full_nav = try buildNav(full_counter.allocator(), g.nodes);
+    defer freeNav(full_counter.allocator(), full_nav);
+
+    var html_counter = CountingAllocator{ .backing = gpa };
+    const html_nav = try buildNavWithOptions(html_counter.allocator(), g.nodes, .{ .include_siblings = false });
+    defer freeNav(html_counter.allocator(), html_nav);
+
+    try std.testing.expectEqual(full_nav.len, html_nav.len);
+    for (full_nav, html_nav) |f, h| {
+        try std.testing.expectEqual(f.index, h.index);
+        try std.testing.expectEqualStrings(f.id, h.id);
+        try std.testing.expectEqualSlices(u32, f.breadcrumb, h.breadcrumb);
+        try std.testing.expectEqualSlices(u32, f.children, h.children);
+        try std.testing.expectEqual(@as(usize, 0), h.siblings.len);
+        if (std.mem.eql(u8, f.id, "root")) {
+            try std.testing.expectEqual(@as(usize, 0), f.siblings.len);
+            try std.testing.expectEqual(@as(usize, satellite_count), f.children.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, satellite_count - 1), f.siblings.len);
+        }
+    }
+
+    // Skipping sibling arrays avoids the O(k^2) sibling allocations (~160 KiB
+    // for 200 satellites vs ~10 KiB linear).
+    const sibling_payload_bytes = satellite_count * (satellite_count - 1) * @sizeOf(u32);
+    try std.testing.expect(full_counter.total_bytes >= html_counter.total_bytes + sibling_payload_bytes);
 }

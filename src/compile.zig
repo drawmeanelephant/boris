@@ -216,7 +216,10 @@ pub fn freezeSiteFromPageDb(
     const g = try graph_mod.freeze(gpa, nodes, null);
     errdefer gpa.free(g.edges);
 
-    const nav = try graph_mod.buildNav(gpa, g.nodes);
+    // HTML compilation consumes breadcrumbs and children only; skipping
+    // per-node sibling arrays avoids O(k^2) allocations under wide fanout
+    // while IR emission keeps calling `graph.buildNav` with siblings enabled.
+    const nav = try graph_mod.buildNavWithOptions(gpa, g.nodes, .{ .include_siblings = false });
     errdefer graph_mod.freeNav(gpa, nav);
 
     // Sync durable graph fields onto PageDb by entity id.
@@ -1048,7 +1051,11 @@ fn renderPageSlots(
         const gi = s.indexOf(page.entity_id) orelse return error.GraphValidationFailed;
         const node = s.nodes[gi];
         if (layout.has_nav) {
-            slots.nav = try html_nav.renderNavProfile(arena, s.nodes, s.nav, gi, page.output_path, layout.nav_depth, strict);
+            slots.nav = try html_nav.renderNavWithOptions(arena, s.nodes, s.nav, gi, page.output_path, .{
+                .max_depth = layout.nav_depth,
+                .scope = layout.nav_scope,
+                .strict = strict,
+            });
         }
         if (layout.has_breadcrumb) {
             slots.breadcrumb = try html_nav.renderBreadcrumbProfile(arena, s.nodes, s.nav, gi, page.output_path, strict);

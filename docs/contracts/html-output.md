@@ -177,7 +177,7 @@ cleanup). `compile` runs `free_all` in a per-page `defer` **after** that return.
 
    | Marker | Value |
    |--------|--------|
-   | `{{nav}}` | Full site forest (root Trunks id-ascending, recursively nested children id-ascending; draft-rooted subtrees pruned). May be written `{{nav depth=N}}` with N ≥ 1 to cap the rendered levels (level 1 = root Trunks); plain `{{nav}}` stays unbounded. Both spellings are one slot under the at-most-once rule. |
+   | `{{nav}}` | Site forest (root Trunks id-ascending, recursively nested children id-ascending; draft-rooted subtrees pruned). Accepts optional single-space-separated arguments `depth=N` (N ≥ 1, capping rendered levels with level 1 = root Trunks) and/or `scope=section` (rendering only the owning root Trunk and its non-draft subtree), in either order; plain `{{nav}}` stays unbounded site-wide. All spellings are one slot under the at-most-once rule. |
    | `{{breadcrumb}}` | Parent chain root → current page (inclusive) |
    | `{{title}}` | Page title, or entity id when title is absent (HTML-escaped text) |
    | `{{toc}}` | In-page outline from **this page’s** body headings (h1–h3 with `id`) |
@@ -219,7 +219,9 @@ Before any page render, the HTML path:
 1. Maps promoted PageDb metadata to graph nodes (views into retain-owned strings).
 2. Runs the same `graph.validate` rules as IR/RAG (`EPARENT*`, duplicates, cycles).
 3. On any error diagnostic: **do not** publish HTML pages; exit **1** (content).
-4. On success: freeze the graph, `buildNav`, and use the frozen snapshot for
+4. On success: freeze the graph, build navigation indices (`breadcrumb` and
+   `children` only — HTML compilation does not materialize unused IR
+   `siblings` arrays), and use the frozen snapshot for
    `{{nav}}` / `{{breadcrumb}}` / `{{children}}` / `{{parent}}` (and
    fingerprint material when graph chrome is present).
 
@@ -248,17 +250,47 @@ The frozen graph is unchanged by status gating: drafts remain graph nodes,
 When `{{nav}}` is present, emit a deterministic rooted forest (no hash-map order):
 draft-rooted subtrees are pruned per [status gating](#status-gating-on-the-default-html-target-738).
 
-- With the plain `{{nav}}` spelling the forest is unbounded: every level of
-  every Trunk subtree renders.
+- With the plain `{{nav}}` spelling the forest is site-wide and unbounded:
+  every level of every non-draft Trunk subtree renders.
 - With `{{nav depth=N}}` (N ≥ 1, ASCII digits), exactly the first `N` levels
   render (level 1 = root Trunks); deeper nodes and their nested lists are
   omitted from every page's nav, while every page still builds at its route.
-- Ordering, classes, escaping, and relative-href rules are identical under
-  both spellings; depth only bounds how many levels render. A depth beyond
-  the tree height renders byte-identical output to plain `{{nav}}`.
-- Malformed arguments (`depth=0`, non-numeric, extra tokens) fail layout load
-  with `ELAYOUTNAVDEPTH`; any two nav-form tokens are the duplicate-slot
-  error.
+- With `{{nav scope=section}}`, only the current page's owning root Trunk
+  (`nav[current_index].breadcrumb[0]`) and its non-draft subtree render. If
+  that owning root Trunk is drafted, both the Trunk and every Satellite below
+  it emit the empty wrapper shape with no re-rooting (HTML emits
+  `<nav class="site-nav" aria-label="Site">\n<ul>\n</ul>\n</nav>`;
+  `html4_strict` emits `<div class="site-nav">\n</div>` with no empty `<ul>`).
+- `scope=section` and `depth=N` compose in either order
+  (`{{nav scope=section depth=2}}` and `{{nav depth=2 scope=section}}` emit
+  byte-identical output), capping the owning root Trunk's subtree at `N`
+  levels.
+- Ordering, DOM/CSS classes, ARIA attributes, escaping, relative-href rules,
+  draft pruning, and `html4_strict` wrapper rules are identical across all
+  spellings. Plain `{{nav}}` and `{{nav depth=N}}` are preserved byte-for-byte;
+  a single-Trunk site emits identical nav bytes under site and section scopes,
+  and a depth beyond tree height renders byte-identical output to the
+  unbounded form of the same scope.
+- Malformed, duplicate, unknown, or whitespace-padded arguments (`depth=0`,
+  non-numeric, `scope=site`, duplicate `depth=` or `scope=`, extra tokens)
+  fail layout load with `ELAYOUTNAVDEPTH`; any two nav-form tokens are the
+  duplicate-slot error (`ELAYOUTDUPLICATEMARKER`).
+
+**Scaling boundary and migration (#1210):**
+
+- Plain `{{nav}}` repeats every advertised page on every page (`O(N²)` total
+  HTML bytes across `N` pages). On multi-section sites, switching a layout
+  from `{{nav}}` to `{{nav scope=section}}` (or `{{nav scope=section depth=N}}`)
+  bounds per-page nav bytes to the owning root Trunk's subtree (`O(S)` per
+  page, `O(N)` total across bounded sections) with no CSS, ARIA, or
+  frontmatter changes.
+- A single root Trunk with `N − 1` direct Satellites still has section size
+  `N` under `{{nav scope=section}}` (and level-2 breadth `N − 1` under
+  `{{nav depth=2}}`). Flat star topologies should split content into multiple
+  section Trunks or use `{{breadcrumb}}` + `{{children}}` (or `{{parent}}`)
+  instead of `{{nav}}`.
+- Shipped catalog themes keep plain `{{nav}}` by default; adopting
+  `scope=section` is an explicit layout opt-in.
 
 ```html
 <nav class="site-nav" aria-label="Site">

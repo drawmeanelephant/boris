@@ -47,10 +47,26 @@ failed or was interrupted: do not use that directory as a completed benchmark.
 
 The corpus contains a Trunk, Satellites, a ring of wiki-links, prose, headings,
 a table, a Zig code fence, and an included shared fragment on every page. It is
-synthetic and deterministic. The layout renders the direct parent rather than
-repeating a whole-site navigation tree on every page. Corpus version 1 hashes initial page bytes in
-numeric order, then the shared include and layout bytes. The retained content
-contains the final watch revision; regenerate to recover the initial digest.
+synthetic and deterministic. The layout renders the direct parent (`{{parent}}`)
+rather than repeating a whole-site navigation tree on every page. Corpus
+version 1 hashes initial page bytes in numeric order, then the shared include
+and layout bytes. The retained content contains the final watch revision;
+regenerate to recover the initial digest.
+
+**Why the default benchmark stays `{{parent}}`-only (#1210):** the benchmark
+corpus is a flat star topology (one root Trunk `page-0` with `N − 1` direct
+Satellites). Putting whole-site `{{nav}}` into that corpus causes quadratic
+`O(N²)` HTML output amplification that dominates build time, search indexing,
+link auditing, and publication checks instead of measuring per-page compiler
+throughput. Neither `{{nav depth=2}}` nor `{{nav scope=section}}` bounds a
+single-Trunk star (all `N − 1` Satellites sit at level 2 inside the single
+section), and replacing the layout would invalidate Corpus version 1 hashes.
+Navigation-density comparisons belong in
+[`tools/testdata-generator`](../testdata-generator/README.md), whose
+multi-Trunk guide forest (≤ 24 pages per guide Trunk) separates whole-site
+`readme-realistic-v1` (`{{nav}}`), section-scoped `section-nav-v1`
+(`{{nav scope=section}}`), and direct-children `bounded-nav-v1`
+(`{{breadcrumb}} {{children}}`) on the same deterministic corpus shape.
 
 Each iteration measures a cold build, seeds incremental state outside the timed
 region, edits one leaf, then measures an incremental build. Warmups precede
