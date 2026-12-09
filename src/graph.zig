@@ -6,6 +6,7 @@
 const std = @import("std");
 const diag = @import("diag.zig");
 const identity = @import("identity.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 const page_mod = @import("page.zig");
 const cooklang_seam = @import("cooklang_seam.zig");
 
@@ -108,33 +109,15 @@ fn buildIdIndex(list_gpa: std.mem.Allocator, nodes: []const Node) !std.StringHas
     return map;
 }
 
-const AsciiFoldContext = struct {
-    pub fn hash(_: @This(), key: []const u8) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        var buf: [256]u8 = undefined;
-        var offset: usize = 0;
-        while (offset < key.len) {
-            const chunk = @min(buf.len, key.len - offset);
-            for (key[offset .. offset + chunk], 0..) |c, i| {
-                buf[i] = std.ascii.toLower(c);
-            }
-            hasher.update(buf[0..chunk]);
-            offset += chunk;
-        }
-        return hasher.final();
-    }
-
-    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(a, b);
-    }
-};
-
 /// Detect duplicate ids among provisional nodes (by id string).
 ///
 /// - Byte-exact duplicates → `EDUPLICATEID` (later occurrence, source_path order).
-/// - Case-only collisions (`guides/intro` vs `GUIDES/INTRO`) → `EINVALIDPATH`,
-///   because case-insensitive filesystems silently collide on output paths.
-///   See fixture `docs/contracts/fixtures/case-id-collision/`.
+/// - Portable filesystem case-fold / canonical-equivalence collisions
+///   (`guides/intro` vs `GUIDES/INTRO`, `å` vs `Å`, NFC vs NFD `å`/`a`+U+030A,
+///   `ß` vs `ss`, etc.) → `EINVALIDPATH`, because case-insensitive or
+///   normalizing filesystems silently collide on output paths.
+///   See fixtures `docs/contracts/fixtures/case-id-collision/` and
+///   `docs/contracts/fixtures/unicode-id-collision/`.
 ///
 /// Does not remove nodes.
 pub fn diagnoseDuplicateIds(
@@ -154,9 +137,9 @@ pub fn diagnoseDuplicateIds(
         }
     }.less);
 
-    // O(n) exact-id and ASCII-fold first-wins indexes. Byte-equal pairs hit
+    // O(n) exact-id and portable-fold first-wins indexes. Byte-equal pairs hit
     // `first_by_id` first, so any `first_by_fold` hit reached when
-    // `earlier_exact == null` matches `identity.pathsDifferOnlyInCase`.
+    // `earlier_exact == null` matches `identity.entityIdsCollideOnPortableFilesystem`.
     var first_by_id: std.StringHashMapUnmanaged(usize) = .empty;
     defer first_by_id.deinit(list_gpa);
     try first_by_id.ensureTotalCapacity(list_gpa, @intCast(nodes.len));
@@ -164,7 +147,7 @@ pub fn diagnoseDuplicateIds(
     var first_by_fold: std.HashMapUnmanaged(
         []const u8,
         usize,
-        AsciiFoldContext,
+        unicode_caseless.PortableFoldContext,
         std.hash_map.default_max_load_percentage,
     ) = .empty;
     defer first_by_fold.deinit(list_gpa);
@@ -173,7 +156,7 @@ pub fn diagnoseDuplicateIds(
     for (order.items) |ni| {
         const n = nodes[ni];
         var earlier_exact: ?usize = null;
-        var earlier_case: ?usize = null;
+        var earlier_fold: ?usize = null;
 
         const gop = first_by_id.getOrPutAssumeCapacity(n.id);
         if (gop.found_existing) {
@@ -182,8 +165,8 @@ pub fn diagnoseDuplicateIds(
             gop.value_ptr.* = ni;
             const fgop = first_by_fold.getOrPutAssumeCapacity(n.id);
             if (fgop.found_existing) {
-                earlier_case = fgop.value_ptr.*;
-                std.debug.assert(identity.pathsDifferOnlyInCase(nodes[fgop.value_ptr.*].id, n.id));
+                earlier_fold = fgop.value_ptr.*;
+                std.debug.assert(identity.entityIdsCollideOnPortableFilesystem(nodes[fgop.value_ptr.*].id, n.id));
             } else {
                 fgop.value_ptr.* = ni;
             }
@@ -204,17 +187,17 @@ pub fn diagnoseDuplicateIds(
                 .column = 1,
                 .id = n.id,
             });
-        } else if (earlier_case) |ei| {
+        } else if (earlier_fold) |ei| {
             const msg = try std.fmt.allocPrint(
                 retain,
-                "entity ids differ only in case: \"{s}\" ({s}) and \"{s}\" ({s})",
+                "entity ids collide when Unicode portable filesystem case folding is applied: \"{s}\" ({s}) and \"{s}\" ({s})",
                 .{ n.id, n.source_path, nodes[ei].id, nodes[ei].source_path },
             );
             try diags.append(list_gpa, .{
                 .severity = .error_,
                 .code = .EINVALIDPATH,
                 .message = msg,
-                .remediation = try retain.dupe(u8, "Rename one id so entity ids are unique ignoring case (output paths collide on case-insensitive filesystems)"),
+                .remediation = try retain.dupe(u8, "Rename one id so entity ids remain distinct under Unicode portable filesystem case folding"),
                 .source_path = n.source_path,
                 .line = 1,
                 .column = 1,
@@ -1129,14 +1112,14 @@ test "diagnoseDuplicateIds first-wins across mixed case and exact dups" {
     try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
     try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
     try std.testing.expectEqualStrings(
-        "entity ids differ only in case: \"GUIDES/INTRO\" (b.md) and \"Guides/Intro\" (a.md)",
+        "entity ids collide when Unicode portable filesystem case folding is applied: \"GUIDES/INTRO\" (b.md) and \"Guides/Intro\" (a.md)",
         diags.items[0].message,
     );
 
     try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[1].code);
     try std.testing.expectEqualStrings("c.md", diags.items[1].source_path);
     try std.testing.expectEqualStrings(
-        "entity ids differ only in case: \"guides/intro\" (c.md) and \"Guides/Intro\" (a.md)",
+        "entity ids collide when Unicode portable filesystem case folding is applied: \"guides/intro\" (c.md) and \"Guides/Intro\" (a.md)",
         diags.items[1].message,
     );
 
@@ -1155,7 +1138,7 @@ test "diagnoseDuplicateIds first-wins across mixed case and exact dups" {
     );
 }
 
-test "diagnoseDuplicateIds Unicode and ASCII-only case-fold behavior" {
+test "diagnoseDuplicateIds Unicode portable filesystem case-fold behavior" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -1173,28 +1156,106 @@ test "diagnoseDuplicateIds Unicode and ASCII-only case-fold behavior" {
     var diags: std.ArrayList(diag.Diagnostic) = .empty;
     defer diags.deinit(gpa);
     try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
-    try std.testing.expectEqual(@as(usize, 3), diags.items.len);
+    try std.testing.expectEqual(@as(usize, 5), diags.items.len);
 
     try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
     try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
     try std.testing.expectEqualStrings(
-        "entity ids differ only in case: \"CAFé\" (b.md) and \"café\" (a.md)",
+        "entity ids collide when Unicode portable filesystem case folding is applied: \"CAFé\" (b.md) and \"café\" (a.md)",
         diags.items[0].message,
     );
 
-    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[1].code);
-    try std.testing.expectEqualStrings("d.md", diags.items[1].source_path);
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[1].code);
+    try std.testing.expectEqualStrings("c.md", diags.items[1].source_path);
     try std.testing.expectEqualStrings(
-        "duplicate id \"café\" (also a.md)",
+        "entity ids collide when Unicode portable filesystem case folding is applied: \"cafÉ\" (c.md) and \"café\" (a.md)",
         diags.items[1].message,
     );
 
-    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[2].code);
-    try std.testing.expectEqualStrings("f.md", diags.items[2].source_path);
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[2].code);
+    try std.testing.expectEqualStrings("d.md", diags.items[2].source_path);
     try std.testing.expectEqualStrings(
-        "entity ids differ only in case: \"GUIDES/日本語\" (f.md) and \"guides/日本語\" (e.md)",
+        "duplicate id \"café\" (also a.md)",
         diags.items[2].message,
     );
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[3].code);
+    try std.testing.expectEqualStrings("f.md", diags.items[3].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids collide when Unicode portable filesystem case folding is applied: \"GUIDES/日本語\" (f.md) and \"guides/日本語\" (e.md)",
+        diags.items[3].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[4].code);
+    try std.testing.expectEqualStrings("h.md", diags.items[4].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids collide when Unicode portable filesystem case folding is applied: \"naïve/ångström\" (h.md) and \"naïve/Ångström\" (g.md)",
+        diags.items[4].message,
+    );
+}
+
+test "diagnoseDuplicateIds table-driven Unicode portable collisions and negative controls" {
+    const gpa = std.testing.allocator;
+    const Pair = struct { a: []const u8, b: []const u8, collides: bool };
+    const pairs = [_]Pair{
+        .{ .a = "guides/intro", .b = "GUIDES/INTRO", .collides = true },
+        .{ .a = "å", .b = "Å", .collides = true },
+        .{ .a = "å", .b = "a\u{030A}", .collides = true },
+        .{ .a = "Å", .b = "A\u{030A}", .collides = true },
+        .{ .a = "ß", .b = "ss", .collides = true },
+        .{ .a = "ẞ", .b = "ss", .collides = true },
+        .{ .a = "ﬃ", .b = "ffi", .collides = true },
+        .{ .a = "ς", .b = "σ", .collides = true },
+        .{ .a = "Σ", .b = "σ", .collides = true },
+        .{ .a = "\u{212A}", .b = "k", .collides = true },
+        .{ .a = "İ", .b = "i\u{0307}", .collides = true },
+        .{ .a = "ı", .b = "I", .collides = true },
+        .{ .a = "ı", .b = "i", .collides = true },
+        .{ .a = "\u{AC00}", .b = "\u{1100}\u{1161}", .collides = true },
+        .{ .a = "a\u{0301}\u{0327}", .b = "a\u{0327}\u{0301}", .collides = true },
+        // Negative controls: must remain distinct.
+        .{ .a = "İ", .b = "i", .collides = false },
+        .{ .a = "²", .b = "2", .collides = false },
+        .{ .a = "Ⅻ", .b = "XII", .collides = false },
+        .{ .a = "①", .b = "1", .collides = false },
+        .{ .a = "㌀", .b = "カタカナ", .collides = false },
+        .{ .a = "a", .b = "а", .collides = false },
+    };
+
+    for (pairs) |pair| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var nodes = [_]Node{
+            .{ .id = pair.b, .source_path = "second.md" },
+            .{ .id = pair.a, .source_path = "first.md" },
+        };
+        var diags: std.ArrayList(diag.Diagnostic) = .empty;
+        defer diags.deinit(gpa);
+        try diagnoseDuplicateIds(gpa, arena.allocator(), &nodes, &diags);
+        if (pair.collides) {
+            try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+            try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+            try std.testing.expectEqualStrings("second.md", diags.items[0].source_path);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), diags.items.len);
+        }
+    }
+
+    // Byte-exact Unicode duplicate still emits EDUPLICATEID, not EINVALIDPATH.
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var nodes = [_]Node{
+            .{ .id = "å", .source_path = "b.md" },
+            .{ .id = "å", .source_path = "a.md" },
+        };
+        var diags: std.ArrayList(diag.Diagnostic) = .empty;
+        defer diags.deinit(gpa);
+        try diagnoseDuplicateIds(gpa, arena.allocator(), &nodes, &diags);
+        try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+        try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[0].code);
+        try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
+    }
 }
 
 test "diagnoseDuplicateIds folds ids longer than one hash chunk" {

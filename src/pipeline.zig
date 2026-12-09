@@ -2243,6 +2243,7 @@ test "invalid graph fixtures emit stable categories" {
         .{ .root = "docs/contracts/fixtures/cycles/content", .code = .EPARENTCYCLE },
         .{ .root = "docs/contracts/fixtures/longer-cycle/content", .code = .EPARENTCYCLE },
         .{ .root = "docs/contracts/fixtures/case-id-collision/content", .code = .EINVALIDPATH },
+        .{ .root = "docs/contracts/fixtures/unicode-id-collision/content", .code = .EINVALIDPATH },
         .{ .root = "fixtures/content/invalid/duplicate-id", .code = .EDUPLICATEID },
         .{ .root = "fixtures/content/invalid/cycle", .code = .EPARENTCYCLE },
     };
