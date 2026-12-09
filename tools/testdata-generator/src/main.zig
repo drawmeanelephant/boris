@@ -291,7 +291,7 @@ fn printUsage() void {
         \\Generate options:
         \\  --pages N       Exact positive page count workload (default: 24)
         \\  --seed U64      Stable SplitMix-style seed (default: 20260801)
-        \\  --profile NAME  readme-realistic-v1, mild-poison-v1, nightmare-v1, preserved-edge-v1, or JSON path
+        \\  --profile NAME  readme-realistic-v1, section-nav-v1, bounded-nav-v1, mild-poison-v1, nightmare-v1, preserved-edge-v1, or JSON path
         \\  --barb NAME     Repeat to override profile barbs (alias: --poison)
         \\  --theme PATH    Copy an external Boris theme into optional-theme/
         \\  --template PATH Expand an external Markdown template into the page AST

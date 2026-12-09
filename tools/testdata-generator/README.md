@@ -92,7 +92,8 @@ Built-in profiles are:
 
 | Profile | Purpose |
 |---|---|
-| `readme-realistic-v1` | README-shaped valid pages with Trunk/Satellite graph edges, links, includes, headings, tables, code fences, and an asset. |
+| `readme-realistic-v1` | README-shaped valid pages with Trunk/Satellite graph edges, links, includes, headings, tables, code fences, and an asset; requests whole-site `{{nav}}` (`"nav": "full"`). |
+| `section-nav-v1` | The same valid grammar with the generated theme's navigation scoped to the owning root Trunk (`"nav": "section"`, `{{nav scope=section}}`), keeping per-page anchors bounded by section size (≤ 24 pages per guide Trunk) as the corpus grows. |
 | `bounded-nav-v1` | The same valid grammar with the generated theme's navigation bounded to breadcrumb plus direct children (`"nav": "children"`), so per-page anchors stay flat and scale runs measure compiler throughput rather than whole-graph nav rendering. |
 | `nightmare-v1` | The same valid grammar with named failure barbs applied at deterministic loci. |
 | `preserved-edge-v1` | Traversal-like Markdown links that Boris should preserve literally. |
@@ -109,16 +110,19 @@ path. The closed profile shape is:
   "style": "readme | reference | compact",
   "includeAssets": true,
   "barbs": ["duplicate_id"],
-  "nav": "full | children"
+  "nav": "full | section | children"
 }
 ```
 
 `nav` (optional, default `full`) selects which navigation slots the generated
 built-in theme requests: `full` asks Boris for the recursive whole-graph
-`{{nav}}` on every page (per-page anchors grow with the corpus), while
-`children` requests `{{breadcrumb}} {{children}}`, bounding per-page navigation
-regardless of corpus size (#729). Existing profiles default to `full` and keep
-byte-identical output.
+`{{nav}}` on every page (per-page anchors grow with the corpus, producing
+O(N²) total site nav output), `section` requests `{{nav scope=section}}`
+(bounding each page to its owning root Trunk section — ≤ 24 pages in this
+generator's guide/article forest, keeping total output O(N)), and `children`
+requests `{{breadcrumb}} {{children}}`, bounding per-page navigation to
+ancestors plus direct children regardless of corpus size (#729, #1210).
+Existing profiles default to `full` and keep byte-identical output.
 
 `--theme PATH` recursively copies a regular-file theme into
 `optional-theme/`, sorting paths bytewise and rejecting symlinks. This is the

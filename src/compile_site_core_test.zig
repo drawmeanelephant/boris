@@ -1764,3 +1764,147 @@ test "--timings validate keeps dirty_pages and cached_page_skips at zero" {
         try std.testing.expectEqual(@as(u64, 0), recorder.counters[@backingInt(counter)]);
     }
 }
+
+test "timings: single-target HTML phases do not overlap or absorb later work" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const runs = 5;
+    var min_g: u64 = std.math.maxInt(u64);
+    var min_d: u64 = std.math.maxInt(u64);
+    var min_render_side: u64 = std.math.maxInt(u64);
+
+    for (0..runs) |_| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-scope-single", .{tmp.sub_path});
+        defer gpa.free(work);
+
+        try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body>{{nav}}<main>{{content}}</main></body></html>");
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\id: index
+            \\title: Home
+            \\---
+            \\# Home
+            \\
+            \\Body line.
+            \\
+        );
+        try writeTreeFile(io, work, "content/alpha.md",
+            \\---
+            \\title: Alpha
+            \\parent: index
+            \\---
+            \\# Alpha
+            \\
+            \\See [[index]].
+            \\
+        );
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var recorder = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .quiet = true,
+            .timings = &recorder,
+        });
+        const total_ns = recorder.totalNs();
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_written);
+
+        try kit.expectPhaseSumScope(&recorder, total_ns, &kit.cold_html_phases, &.{.dependency_expand});
+
+        min_g = @min(min_g, recorder.phaseNs(.graph_validate));
+        min_d = @min(min_d, recorder.phaseNs(.dependency_resolve));
+        min_render_side = @min(min_render_side, kit.htmlRenderSideNs(&recorder));
+    }
+
+    try kit.expectPhasePairwiseMinima(min_g, min_d, min_render_side);
+}
+
+test "timings: validate and failed HTML phases do not overlap or leak active timers" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const runs = 5;
+    var min_g: u64 = std.math.maxInt(u64);
+    var min_d: u64 = std.math.maxInt(u64);
+    var min_validate_render_side: u64 = std.math.maxInt(u64);
+
+    for (0..runs) |_| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-scope-validate", .{tmp.sub_path});
+        defer gpa.free(work);
+
+        try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body>{{nav}}<main>{{content}}</main></body></html>");
+        try writeTreeFile(io, work, "content/index.md", "---\nid: index\ntitle: Home\n---\n\n# Home\n\nSee [[alpha#details]].\n");
+        try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\nparent: index\n---\n\n# Alpha\n\n## Details\n\nBack to [[index]].\n");
+
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+        defer gpa.free(layout_path);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+        defer gpa.free(dist);
+
+        var recorder = timings.Recorder.init(io);
+        try compile.validateHtmlSiteMulti(io, gpa, &.{.{ .name = "default", .output_dir = dist }}, .{
+            .content_root = content,
+            .layout_path = layout_path,
+            .quiet = true,
+            .timings = &recorder,
+        });
+        const total_ns = recorder.totalNs();
+
+        try kit.expectPhaseSumScope(&recorder, total_ns, &kit.validate_html_phases, &kit.validate_absent_phases);
+
+        min_g = @min(min_g, recorder.phaseNs(.graph_validate));
+        min_d = @min(min_d, recorder.phaseNs(.dependency_resolve));
+        min_validate_render_side = @min(
+            min_validate_render_side,
+            recorder.phaseNs(.heading_harvest) + recorder.phaseNs(.render) + recorder.phaseNs(.link_audit),
+        );
+    }
+
+    try kit.expectPhasePairwiseMinima(min_g, min_d, min_validate_render_side);
+
+    // Mid-phase failure closes active timers cleanly without creating overlap.
+    var fail_tmp = std.testing.tmpDir(.{});
+    defer fail_tmp.cleanup();
+    const fail_work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-scope-fail", .{fail_tmp.sub_path});
+    defer gpa.free(fail_work);
+    try writeTreeFile(io, fail_work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, fail_work, "content/index.md", "---\nid: index\ntitle: Home\n---\n\n# Home\n");
+
+    const fail_layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{fail_work});
+    defer gpa.free(fail_layout);
+    const fail_content = try std.fmt.allocPrint(gpa, "{s}/content", .{fail_work});
+    defer gpa.free(fail_content);
+    const fail_dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{fail_work});
+    defer gpa.free(fail_dist);
+
+    var fail_rec = timings.Recorder.init(io);
+    try std.testing.expectError(error.PublicationChecksFailed, compileHtmlSite(io, gpa, .{
+        .content_root = fail_content,
+        .dist_dir = fail_dist,
+        .layout_path = fail_layout,
+        .quiet = true,
+        .test_fail_publication_checks = true,
+        .timings = &fail_rec,
+    }));
+    const fail_total = fail_rec.totalNs();
+    try std.testing.expect(fail_rec.ever_started[@backingInt(timings.Phase.checks)]);
+    try std.testing.expect(!fail_rec.ever_started[@backingInt(timings.Phase.claims)]);
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), fail_rec.activePhaseCount());
+    try std.testing.expect(fail_rec.sumPhaseNs() <= fail_total);
+}
