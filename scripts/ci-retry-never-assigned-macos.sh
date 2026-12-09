@@ -77,12 +77,12 @@ require_inputs() {
     || die "REPOSITORY must be in owner/repo form, got '${REPOSITORY}'"
 
   [[ -n "${RUN_ID:-}" ]] || die "RUN_ID is required"
-  [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] \
-    || die "RUN_ID must be a positive integer, got '${RUN_ID}'"
+  [[ "$RUN_ID" =~ ^[1-9][0-9]{0,17}$ ]] \
+    || die "RUN_ID must be a positive integer of at most 18 digits, got '${RUN_ID}'"
 
   [[ -n "${RUN_ATTEMPT:-}" ]] || die "RUN_ATTEMPT is required"
-  [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] \
-    || die "RUN_ATTEMPT must be a positive integer, got '${RUN_ATTEMPT}'"
+  [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,8}$ ]] \
+    || die "RUN_ATTEMPT must be a positive integer of at most 9 digits, got '${RUN_ATTEMPT}'"
 
   case "${APPLY:-false}" in
     true) APPLY_MODE="true" ;;
@@ -503,11 +503,19 @@ main() {
   # Display names are not unique (cli/cli#7641): a second ci-named job
   # would be silently excluded from classification as "the aggregate",
   # laundering a product failure. Require exactly one.
-  local aggregate_count
-  aggregate_count="$(jq -r --arg agg "$AGGREGATE_JOB_NAME" '[.jobs[] | select(.name == $agg)] | length' "$jobs_file" 2>/dev/null)"
-  if [[ "$aggregate_count" != "1" ]]; then
-    disqualifying_leaves+=("expected exactly one aggregate job named ${AGGREGATE_JOB_NAME}, found ${aggregate_count:-unparseable}; declining conservatively")
-  fi
+  local aggregate_verdict
+  aggregate_verdict="$(jq -r --arg agg "$AGGREGATE_JOB_NAME" '
+    [.jobs[] | select(.name == $agg)] as $a
+    | if ($a | length) != 1 then "count " + ($a | length | tostring)
+      elif ([$a[0].steps[]? | (.name // "") | select(. != "Set up job" and . != "Complete job" and (startswith("Post ") | not))] | any(. != "Require matrix success")) then "shape"
+      else "ok" end' "$jobs_file" 2>/dev/null)"
+  case "$aggregate_verdict" in
+    ok) ;;
+    shape)
+      disqualifying_leaves+=("the job named ${AGGREGATE_JOB_NAME} does not have the expected aggregate shape (user steps other than 'Require matrix success'); display-name identity cannot prove aggregate identity, declining conservatively") ;;
+    *)
+      disqualifying_leaves+=("expected exactly one aggregate job named ${AGGREGATE_JOB_NAME} (${aggregate_verdict:-unparseable}); display names are not unique, declining conservatively") ;;
+  esac
   if [[ "$fetched_jobs" -eq 0 ]]; then
     disqualifying_leaves+=("no jobs returned for run ${RUN_ID} attempt ${RUN_ATTEMPT}")
   elif [[ "$total_jobs" -gt "$fetched_jobs" ]]; then
