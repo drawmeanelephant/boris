@@ -22,6 +22,7 @@
 //! - Output paths are built only from validated entity ids (cannot escape).
 
 const std = @import("std");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 /// Max UTF-8 **bytes** for entity ids (path-derived and future frontmatter `id`).
 pub const max_entity_id_bytes: usize = 255;
@@ -308,10 +309,10 @@ pub fn ragPagePath(allocator: std.mem.Allocator, entity_id: []const u8) PathErro
     return try std.fmt.allocPrint(allocator, "content/pages/{s}.md", .{entity_id});
 }
 
-/// True when `a` and `b` are equal ignoring ASCII case but not byte-identical.
-pub fn pathsDifferOnlyInCase(a: []const u8, b: []const u8) bool {
-    if (std.mem.eql(u8, a, b)) return false;
-    return std.ascii.eqlIgnoreCase(a, b);
+/// True when `a` and `b` are distinct byte strings that collapse to the same
+/// Unicode portable filesystem case-fold key.
+pub fn entityIdsCollideOnPortableFilesystem(a: []const u8, b: []const u8) bool {
+    return unicode_caseless.idsCollideOnPortableFilesystem(a, b);
 }
 
 /// Relative `href` from a page at `from_output` to a page at `to_output`.
@@ -671,4 +672,15 @@ test "relativeHref does not truncate deep paths" {
     defer gpa.free(href);
     try std.testing.expect(std.mem.startsWith(u8, href, "../../../../"));
     try std.testing.expect(std.mem.endsWith(u8, href, "to/target.html"));
+}
+
+test "entityIdsCollideOnPortableFilesystem detects ASCII, Unicode, and NFC/NFD collisions" {
+    try std.testing.expect(entityIdsCollideOnPortableFilesystem("guides/intro", "GUIDES/INTRO"));
+    try std.testing.expect(entityIdsCollideOnPortableFilesystem("å", "Å"));
+    try std.testing.expect(entityIdsCollideOnPortableFilesystem("å", "a\u{030A}"));
+    try std.testing.expect(entityIdsCollideOnPortableFilesystem("ß", "ss"));
+    try std.testing.expect(entityIdsCollideOnPortableFilesystem("ı", "I"));
+    try std.testing.expect(!entityIdsCollideOnPortableFilesystem("å", "å"));
+    try std.testing.expect(!entityIdsCollideOnPortableFilesystem("İ", "i"));
+    try std.testing.expect(!entityIdsCollideOnPortableFilesystem("²", "2"));
 }

@@ -1613,6 +1613,16 @@ pub fn build(b: *std.Build) void {
     const run_unicode_policy_tests = b.addRunArtifact(unicode_policy_tests);
     run_unicode_policy_tests.setCwd(b.path("."));
 
+    // --- Portable filesystem Unicode case-fold keys ------------------------
+    const unicode_caseless_mod = b.createModule(.{
+        .root_source_file = b.path("src/unicode_caseless.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const unicode_caseless_tests = b.addTest(.{ .root_module = unicode_caseless_mod });
+    const run_unicode_caseless_tests = b.addRunArtifact(unicode_caseless_tests);
+    run_unicode_caseless_tests.setCwd(b.path("."));
+
     // --- Output-encoding layer + its regression gate ----------------------
     // encode/structured_out are pure; artifact_invariants reads published
     // bytes; emitter_hostile compiles hostile trees through the real emitters.
@@ -1989,6 +1999,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_include_tests.step);
     test_step.dependOn(&run_wikilink_tests.step);
     test_step.dependOn(&run_unicode_policy_tests.step);
+    test_step.dependOn(&run_unicode_caseless_tests.step);
     test_step.dependOn(&run_site_url_tests.step);
     test_step.dependOn(&run_sitemap_tests.step);
     test_step.dependOn(&run_encode_tests.step);

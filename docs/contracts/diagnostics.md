@@ -82,6 +82,7 @@ Examples (actual codes as emitted):
 
 ```text
 error: EDUPLICATEID: beta.md:1:1: duplicate id "shared" (also alpha.md)
+error: EINVALIDPATH: upper.md:1:1: entity ids collide when Unicode portable filesystem case folding is applied: "Å" (upper.md) and "å" (lower.md)
 error: EFRONTMATTER: bad.md:2:1: unknown key "category"
 error: EPARENTMISSING: orphan.md:3:1: parent "nope" does not exist
 error: EPARENTCYCLE: a.md:2:1: parent cycle involving a -> b -> a
@@ -149,7 +150,7 @@ See [cooklang-compatibility.md](cooklang-compatibility.md).
 | `EINVALIDUTF8` | error | Source not valid UTF-8, or leading UTF-8 BOM | `parser.parse` → pipeline |
 | `EUNICODE` | error | Source contains a code point with no legitimate authoring use: a control character, a Unicode noncharacter, a deprecated format control, an interlinear annotation, a bidi embedding/override (U+202A–U+202E), an unclosed bidi isolate, an interior U+FEFF, or a tag character outside an emoji subdivision-flag sequence | `parser.parse` → pipeline |
 | `EUNICODE` | warning | Source contains invisible characters in a shape that reads as smuggling — a run of three or more, or zero-width characters interleaved between ASCII letters. Advisory only: ZWJ, ZWNJ, ZWSP, word joiner and soft hyphen are load-bearing in emoji sequences and in Persian, Indic and CJK text, so they are reported and never rewritten | `parser.parse` → IR pipeline / HTML load-time promote |
-| `EINVALIDPATH` | error | Path or entity id cannot be canonicalized; illegal segments; absolute path; empty / `.` / `..` components; invalid frontmatter `id:`; **or** two pages’ entity ids differ only in letter case (output collision on case-insensitive FS) | scanner / `parser.parse` / `graph.diagnoseDuplicateIds` → pipeline |
+| `EINVALIDPATH` | error | Path or entity id cannot be canonicalized; illegal segments; absolute path; empty / `.` / `..` components; invalid frontmatter `id:`; **or** two pages’ distinct entity ids collide under Unicode portable filesystem case folding (full case folding `C`+`F`, NTFS `ı`→`i`, and NFD canonical equivalence — output collision on case-insensitive or normalizing filesystems; see [`identity-and-paths.md`](identity-and-paths.md#uniqueness-and-collision)) | scanner / `parser.parse` / `graph.diagnoseDuplicateIds` → pipeline |
 | `ECOOKLANG` | error / warning | Input-family mismatch, refused Cooklang construct (empty timer or section, invalid recipe reference, control character), or — as a warning — malformed structure Oliver degraded to literal text | scanner / `cooklang_seam.toMarkdown` → pipeline / HTML |
 | `ETEXTILE` | error | Explicit Textile input-family mismatch, unsupported Textile feature, malformed supported syntax, or unsafe Textile link | scanner / `textile.toMarkdown` → pipeline / HTML |
 | `ECOMPONENT` | error | Aside / component tokenizer failure (unknown PascalCase tag, nested Aside, invalid kind/id, bad attributes, unterminated Aside) | `aside.tokenizeBody` → pipeline |
@@ -264,7 +265,7 @@ returning the stable `ParseFailed` control error.
 | Nested mapping / unsupported YAML form | `EFRONTMATTER` |
 | Unclosed frontmatter | `EFRONTMATTER` |
 | Frontmatter `id:` with `..` or absolute shape | `EINVALIDPATH` |
-| Case-only entity id pair (`a` vs `A`) | `EINVALIDPATH` |
+| Portable filesystem case-fold / canonical-equivalence entity id collision (`a` vs `A`, `å` vs `Å`, NFC `å` vs NFD `a`+U+030A, `ß` vs `ss`, `ı` vs `i`/`I`) | `EINVALIDPATH` |
 | Content root missing | `EIO` |
 | Symlink under content root | `EIO` |
 
@@ -370,7 +371,7 @@ categories** and non-publication of graph IR on failure.
 | `EFRONTMATTER` | `duplicate-key`, `unclosed-frontmatter`, `nested-mapping` |
 | `EINVALIDUTF8` | `invalid-utf8` |
 | `EUNICODE` | `fixtures/hostile-output/unicode-smuggling` (rejects) and `fixtures/hostile-output/legitimate-punctuation` (must not reject) |
-| `EINVALIDPATH` | `invalid-path-id`, contract `invalid-id`, contract `case-id-collision` |
+| `EINVALIDPATH` | `invalid-path-id`, contract `invalid-id`, contract `case-id-collision`, contract `unicode-id-collision` |
 
 `EUSAGE` and `EIO` are CLI/runtime categories; content-tree fixtures do not
 cover them except missing content root (`EIO`).

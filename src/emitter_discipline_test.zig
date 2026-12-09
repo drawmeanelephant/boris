@@ -374,6 +374,8 @@ const modules = [_]Module{
         } },
         .source = @embedFile("timings.zig"),
     },
+    .{ .name = "unicode_caseless.zig", .class = .other },
+    .{ .name = "unicode_caseless_tables.zig", .class = .other },
     .{ .name = "unicode_policy.zig", .class = .other },
     .{
         .name = "watch_json.zig",

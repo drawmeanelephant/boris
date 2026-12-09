@@ -129,8 +129,10 @@ Letter case is **preserved**. Platform separators must not leak into graph keys.
    [`EINVALIDPATH`](diagnostics.md).
 5. Empty ID is forbidden (e.g. a file named only `.md` is invalid).
 6. ID uniqueness across the content root is **byte-exact** →
-   [`EDUPLICATEID`](diagnostics.md). Discovery **keeps** all colliding pages
-   so the graph stage can name both sources.
+   [`EDUPLICATEID`](diagnostics.md), and **portable filesystem case-fold**
+   distinct → [`EINVALIDPATH`](diagnostics.md) (see
+   [Uniqueness and collision](#uniqueness-and-collision)). Discovery **keeps**
+   all colliding pages so the graph stage can name both sources.
 7. Do **not** silently lowercase ids.
 8. Frontmatter `id:` overrides path-derived id but must satisfy the **same**
    shape rules; violations → [`EINVALIDPATH`](diagnostics.md) (or
@@ -169,7 +171,40 @@ raw, unvalidated source paths into output locations.
 | Situation | Code |
 |-----------|------|
 | Same entity id bytes (two paths or `id:` overrides) | [`EDUPLICATEID`](diagnostics.md) |
+| Distinct entity id bytes that collide under Unicode portable filesystem case folding (ASCII/Unicode case variants, full case-fold expansions, canonical NFC/NFD equivalents, or NTFS `ı`/`i`/`I`) | [`EINVALIDPATH`](diagnostics.md) |
 | Illegal / absolute / traversal path or id | [`EINVALIDPATH`](diagnostics.md) |
+
+Byte-exact duplicates take precedence (`EDUPLICATEID`); distinct ids that
+collapse to the same key emit `EINVALIDPATH` on the later file in `sourcePath`
+order.
+
+### Portable filesystem case-fold semantics
+
+To prevent silent output overwrites on case-insensitive or normalizing
+filesystems (APFS, NTFS, casefolded ext4), graph validation compares entity ids
+using a **portable filesystem case-fold key** pinned to Unicode 17.0.0:
+
+```text
+portableKey(id) = UTF8-encode(canonicallyOrder(NFD(portableFullCaseFold(NFD(id)))))
+```
+
+This is a portable filesystem collision predicate rather than exact Unicode
+Default Caseless Matching:
+
+- **Full case folding:** Unicode `CaseFolding.txt` statuses `C` and `F` only
+  (excludes `S` and `T`), covering multi-character folds (`ß`/`ẞ` ↔ `ss`,
+  `ﬃ` ↔ `ffi`, `Σ`/`σ`/`ς`, Kelvin `K` ↔ `k`, `İ` ↔ `i`+`U+0307`).
+- **NTFS portability supplement:** `U+0131` (dotless `ı`) folds to `U+0069`
+  (`i`) so `ı`, `i`, and `I` collide as they do under NTFS uppercase semantics.
+  Turkic `T` mappings are not applied wholesale, so `İ` (`U+0130`) collides with
+  `i`+`U+0307` and does **not** collide with plain `i`.
+- **Canonical equivalence only:** `UnicodeData.txt` canonical decompositions
+  (recursively expanded), algorithmic Hangul syllable decomposition
+  (`U+AC00`–`U+D7A3`), and stable canonical combining-mark ordering (`ccc`).
+  Compatibility decompositions (`²`/`2`, `Ⅻ`/`XII`, `①`/`1`, `㌀`/`カタカナ`)
+  and cross-script lookalikes do **not** collide.
+- **Byte-domain consistency:** pure ASCII ids lowercase directly into the same
+  UTF-8 byte domain as the full Unicode pipeline.
 
 ---
 

@@ -2087,3 +2087,43 @@ test "rag export reuses compile sources with page_reads == N across working, sco
     defer gpa.free(got_last);
     try std.testing.expectEqualStrings(a_src, got_last);
 }
+
+test "complete RAG export stops on Unicode case-colliding ids before truncating writer (#1230)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(base);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{base});
+    defer gpa.free(content);
+    const rag_out = try std.fmt.allocPrint(gpa, "{s}/rag-complete", .{base});
+    defer gpa.free(rag_out);
+
+    try Io.Dir.cwd().createDirPath(io, content);
+    {
+        var d = try Io.Dir.cwd().openDir(io, content, .{});
+        defer d.close(io);
+        try d.writeFile(io, .{ .sub_path = "lower.md", .data = "---\nid: å\ntitle: Lower\n---\n\n# Lower\n" });
+        try d.writeFile(io, .{ .sub_path = "upper.md", .data = "---\nid: Å\ntitle: Upper\n---\n\n# Upper\n" });
+    }
+
+    var res = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = rag_out,
+        .system_docs_dir = "docs/rag/system",
+        .complete = true,
+        .quiet = true,
+    });
+    defer res.deinit();
+
+    try std.testing.expect(!res.ok());
+    try std.testing.expect(!res.stats.published);
+    try std.testing.expectEqual(@as(usize, 1), diag.countErrors(res.diagnostics()));
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, res.diagnostics()[0].code);
+    try std.testing.expectEqualStrings("upper.md", res.diagnostics()[0].source_path);
+
+    // Export must fail during graph validation before creating or overwriting output pages.
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openDir(io, rag_out, .{}));
+}

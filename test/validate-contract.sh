@@ -110,6 +110,12 @@ run_invalid_fixture malformed-frontmatter \
   "docs/contracts/fixtures/malformed-frontmatter/content" EFRONTMATTER
 run_invalid_fixture invalid-id \
   "docs/contracts/fixtures/invalid-id/content" EINVALIDPATH
+run_invalid_fixture case-id-collision \
+  "docs/contracts/fixtures/case-id-collision/content" EINVALIDPATH
+run_invalid_fixture unicode-id-collision \
+  "docs/contracts/fixtures/unicode-id-collision/content" EINVALIDPATH
+grep -q "upper.md" "${TMP}/logs/unicode-id-collision.stderr"
+grep -q "nfd.md" "${TMP}/logs/unicode-id-collision.stderr"
 run_invalid_fixture missing-parent \
   "docs/contracts/fixtures/missing-parent/content" EPARENTMISSING
 run_invalid_fixture semantic-relations \
