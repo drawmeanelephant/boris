@@ -96,6 +96,21 @@ pub const ScalingCheck = struct {
     additive_floor: f64 = 0.0,
 };
 
+pub const RatioOverride = struct {
+    id: []const u8,
+    baseline: f64,
+    max_multiplier: f64,
+    additive_floor: f64 = 0.0,
+};
+
+pub const RunnerProfile = struct {
+    id: []const u8,
+    os_contains: []const []const u8 = &.{},
+    cpu_contains: []const []const u8 = &.{},
+    phase_ratio_overrides: []const RatioOverride = &.{},
+    scaling_overrides: []const RatioOverride = &.{},
+};
+
 pub const Baseline = struct {
     format: []const u8,
     schema_version: u32,
@@ -107,6 +122,7 @@ pub const Baseline = struct {
     counter_checks: []const CounterCheck,
     phase_ratio_checks: []const PhaseRatioCheck,
     scaling_checks: []const ScalingCheck,
+    runner_profiles: []const RunnerProfile = &.{},
 };
 
 pub const ReportEnvironment = struct {
@@ -209,6 +225,7 @@ pub const GateVerdict = struct {
     baseline_name: []const u8,
     baseline_commit: []const u8,
     baseline_zig_version: []const u8,
+    runner_profile: []const u8 = "default",
     report_commit: []const u8,
     report_zig_version: []const u8,
     report_boris_version: []const u8,
@@ -433,6 +450,39 @@ pub fn validateBaseline(b: Baseline) !void {
         if (!std.mem.eql(u8, sc.unit, "ratio")) return error.InvalidUnit;
         if (!isValidRatioTolerance(sc.baseline, sc.max_multiplier, sc.additive_floor)) return error.InvalidTolerance;
     }
+
+    for (b.runner_profiles, 0..) |rp, i| {
+        if (isBlank(rp.id) or std.mem.eql(u8, rp.id, "default") or std.mem.eql(u8, rp.id, "ambiguous")) {
+            return error.InvalidRunnerProfile;
+        }
+        for (b.runner_profiles[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.id, rp.id)) return error.DuplicateRunnerProfile;
+        }
+        if (rp.os_contains.len == 0 and rp.cpu_contains.len == 0) return error.InvalidRunnerProfile;
+        for (rp.os_contains) |tok| {
+            if (isBlank(tok)) return error.InvalidRunnerProfile;
+        }
+        for (rp.cpu_contains) |tok| {
+            if (isBlank(tok)) return error.InvalidRunnerProfile;
+        }
+        if (rp.phase_ratio_overrides.len == 0 and rp.scaling_overrides.len == 0) return error.InvalidRunnerProfile;
+        for (rp.phase_ratio_overrides, 0..) |ov, j| {
+            if (isBlank(ov.id)) return error.InvalidCheckId;
+            if (!hasPhaseRatioCheck(b.phase_ratio_checks, ov.id)) return error.UnknownRunnerOverrideCheckId;
+            for (rp.phase_ratio_overrides[0..j]) |prev| {
+                if (std.mem.eql(u8, prev.id, ov.id)) return error.DuplicateCheckId;
+            }
+            if (!isValidRatioTolerance(ov.baseline, ov.max_multiplier, ov.additive_floor)) return error.InvalidTolerance;
+        }
+        for (rp.scaling_overrides, 0..) |ov, j| {
+            if (isBlank(ov.id)) return error.InvalidCheckId;
+            if (!hasScalingCheck(b.scaling_checks, ov.id)) return error.UnknownRunnerOverrideCheckId;
+            for (rp.scaling_overrides[0..j]) |prev| {
+                if (std.mem.eql(u8, prev.id, ov.id)) return error.DuplicateCheckId;
+            }
+            if (!isValidRatioTolerance(ov.baseline, ov.max_multiplier, ov.additive_floor)) return error.InvalidTolerance;
+        }
+    }
 }
 
 pub fn evaluateGate(
@@ -536,6 +586,26 @@ pub fn evaluateGate(
         else
             try std.fmt.allocPrint(a, "zig={s} matches baseline minor series {s}.x (baseline={s}; patch drift allowed per zig_version_policy)", .{ report.environment.zig, base_mm, baseline.provenance.zig_version });
         try recordBoolCheck(a, &checks, &failures, "precondition", "zig-minor-series", zig_ok, "version", null, null, zig_detail);
+    }
+
+    const runner_match = resolveRunnerProfile(baseline.runner_profiles, report.environment);
+    var active_profile: ?*const RunnerProfile = null;
+    var runner_profile_id: []const u8 = "default";
+    switch (runner_match) {
+        .default => {},
+        .matched => |idx| {
+            active_profile = &baseline.runner_profiles[idx];
+            runner_profile_id = baseline.runner_profiles[idx].id;
+        },
+        .ambiguous => |pair| {
+            runner_profile_id = "ambiguous";
+            const detail = try std.fmt.allocPrint(
+                a,
+                "ambiguous runner_profiles match ({s} and {s}) for os={s}, cpu={s}",
+                .{ pair.first, pair.second, report.environment.os, report.environment.cpu },
+            );
+            try recordBoolCheck(a, &checks, &failures, "precondition", "runner-profile-match", false, "profile", null, null, detail);
+        },
     }
 
     // 2. Corpus digest verification.
@@ -648,6 +718,10 @@ pub fn evaluateGate(
 
     // 5. Within-run paired dimensionless phase ratios (computed per iteration first).
     for (baseline.phase_ratio_checks) |rc| {
+        const override = if (active_profile) |prof| findRatioOverride(prof.phase_ratio_overrides, rc.id) else null;
+        const eff_baseline = if (override) |ov| ov.baseline else rc.baseline;
+        const eff_mult = if (override) |ov| ov.max_multiplier else rc.max_multiplier;
+        const eff_floor = if (override) |ov| ov.additive_floor else rc.additive_floor;
         const stats = computePhaseRatio(a, report.samples, report.runs, rc) catch |err| {
             const detail = try formatRatioComputeError(
                 a,
@@ -655,26 +729,33 @@ pub fn evaluateGate(
                 "{s}.{s} / {s}.{s} ({s}:{d}, pairing={s})",
                 .{ rc.numerator_scenario, rc.numerator_metric, rc.denominator_scenario, rc.denominator_metric, rc.profile, rc.pages, rc.pairing },
             );
-            try checks.append(a, .{ .kind = "phase_ratio", .id = rc.id, .ok = false, .unit = rc.unit, .baseline = rc.baseline, .detail = detail });
+            try checks.append(a, .{ .kind = "phase_ratio", .id = rc.id, .ok = false, .unit = rc.unit, .baseline = eff_baseline, .detail = detail });
             try failures.append(a, try std.fmt.allocPrint(a, "[phase_ratio] {s}: {s}", .{ rc.id, detail }));
             continue;
         };
         const measured = stats.value;
-        const limit = ratioLimit(rc.baseline, rc.max_multiplier, rc.additive_floor, opts.ratio_factor_override);
+        const limit = ratioLimit(eff_baseline, eff_mult, eff_floor, opts.ratio_factor_override);
         const ok = measured <= limit;
         const cmp = if (ok) "<=" else ">";
-        const detail = try std.fmt.allocPrint(
-            a,
-            "paired({s}, n={d}) {s}={d:.4} [min={d:.4}..max={d:.4}] {s} limit={d:.4} (baseline={d:.4}, mult={d:.2}x, floor={d:.4})",
-            .{ rc.pairing, stats.n, rc.statistic, measured, stats.min, stats.max, cmp, limit, rc.baseline, rc.max_multiplier, rc.additive_floor },
-        );
+        const detail = if (override != null)
+            try std.fmt.allocPrint(
+                a,
+                "paired({s}, n={d}) {s}={d:.4} [min={d:.4}..max={d:.4}] {s} limit={d:.4} (baseline={d:.4}, mult={d:.2}x, floor={d:.4}, profile={s})",
+                .{ rc.pairing, stats.n, rc.statistic, measured, stats.min, stats.max, cmp, limit, eff_baseline, eff_mult, eff_floor, runner_profile_id },
+            )
+        else
+            try std.fmt.allocPrint(
+                a,
+                "paired({s}, n={d}) {s}={d:.4} [min={d:.4}..max={d:.4}] {s} limit={d:.4} (baseline={d:.4}, mult={d:.2}x, floor={d:.4})",
+                .{ rc.pairing, stats.n, rc.statistic, measured, stats.min, stats.max, cmp, limit, eff_baseline, eff_mult, eff_floor },
+            );
         try checks.append(a, .{
             .kind = "phase_ratio",
             .id = rc.id,
             .ok = ok,
             .unit = rc.unit,
             .measured = measured,
-            .baseline = rc.baseline,
+            .baseline = eff_baseline,
             .limit = limit,
             .detail = detail,
         });
@@ -683,6 +764,10 @@ pub fn evaluateGate(
 
     // 6. Multi-size corpus scaling ratios (pairing declared explicitly per check).
     for (baseline.scaling_checks) |sc| {
+        const override = if (active_profile) |prof| findRatioOverride(prof.scaling_overrides, sc.id) else null;
+        const eff_baseline = if (override) |ov| ov.baseline else sc.baseline;
+        const eff_mult = if (override) |ov| ov.max_multiplier else sc.max_multiplier;
+        const eff_floor = if (override) |ov| ov.additive_floor else sc.additive_floor;
         const stats = computeScalingRatio(a, report.samples, report.runs, sc) catch |err| {
             const detail = try formatRatioComputeError(
                 a,
@@ -690,33 +775,48 @@ pub fn evaluateGate(
                 "{s} {s} ({s}:{d} -> {d}, pairing={s})",
                 .{ sc.scenario, sc.metric, sc.profile, sc.small_pages, sc.large_pages, sc.pairing },
             );
-            try checks.append(a, .{ .kind = "scaling", .id = sc.id, .ok = false, .unit = sc.unit, .baseline = sc.baseline, .detail = detail });
+            try checks.append(a, .{ .kind = "scaling", .id = sc.id, .ok = false, .unit = sc.unit, .baseline = eff_baseline, .detail = detail });
             try failures.append(a, try std.fmt.allocPrint(a, "[scaling] {s}: {s}", .{ sc.id, detail }));
             continue;
         };
         const measured = stats.value;
-        const limit = ratioLimit(sc.baseline, sc.max_multiplier, sc.additive_floor, opts.scaling_factor_override);
+        const limit = ratioLimit(eff_baseline, eff_mult, eff_floor, opts.scaling_factor_override);
         const ok = measured <= limit;
         const cmp = if (ok) "<=" else ">";
-        const detail = if (std.mem.eql(u8, sc.pairing, "unpaired_summary"))
-            try std.fmt.allocPrint(
+        const detail = if (std.mem.eql(u8, sc.pairing, "unpaired_summary")) blk: {
+            if (override != null) {
+                break :blk try std.fmt.allocPrint(
+                    a,
+                    "unpaired_summary(n={d}/{d}) {s}={d:.2}x ({d:.3}ms @ {d}p / {d:.3}ms @ {d}p) {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x, profile={s})",
+                    .{ stats.n, stats.den_n, sc.statistic, measured, stats.large_stat, sc.large_pages, stats.small_stat, sc.small_pages, cmp, limit, eff_baseline, eff_mult, eff_floor, runner_profile_id },
+                );
+            }
+            break :blk try std.fmt.allocPrint(
                 a,
                 "unpaired_summary(n={d}/{d}) {s}={d:.2}x ({d:.3}ms @ {d}p / {d:.3}ms @ {d}p) {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x)",
-                .{ stats.n, stats.den_n, sc.statistic, measured, stats.large_stat, sc.large_pages, stats.small_stat, sc.small_pages, cmp, limit, sc.baseline, sc.max_multiplier, sc.additive_floor },
-            )
-        else
-            try std.fmt.allocPrint(
+                .{ stats.n, stats.den_n, sc.statistic, measured, stats.large_stat, sc.large_pages, stats.small_stat, sc.small_pages, cmp, limit, eff_baseline, eff_mult, eff_floor },
+            );
+        } else blk: {
+            if (override != null) {
+                break :blk try std.fmt.allocPrint(
+                    a,
+                    "paired({s}, n={d}) {s}={d:.2}x [min={d:.2}x..max={d:.2}x] {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x, profile={s})",
+                    .{ sc.pairing, stats.n, sc.statistic, measured, stats.min, stats.max, cmp, limit, eff_baseline, eff_mult, eff_floor, runner_profile_id },
+                );
+            }
+            break :blk try std.fmt.allocPrint(
                 a,
                 "paired({s}, n={d}) {s}={d:.2}x [min={d:.2}x..max={d:.2}x] {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x)",
-                .{ sc.pairing, stats.n, sc.statistic, measured, stats.min, stats.max, cmp, limit, sc.baseline, sc.max_multiplier, sc.additive_floor },
+                .{ sc.pairing, stats.n, sc.statistic, measured, stats.min, stats.max, cmp, limit, eff_baseline, eff_mult, eff_floor },
             );
+        };
         try checks.append(a, .{
             .kind = "scaling",
             .id = sc.id,
             .ok = ok,
             .unit = sc.unit,
             .measured = measured,
-            .baseline = sc.baseline,
+            .baseline = eff_baseline,
             .limit = limit,
             .detail = detail,
         });
@@ -733,6 +833,7 @@ pub fn evaluateGate(
         .baseline_name = baseline.name,
         .baseline_commit = baseline.provenance.commit,
         .baseline_zig_version = baseline.provenance.zig_version,
+        .runner_profile = runner_profile_id,
         .report_commit = report.environment.commit,
         .report_zig_version = report.environment.zig,
         .report_boris_version = report.boris_version,
@@ -752,10 +853,11 @@ pub fn evaluateGate(
 
 pub fn formatVerdict(a: std.mem.Allocator, v: GateVerdict) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    try appendFmt(a, &buf, "benchmark-gate: baseline={s} (commit={s}, zig={s}) vs report (commit={s}, zig={s}, mode={s}, runs={d}, warmup={d})\n", .{
+    try appendFmt(a, &buf, "benchmark-gate: baseline={s} (commit={s}, zig={s}, runner_profile={s}) vs report (commit={s}, zig={s}, mode={s}, runs={d}, warmup={d})\n", .{
         v.baseline_name,
         shortToken(v.baseline_commit, 12),
         v.baseline_zig_version,
+        v.runner_profile,
         shortToken(v.report_commit, 12),
         v.report_zig_version,
         v.report_optimization,
@@ -849,6 +951,19 @@ pub fn updateBaselineFromReport(
         try hosts.append(a, report_host);
     }
 
+    const runner_match = resolveRunnerProfile(existing.runner_profiles, report.environment);
+    const matched_profile_idx: ?usize = switch (runner_match) {
+        .default => null,
+        .matched => |idx| idx,
+        .ambiguous => return error.AmbiguousRunnerProfile,
+    };
+    var new_profiles = try a.alloc(RunnerProfile, existing.runner_profiles.len);
+    for (existing.runner_profiles, 0..) |rp, i| {
+        new_profiles[i] = rp;
+        new_profiles[i].phase_ratio_overrides = try a.dupe(RatioOverride, rp.phase_ratio_overrides);
+        new_profiles[i].scaling_overrides = try a.dupe(RatioOverride, rp.scaling_overrides);
+    }
+
     var loosened_count: usize = 0;
 
     // Update counter checks.
@@ -883,17 +998,30 @@ pub fn updateBaselineFromReport(
     for (existing.phase_ratio_checks, 0..) |rc, i| {
         const stats = computePhaseRatio(a, report.samples, report.runs, rc) catch |err| return mapRatioComputeError(err);
         const measured = roundRatio(stats.value);
+        new_ratios[i] = rc;
+        if (matched_profile_idx) |pidx| {
+            if (findRatioOverrideMut(@constCast(new_profiles[pidx].phase_ratio_overrides), rc.id)) |ov| {
+                const ov_rounded = roundRatio(ov.baseline);
+                if (measured > ov_rounded and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
+                    loosened_count += 1;
+                }
+                const next_ov = selectRatioUpdate(ov.baseline, measured, opts);
+                if (next_ov != ov.baseline) {
+                    try appendFmt(a, &diff, "  phase_ratio [profile:{s}] {s}: {d:.4} -> {d:.4}\n", .{ new_profiles[pidx].id, rc.id, ov.baseline, next_ov });
+                    ov.baseline = next_ov;
+                }
+                if (opts.keep_slower and measured > rc.baseline) {
+                    new_ratios[i].baseline = measured;
+                    try appendFmt(a, &diff, "  phase_ratio {s}: {d:.4} -> {d:.4}\n", .{ rc.id, rc.baseline, measured });
+                }
+                continue;
+            }
+        }
         const existing_rounded = roundRatio(rc.baseline);
         if (measured > existing_rounded and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
             loosened_count += 1;
         }
-        const next_val: f64 = if (opts.keep_slower)
-            @max(rc.baseline, measured)
-        else if (opts.only_tighten)
-            @min(rc.baseline, measured)
-        else
-            measured;
-        new_ratios[i] = rc;
+        const next_val = selectRatioUpdate(rc.baseline, measured, opts);
         new_ratios[i].baseline = next_val;
         if (next_val != rc.baseline) {
             try appendFmt(a, &diff, "  phase_ratio {s}: {d:.4} -> {d:.4}\n", .{ rc.id, rc.baseline, next_val });
@@ -905,17 +1033,30 @@ pub fn updateBaselineFromReport(
     for (existing.scaling_checks, 0..) |sc, i| {
         const stats = computeScalingRatio(a, report.samples, report.runs, sc) catch |err| return mapRatioComputeError(err);
         const measured = roundRatio(stats.value);
+        new_scaling[i] = sc;
+        if (matched_profile_idx) |pidx| {
+            if (findRatioOverrideMut(@constCast(new_profiles[pidx].scaling_overrides), sc.id)) |ov| {
+                const ov_rounded = roundRatio(ov.baseline);
+                if (measured > ov_rounded and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
+                    loosened_count += 1;
+                }
+                const next_ov = selectRatioUpdate(ov.baseline, measured, opts);
+                if (next_ov != ov.baseline) {
+                    try appendFmt(a, &diff, "  scaling [profile:{s}] {s}: {d:.4} -> {d:.4}\n", .{ new_profiles[pidx].id, sc.id, ov.baseline, next_ov });
+                    ov.baseline = next_ov;
+                }
+                if (opts.keep_slower and measured > sc.baseline) {
+                    new_scaling[i].baseline = measured;
+                    try appendFmt(a, &diff, "  scaling {s}: {d:.4} -> {d:.4}\n", .{ sc.id, sc.baseline, measured });
+                }
+                continue;
+            }
+        }
         const existing_rounded = roundRatio(sc.baseline);
         if (measured > existing_rounded and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
             loosened_count += 1;
         }
-        const next_val: f64 = if (opts.keep_slower)
-            @max(sc.baseline, measured)
-        else if (opts.only_tighten)
-            @min(sc.baseline, measured)
-        else
-            measured;
-        new_scaling[i] = sc;
+        const next_val = selectRatioUpdate(sc.baseline, measured, opts);
         new_scaling[i].baseline = next_val;
         if (next_val != sc.baseline) {
             try appendFmt(a, &diff, "  scaling {s}: {d:.4} -> {d:.4}\n", .{ sc.id, sc.baseline, next_val });
@@ -955,6 +1096,7 @@ pub fn updateBaselineFromReport(
         .counter_checks = new_counters,
         .phase_ratio_checks = new_ratios,
         .scaling_checks = new_scaling,
+        .runner_profiles = new_profiles,
     };
     try validateBaseline(updated);
 
@@ -1288,6 +1430,79 @@ fn isValidRatioTolerance(baseline: f64, max_multiplier: f64, additive_floor: f64
     if (!std.math.isFinite(max_multiplier) or max_multiplier < 1.0 or max_multiplier > 20.0) return false;
     if (!std.math.isFinite(additive_floor) or additive_floor < 0.0) return false;
     return true;
+}
+
+fn selectRatioUpdate(existing: f64, measured: f64, opts: UpdateOptions) f64 {
+    if (opts.keep_slower) return @max(existing, measured);
+    if (opts.only_tighten) return @min(existing, measured);
+    return measured;
+}
+
+const RunnerMatch = union(enum) {
+    default,
+    matched: usize,
+    ambiguous: struct { first: []const u8, second: []const u8 },
+};
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn matchesRunnerProfile(rp: RunnerProfile, env: ReportEnvironment) bool {
+    for (rp.os_contains) |tok| {
+        if (!containsAsciiIgnoreCase(env.os, tok)) return false;
+    }
+    for (rp.cpu_contains) |tok| {
+        if (!containsAsciiIgnoreCase(env.cpu, tok)) return false;
+    }
+    return true;
+}
+
+fn resolveRunnerProfile(profiles: []const RunnerProfile, env: ReportEnvironment) RunnerMatch {
+    var matched_idx: ?usize = null;
+    for (profiles, 0..) |rp, i| {
+        if (matchesRunnerProfile(rp, env)) {
+            if (matched_idx) |prev| {
+                return .{ .ambiguous = .{ .first = profiles[prev].id, .second = rp.id } };
+            }
+            matched_idx = i;
+        }
+    }
+    return if (matched_idx) |idx| .{ .matched = idx } else .default;
+}
+
+fn findRatioOverride(overrides: []const RatioOverride, id: []const u8) ?RatioOverride {
+    for (overrides) |ov| {
+        if (std.mem.eql(u8, ov.id, id)) return ov;
+    }
+    return null;
+}
+
+fn findRatioOverrideMut(overrides: []RatioOverride, id: []const u8) ?*RatioOverride {
+    for (overrides) |*ov| {
+        if (std.mem.eql(u8, ov.id, id)) return ov;
+    }
+    return null;
+}
+
+fn hasPhaseRatioCheck(checks: []const PhaseRatioCheck, id: []const u8) bool {
+    for (checks) |c| {
+        if (std.mem.eql(u8, c.id, id)) return true;
+    }
+    return false;
+}
+
+fn hasScalingCheck(checks: []const ScalingCheck, id: []const u8) bool {
+    for (checks) |c| {
+        if (std.mem.eql(u8, c.id, id)) return true;
+    }
+    return false;
 }
 
 fn hasCorpus(corpora: []const CorpusExpectation, profile: []const u8, pages: usize) bool {
@@ -1746,6 +1961,174 @@ test "baseline validation rejects malformed provenance, host assumptions, pairin
     bad_pct_counters[3].tolerance_pct = 150.0;
     bad.counter_checks = bad_pct_counters;
     try std.testing.expectError(error.InvalidTolerance, validateBaseline(bad));
+
+    // Malformed runner_profiles must fail closed.
+    const valid_ov = [_]RatioOverride{.{
+        .id = base.phase_ratio_checks[0].id,
+        .baseline = 0.06,
+        .max_multiplier = 1.5,
+        .additive_floor = 0.01,
+    }};
+    bad = base;
+    bad.runner_profiles = &.{.{
+        .id = "default",
+        .os_contains = &.{"Linux"},
+        .phase_ratio_overrides = &valid_ov,
+    }};
+    try std.testing.expectError(error.InvalidRunnerProfile, validateBaseline(bad));
+
+    bad = base;
+    bad.runner_profiles = &.{.{
+        .id = "empty-matcher",
+        .phase_ratio_overrides = &valid_ov,
+    }};
+    try std.testing.expectError(error.InvalidRunnerProfile, validateBaseline(bad));
+
+    bad = base;
+    bad.runner_profiles = &.{.{
+        .id = "empty-overrides",
+        .os_contains = &.{"Linux"},
+    }};
+    try std.testing.expectError(error.InvalidRunnerProfile, validateBaseline(bad));
+
+    bad = base;
+    bad.runner_profiles = &.{.{
+        .id = "orphan-check",
+        .os_contains = &.{"Linux"},
+        .phase_ratio_overrides = &.{.{
+            .id = "nonexistent-check",
+            .baseline = 0.06,
+            .max_multiplier = 1.5,
+            .additive_floor = 0.01,
+        }},
+    }};
+    try std.testing.expectError(error.UnknownRunnerOverrideCheckId, validateBaseline(bad));
+
+    bad = base;
+    bad.runner_profiles = &.{
+        .{ .id = "dup-prof", .os_contains = &.{"Linux"}, .phase_ratio_overrides = &valid_ov },
+        .{ .id = "dup-prof", .os_contains = &.{"Darwin"}, .phase_ratio_overrides = &valid_ov },
+    };
+    try std.testing.expectError(error.DuplicateRunnerProfile, validateBaseline(bad));
+}
+
+test "runner_profiles select per-runner limits, fail closed on ambiguity, and update matched profile cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try parseBaseline(a, valid_baseline_json);
+    var base = parsed.value;
+    base.runner_profiles = &.{
+        .{
+            .id = "darwin-apple-m4",
+            .os_contains = &.{"Darwin"},
+            .cpu_contains = &.{"Apple M4"},
+            .phase_ratio_overrides = &.{.{
+                .id = "parent-500-cold-proof-pack-vs-render",
+                .baseline = 0.0500,
+                .max_multiplier = 1.2,
+                .additive_floor = 0.0050, // limit = 0.0650 (stricter than default 0.1320)
+            }},
+        },
+        .{
+            .id = "linux-azure-epyc",
+            .os_contains = &.{ "Linux", "-azure" },
+            .cpu_contains = &.{"AMD EPYC"},
+            .phase_ratio_overrides = &.{.{
+                .id = "parent-500-cold-proof-pack-vs-render",
+                .baseline = 0.1200,
+                .max_multiplier = 1.4,
+                .additive_floor = 0.0100, // limit = 0.1780
+            }},
+        },
+    };
+    try validateBaseline(base);
+
+    // 1. Apple M4 report has proof_pack/render = 5.0/72.0 = 0.0694 -> passes default (0.1320)
+    //    but FAILS darwin-apple-m4 profile limit (0.0650).
+    {
+        const m4_report = try makePassingReport(a);
+        const verdict = try evaluateGate(a, base, m4_report, .{});
+        try std.testing.expectEqualStrings("darwin-apple-m4", verdict.runner_profile);
+        try std.testing.expect(!verdict.ok);
+        const text = try formatVerdict(a, verdict);
+        try std.testing.expect(std.mem.indexOf(u8, text, "runner_profile=darwin-apple-m4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "profile=darwin-apple-m4") != null);
+    }
+
+    // 2. Azure EPYC report with the exact same 0.0694 ratio matches linux-azure-epyc and PASSES.
+    {
+        var az_report = try makePassingReport(a);
+        az_report.environment.os = "Linux runnervm 7.0.0-1020-azure x86_64 GNU/Linux";
+        az_report.environment.cpu = "AMD EPYC 7763 64-Core Processor";
+        const verdict = try evaluateGate(a, base, az_report, .{});
+        try std.testing.expectEqualStrings("linux-azure-epyc", verdict.runner_profile);
+        try std.testing.expect(verdict.ok);
+    }
+
+    // 3. Unmatched host falls back to "default" global envelope and PASSES.
+    {
+        var other_report = try makePassingReport(a);
+        other_report.environment.os = "Linux workstation 6.12.0 x86_64 GNU/Linux";
+        other_report.environment.cpu = "Intel Core Ultra";
+        const verdict = try evaluateGate(a, base, other_report, .{});
+        try std.testing.expectEqualStrings("default", verdict.runner_profile);
+        try std.testing.expect(verdict.ok);
+    }
+
+    // 4. Overlapping runner profiles fail closed on ambiguous match.
+    {
+        var ambig_base = base;
+        ambig_base.runner_profiles = &.{
+            .{
+                .id = "darwin-a",
+                .os_contains = &.{"Darwin"},
+                .phase_ratio_overrides = &.{.{
+                    .id = "parent-500-cold-proof-pack-vs-render",
+                    .baseline = 0.08,
+                    .max_multiplier = 1.5,
+                    .additive_floor = 0.01,
+                }},
+            },
+            .{
+                .id = "apple-b",
+                .cpu_contains = &.{"Apple"},
+                .phase_ratio_overrides = &.{.{
+                    .id = "parent-500-cold-proof-pack-vs-render",
+                    .baseline = 0.08,
+                    .max_multiplier = 1.5,
+                    .additive_floor = 0.01,
+                }},
+            },
+        };
+        const m4_report = try makePassingReport(a);
+        const verdict = try evaluateGate(a, ambig_base, m4_report, .{});
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expectEqualStrings("ambiguous", verdict.runner_profile);
+        try std.testing.expectError(error.AmbiguousRunnerProfile, updateBaselineFromReport(a, ambig_base, m4_report, .{
+            .reason = "ambiguous update",
+            .allow_loosen = true,
+        }));
+    }
+
+    // 5. updateBaselineFromReport updates matched profile override while preserving other profiles
+    //    and keeping global fallback intact unless --keep-slower expands it.
+    {
+        const m4_report = try makePassingReport(a); // proof_pack/render = 0.0694 > m4 override 0.0500
+        try std.testing.expectError(error.BaselineLooseningRequiresOptIn, updateBaselineFromReport(a, base, m4_report, .{
+            .reason = "should refuse loosening m4 override",
+        }));
+        const updated = try updateBaselineFromReport(a, base, m4_report, .{
+            .reason = "update m4 profile",
+            .allow_loosen = true,
+        });
+        const reparsed = try parseBaseline(a, updated.json_bytes);
+        try std.testing.expectEqual(@as(usize, 2), reparsed.value.runner_profiles.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0694), reparsed.value.runner_profiles[0].phase_ratio_overrides[0].baseline, 0.0001);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.1200), reparsed.value.runner_profiles[1].phase_ratio_overrides[0].baseline, 0.0001);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0700), reparsed.value.phase_ratio_checks[0].baseline, 0.0001);
+    }
 }
 
 test "phase ratios pair by iteration index when numerator and denominator minima come from different iterations" {
@@ -2524,7 +2907,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .search_ms = 4.112,
             .link_audit_ms = 3.037,
             .inventory_ms = 0.30,
-            .stage_commit_ms = 11.616,
+            .stage_commit_ms = 10.683,
             .checks_ms = 14.963,
             .claims_ms = 0.25,
             .touches_ms = 0.85,
@@ -2535,9 +2918,9 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
     return .{
         .schema_version = 2,
         .environment = .{
-            .recorded_at_utc = "2026-12-09T03:00:00Z",
-            .os = "Linux x86_64",
-            .cpu = "AMD EPYC",
+            .recorded_at_utc = "2026-12-09T03:53:20Z",
+            .os = "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
+            .cpu = "AMD EPYC 7763 64-Core Processor",
             .logical_cpus = 4,
             .zig = "0.17.0",
             .commit = base.provenance.commit,
@@ -2556,7 +2939,206 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
     };
 }
 
-test "checked-in CI baseline parses and rejects realistic regressions (graph_validate, #1236 dependency_expand, #1206/#1211 counters, synthetic parse, pre-#1238 render, 2x stage_commit, 2x leaf-total, 30x scaling)" {
+fn makeCheckedInAwsXeonReport(a: std.mem.Allocator, base: Baseline) !Report {
+    // Anchored to post-#1238 AWS Xeon 6975P-C paired A/B run 48237914575 (parent:500 + parent:50).
+    var rep = try makeCheckedInSyntheticReport(a, base);
+    rep.environment.os = "Linux ip-10-0-143-10 7.0.0-1018-aws #19-Ubuntu SMP PREEMPT Tue Nov 10 20:30:58 UTC 2026 x86_64 GNU/Linux";
+    rep.environment.cpu = "Intel(R) Xeon(R) 6975P-C";
+    const samples = try a.dupe(ReportSample, rep.samples);
+    for (samples) |*s| {
+        if (s.warmup) continue;
+        if (std.mem.eql(u8, s.profile, "parent") and s.pages == 50) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 1.829;
+                s.stage_commit_ms = 0.010;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                s.render_ms = 1.583;
+                s.stage_commit_ms = 0.340;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                s.render_ms = 1.868;
+                s.stage_commit_ms = 0.955;
+            }
+        } else if (std.mem.eql(u8, s.profile, "parent") and s.pages == 500) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.timings_total_ms = 69.71;
+                s.scan_ms = 0.738;
+                s.parse_ms = 5.182;
+                s.graph_validate_ms = 0.234;
+                s.dependency_resolve_ms = 3.781;
+                s.fingerprint_ms = 6.625;
+                s.render_ms = 19.829;
+                s.search_ms = 7.123;
+                s.link_audit_ms = 1.139;
+                s.inventory_ms = 0.565;
+                s.stage_commit_ms = 0.010;
+                s.checks_ms = 14.312;
+                s.claims_ms = 0.896;
+                s.touches_ms = 3.004;
+                s.proof_pack_ms = 6.294;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.timings_total_ms = 52.51;
+                s.parse_ms = 5.182;
+                s.fingerprint_ms = 8.684;
+                s.dependency_expand_ms = 0.036;
+                s.render_ms = 0.235;
+                s.stage_commit_ms = 0.339;
+                s.checks_ms = 14.404;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                s.timings_total_ms = 67.30;
+                s.parse_ms = 5.182;
+                s.fingerprint_ms = 8.619;
+                s.dependency_expand_ms = 0.095;
+                s.render_ms = 15.123;
+                s.stage_commit_ms = 0.340;
+                s.checks_ms = 14.394;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                s.timings_total_ms = 80.50;
+                s.parse_ms = 5.182;
+                s.fingerprint_ms = 6.720;
+                s.dependency_expand_ms = 0.0001;
+                s.render_ms = 19.665;
+                s.stage_commit_ms = 9.252;
+                s.checks_ms = 14.400;
+            }
+        }
+    }
+    rep.samples = samples;
+    return rep;
+}
+
+fn makeCheckedInEpyc9v74StalledReport(a: std.mem.Allocator, base: Baseline) !Report {
+    // Anchored to real Azure EPYC 9V74 run 48235800710 where 5 of 10 iterations hit
+    // 224-405ms Azure ext4 writeback stalls while min stayed at 72.21ms.
+    const stalled_sc = [_]f64{ 405.67, 224.41, 401.29, 264.67, 289.00, 72.21, 72.40, 98.59, 73.97, 73.13 };
+    var rep = try makeCheckedInSyntheticReport(a, base);
+    rep.environment.cpu = "AMD EPYC 9V74 80-Core Processor";
+    const samples = try a.dupe(ReportSample, rep.samples);
+    for (samples) |*s| {
+        if (s.warmup) continue;
+        if (std.mem.eql(u8, s.profile, "parent") and s.pages == 50) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 2.535;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                s.render_ms = 1.702;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                s.render_ms = 2.569;
+                s.stage_commit_ms = if (s.iteration == 2) 43.45 else 7.79;
+            }
+        } else if (std.mem.eql(u8, s.profile, "parent") and s.pages == 500) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.timings_total_ms = 88.78;
+                s.scan_ms = 1.178;
+                s.parse_ms = 7.018;
+                s.graph_validate_ms = 0.288;
+                s.dependency_resolve_ms = 4.629;
+                s.fingerprint_ms = 7.635;
+                s.render_ms = 28.257;
+                s.search_ms = 7.556;
+                s.link_audit_ms = 1.297;
+                s.inventory_ms = 0.644;
+                s.stage_commit_ms = 0.020;
+                s.checks_ms = 18.446;
+                s.claims_ms = 0.918;
+                s.touches_ms = 3.117;
+                s.proof_pack_ms = 7.776;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.timings_total_ms = 65.55;
+                s.fingerprint_ms = 11.713;
+                s.dependency_expand_ms = 0.042;
+                s.render_ms = 0.308;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                s.timings_total_ms = 77.20;
+                s.fingerprint_ms = 11.738;
+                s.dependency_expand_ms = 0.113;
+                s.render_ms = 16.180;
+                s.stage_commit_ms = 1.037;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const sc_ms = stalled_sc[s.iteration - 2];
+                s.render_ms = 28.014;
+                s.stage_commit_ms = sc_ms;
+                s.timings_total_ms = 88.78 + sc_ms;
+            }
+        }
+    }
+    rep.samples = samples;
+    return rep;
+}
+
+fn makeCheckedInAppleM4Report(a: std.mem.Allocator, base: Baseline) !Report {
+    var rep = try makeCheckedInSyntheticReport(a, base);
+    rep.environment.os = "Darwin drawmeanelephant.local 27.3.0 Darwin Kernel Version 27.3.0 arm64";
+    rep.environment.cpu = "Apple M4";
+    rep.environment.logical_cpus = 10;
+    rep.environment.zig = "0.17.1";
+    const samples = try a.dupe(ReportSample, rep.samples);
+    for (samples) |*s| {
+        if (s.warmup) continue;
+        if (std.mem.eql(u8, s.profile, "parent") and s.pages == 50) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 3.359;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                s.render_ms = 0.969;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                s.render_ms = 3.329;
+                s.stage_commit_ms = 4.558;
+            }
+        } else if (std.mem.eql(u8, s.profile, "parent") and s.pages == 500) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.timings_total_ms = 86.679;
+                s.scan_ms = 0.778;
+                s.parse_ms = 9.572;
+                s.graph_validate_ms = 0.142;
+                s.dependency_resolve_ms = 2.825;
+                s.fingerprint_ms = 3.646;
+                s.render_ms = 32.290;
+                s.search_ms = 5.164;
+                s.link_audit_ms = 0.695;
+                s.inventory_ms = 0.476;
+                s.stage_commit_ms = 0.132;
+                s.checks_ms = 16.558;
+                s.claims_ms = 0.691;
+                s.touches_ms = 1.886;
+                s.proof_pack_ms = 4.349;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.timings_total_ms = 57.388;
+                s.fingerprint_ms = 9.586;
+                s.dependency_expand_ms = 0.019;
+                s.render_ms = 0.181;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                s.timings_total_ms = 69.358;
+                s.fingerprint_ms = 11.983;
+                s.dependency_expand_ms = 0.065;
+                s.render_ms = 8.813;
+                s.stage_commit_ms = 0.523;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                s.timings_total_ms = 133.385;
+                s.render_ms = 31.868;
+                s.stage_commit_ms = 41.037;
+            }
+        } else if (std.mem.eql(u8, s.profile, "full-nav") and s.pages == 100) {
+            if (std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 11.500;
+                s.search_ms = 2.276;
+                s.link_audit_ms = 1.556;
+                s.checks_ms = 8.150;
+                s.proof_pack_ms = 1.324;
+            } else if (std.mem.eql(u8, s.scenario, "incremental-include")) {
+                s.stage_commit_ms = 8.860;
+            }
+        }
+    }
+    rep.samples = samples;
+    return rep;
+}
+
+fn hasFailedCheck(verdict: GateVerdict, id: []const u8) bool {
+    for (verdict.checks) |ch| {
+        if (std.mem.eql(u8, ch.id, id) and !ch.ok) return true;
+    }
+    return false;
+}
+
+test "checked-in CI baseline parses and rejects realistic regressions across Azure EPYC, AWS Xeon, and Apple M4 runner classes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2566,13 +3148,39 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
     try std.testing.expectEqualStrings("ci-gate-v2", base.name);
     try std.testing.expectEqual(@as(usize, 3), base.corpora.len);
     try std.testing.expectEqual(@as(usize, 4), base.required_phases.len);
+    try std.testing.expectEqual(@as(usize, 5), base.runner_profiles.len);
 
-    // Baseline-matching synthetic report must pass 100% (113/113).
+    // Baseline-matching synthetic reports across all calibrated runner classes + default must pass 100% (142/142).
     {
-        const ok_report = try makeCheckedInSyntheticReport(a, base);
-        const verdict = try evaluateGate(a, base, ok_report, .{});
-        try std.testing.expect(verdict.ok);
-        try std.testing.expectEqual(@as(usize, 113), verdict.total_checks);
+        const az_report = try makeCheckedInSyntheticReport(a, base);
+        const az_verdict = try evaluateGate(a, base, az_report, .{});
+        try std.testing.expect(az_verdict.ok);
+        try std.testing.expectEqualStrings("linux-azure-epyc-7763", az_verdict.runner_profile);
+        try std.testing.expectEqual(@as(usize, 142), az_verdict.total_checks);
+
+        const aws_report = try makeCheckedInAwsXeonReport(a, base);
+        const aws_verdict = try evaluateGate(a, base, aws_report, .{});
+        try std.testing.expect(aws_verdict.ok);
+        try std.testing.expectEqualStrings("linux-aws-xeon-6975p", aws_verdict.runner_profile);
+        try std.testing.expectEqual(@as(usize, 142), aws_verdict.total_checks);
+
+        // Disk-stalled EPYC 9V74 (5/10 iterations 224-405ms, real run 48235800710) must PASS under min-statistic.
+        const z4_report = try makeCheckedInEpyc9v74StalledReport(a, base);
+        const z4_verdict = try evaluateGate(a, base, z4_report, .{});
+        try std.testing.expect(z4_verdict.ok);
+        try std.testing.expectEqualStrings("linux-azure-epyc-9v74", z4_verdict.runner_profile);
+
+        const m4_report = try makeCheckedInAppleM4Report(a, base);
+        const m4_verdict = try evaluateGate(a, base, m4_report, .{});
+        try std.testing.expect(m4_verdict.ok);
+        try std.testing.expectEqualStrings("darwin-apple-m4", m4_verdict.runner_profile);
+
+        var generic_report = try makeCheckedInSyntheticReport(a, base);
+        generic_report.environment.os = "Linux workstation 6.12.0 x86_64 GNU/Linux";
+        generic_report.environment.cpu = "Generic x86_64";
+        const def_verdict = try evaluateGate(a, base, generic_report, .{});
+        try std.testing.expect(def_verdict.ok);
+        try std.testing.expectEqualStrings("default", def_verdict.runner_profile);
     }
 
     // 1. Pre-optimization graph_validate regression (a9096ecd: 0.0173 macOS / 0.0298 Ubuntu) must FAIL.
@@ -2872,5 +3480,179 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
         }
         try std.testing.expect(failed_cold_sc);
         try std.testing.expect(failed_casc_sc);
+    }
+
+    // 10. Deterministic #1238 counter regressions (direct_stage=false intra-stage temp+rename,
+    // fresh-dir commit fallback, and cascade unchanged-page reuse loss) must FAIL with 0% host noise
+    // across Azure EPYC, AWS Xeon, and default profiles alike.
+    {
+        for ([_]Report{
+            try makeCheckedInSyntheticReport(a, base),
+            try makeCheckedInAwsXeonReport(a, base),
+        }) |base_rep| {
+            var reg = base_rep;
+            const sums = try a.dupe(ReportSummary, reg.summaries);
+            for (sums) |*s| {
+                if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "stage_renames")) {
+                    s.min = 503;
+                    s.median = 503;
+                    s.max = 503; // direct_stage = false (+500 intra-stage renames)
+                } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include") and std.mem.eql(u8, s.metric, "stage_renames")) {
+                    s.min = 1008;
+                    s.median = 1008;
+                    s.max = 1008;
+                } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade") and std.mem.eql(u8, s.metric, "staged_page_writes")) {
+                    s.min = 500;
+                    s.median = 500;
+                    s.max = 500;
+                } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade") and std.mem.eql(u8, s.metric, "unchanged_page_reuses")) {
+                    s.min = 0;
+                    s.median = 0;
+                    s.max = 0;
+                } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade") and std.mem.eql(u8, s.metric, "stage_renames")) {
+                    s.min = 508;
+                    s.median = 508;
+                    s.max = 508;
+                }
+            }
+            reg.summaries = sums;
+            const verdict = try evaluateGate(a, base, reg, .{});
+            try std.testing.expect(!verdict.ok);
+            try std.testing.expect(hasFailedCheck(verdict, "parent-500-cold-stage_renames"));
+            try std.testing.expect(hasFailedCheck(verdict, "parent-500-incremental-include-stage_renames"));
+            try std.testing.expect(hasFailedCheck(verdict, "parent-500-incremental-cascade-staged_page_writes"));
+            try std.testing.expect(hasFailedCheck(verdict, "parent-500-incremental-cascade-unchanged_page_reuses"));
+            try std.testing.expect(hasFailedCheck(verdict, "parent-500-incremental-cascade-stage_renames"));
+        }
+    }
+
+    // 11. AWS Xeon 6975P-C regression probes (anchored to real runs 48213289188 & 48237914575):
+    //   (a) Pre-#1238 AWS render/parse restoration (4.6446 / 4.6590 > linux-aws-xeon-6975p limit 4.5004),
+    //       even with post-#1238 counters intact (isolating pure CPU/render timing regressions).
+    //   (b) Pre-#1238 AWS cascade reuse timing restoration (cascade/cold render 0.7639 -> 0.9981 > 0.9314).
+    //   (c) 2x AWS incremental-include stage_commit regression (0.4492 -> 0.8984 > 0.7238, and 500p scaling 19.4x > 16.05x).
+    for ([_]f64{ 4.6446, 4.6590 }) |pre_aws_ratio| {
+        var reg = try makeCheckedInAwsXeonReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                const old_r = s.render_ms.?;
+                const new_r = s.parse_ms.? * pre_aws_ratio;
+                s.render_ms = new_r;
+                s.timings_total_ms = s.timings_total_ms.? + (new_r - old_r);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expectEqualStrings("linux-aws-xeon-6975p", verdict.runner_profile);
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-cold-render-vs-parse"));
+    }
+    {
+        var reg = try makeCheckedInAwsXeonReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                const old_r = s.render_ms.?;
+                const new_r = 19.829 * 0.9981;
+                s.render_ms = new_r;
+                s.timings_total_ms = s.timings_total_ms.? + (new_r - old_r);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-cascade-render-vs-cold-render"));
+    }
+    {
+        var reg = try makeCheckedInAwsXeonReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const old_sc = s.stage_commit_ms.?;
+                const new_sc = old_sc * 2.0; // 0.4666 -> 0.9332 > limit 0.7238; 50->500 19.38x > 16.05x
+                s.stage_commit_ms = new_sc;
+                s.timings_total_ms = s.timings_total_ms.? + (new_sc - old_sc);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-include-stage-commit-vs-cold-render"));
+        try std.testing.expect(hasFailedCheck(verdict, "parent-include-stage-commit-50-to-500"));
+    }
+
+    // 12. Azure EPYC 9V74 & Apple M4 per-runner regression probes (isolated per regression class):
+    //   - Pre-#1238 EPYC 9V74 render restoration (5.4872 > 5.1351) and isolated 2x include stage_commit (min 5.11 > 3.88).
+    //   - Pre-#1238 Apple M4 render restoration (5.10 > 4.44) and isolated 2x include stage_commit (min 2.54 > 1.96).
+    {
+        var reg = try makeCheckedInEpyc9v74StalledReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                const old_r = s.render_ms.?;
+                const new_r = s.parse_ms.? * 5.4872;
+                s.render_ms = new_r;
+                s.timings_total_ms = s.timings_total_ms.? + (new_r - old_r);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expectEqualStrings("linux-azure-epyc-9v74", verdict.runner_profile);
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-cold-render-vs-parse"));
+    }
+    {
+        var reg = try makeCheckedInEpyc9v74StalledReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const old_sc = s.stage_commit_ms.?;
+                const new_sc = old_sc * 2.0;
+                s.stage_commit_ms = new_sc;
+                s.timings_total_ms = s.timings_total_ms.? + (new_sc - old_sc);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expectEqualStrings("linux-azure-epyc-9v74", verdict.runner_profile);
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-include-stage-commit-vs-cold-render"));
+        try std.testing.expect(hasFailedCheck(verdict, "parent-include-stage-commit-50-to-500"));
+    }
+    {
+        var reg = try makeCheckedInAppleM4Report(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                const old_r = s.render_ms.?;
+                const new_r = s.parse_ms.? * 5.10;
+                s.render_ms = new_r;
+                s.timings_total_ms = s.timings_total_ms.? + (new_r - old_r);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expectEqualStrings("darwin-apple-m4", verdict.runner_profile);
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-cold-render-vs-parse"));
+    }
+    {
+        var reg = try makeCheckedInAppleM4Report(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const old_sc = s.stage_commit_ms.?;
+                const new_sc = old_sc * 2.0;
+                s.stage_commit_ms = new_sc;
+                s.timings_total_ms = s.timings_total_ms.? + (new_sc - old_sc);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expectEqualStrings("darwin-apple-m4", verdict.runner_profile);
+        try std.testing.expect(!verdict.ok);
+        try std.testing.expect(hasFailedCheck(verdict, "parent-500-include-stage-commit-vs-cold-render"));
+        try std.testing.expect(hasFailedCheck(verdict, "parent-include-stage-commit-50-to-500"));
     }
 }
