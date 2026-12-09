@@ -461,6 +461,13 @@ that 32-byte id. The signature is verified against the event id before any
 bundle bytes are written; the bundle records `signature_verified: true` only
 for events that passed.
 
+The signature algorithm is fixed by the pinned NIP-01, not selected by Boris.
+The signature authenticates the event; it does not encrypt the event or site
+content. A post-quantum migration requires an upstream Nostr protocol change,
+a deliberate revision bump to the pinned NIPs, and contract and fixture updates
+in the same Boris change. Emitting a different signature algorithm unilaterally
+produces an incompatible event format, not a migration.
+
 ### `created_at` and update ordering
 
 - `created_at` is a **signing-time input**: current Unix seconds by default,

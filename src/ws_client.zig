@@ -1120,6 +1120,100 @@ pub const Client = struct {
 
 const testing = std.testing;
 
+fn readU16(bytes: []const u8) u16 {
+    return std.mem.readInt(u16, bytes[0..2], .big);
+}
+
+fn readU24(bytes: []const u8) u32 {
+    return (@as(u32, bytes[0]) << 16) | (@as(u32, bytes[1]) << 8) | bytes[2];
+}
+
+fn clientHelloExtension(hello: []const u8, wanted: u16) ![]const u8 {
+    if (hello.len < 9 or hello[0] != 0x16) return error.BadClientHello;
+    const record_len = readU16(hello[3..5]);
+    if (hello.len < 5 + record_len) return error.BadClientHello;
+    if (hello[5] != 0x01) return error.BadClientHello;
+    const handshake_len = readU24(hello[6..9]);
+    const handshake_end = 9 + handshake_len;
+    if (handshake_end > 5 + record_len) return error.BadClientHello;
+
+    var pos: usize = 9 + 2 + 32;
+    if (pos >= handshake_end) return error.BadClientHello;
+    pos += 1 + hello[pos];
+    if (pos + 2 > handshake_end) return error.BadClientHello;
+    pos += 2 + readU16(hello[pos..]);
+    if (pos >= handshake_end) return error.BadClientHello;
+    pos += 1 + hello[pos];
+    if (pos + 2 > handshake_end) return error.BadClientHello;
+    const extensions_len = readU16(hello[pos..]);
+    pos += 2;
+    const extensions_end = pos + extensions_len;
+    if (extensions_end != handshake_end) return error.BadClientHello;
+
+    while (pos + 4 <= extensions_end) {
+        const extension_type = readU16(hello[pos..]);
+        const extension_len = readU16(hello[pos + 2 ..]);
+        pos += 4;
+        if (pos + extension_len > extensions_end) return error.BadClientHello;
+        if (extension_type == wanted) return hello[pos .. pos + extension_len];
+        pos += extension_len;
+    }
+    return error.BadClientHello;
+}
+
+fn clientHelloSupportedGroups(hello: []const u8) ![]const u8 {
+    const extension = try clientHelloExtension(hello, @backingInt(std.crypto.tls.ExtensionType.supported_groups));
+    if (extension.len < 2) return error.BadClientHello;
+    const groups_len = readU16(extension);
+    if (groups_len != extension.len - 2 or groups_len % 2 != 0) return error.BadClientHello;
+    return extension[2..];
+}
+
+fn clientHelloFirstKeyShareGroup(hello: []const u8) !u16 {
+    const extension = try clientHelloExtension(hello, @backingInt(std.crypto.tls.ExtensionType.key_share));
+    if (extension.len < 6) return error.BadClientHello;
+    const shares_len = readU16(extension);
+    if (shares_len != extension.len - 2 or shares_len < 4) return error.BadClientHello;
+    return readU16(extension[2..]);
+}
+
+fn captureTlsClientHello(gpa: std.mem.Allocator) ![]u8 {
+    const min = std.crypto.tls.Client.min_buffer_len;
+    var input_storage: [min]u8 = undefined;
+    var input = std.Io.Reader.fixed(&input_storage);
+    input.end = 0;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var read_buf: [min]u8 = undefined;
+    var write_buf: [min]u8 = undefined;
+    var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+    for (&entropy, 0..) |*byte, i| byte.* = @intCast((i % 251) + 1);
+    if (std.crypto.tls.Client.init(&input, &out.writer, .{
+        .host = .no_verification,
+        .ca = .no_verification,
+        .read_buffer = &read_buf,
+        .write_buffer = &write_buf,
+        .entropy = &entropy,
+        .realtime_now = .zero,
+    })) |_| {
+        return error.UnexpectedTlsHandshake;
+    } else |err| switch (err) {
+        error.TlsConnectionTruncated => {},
+        else => return err,
+    }
+    return gpa.dupe(u8, out.writer.buffered());
+}
+
+test "tls: client hello offers X25519MLKEM768 first" {
+    const hello = try captureTlsClientHello(testing.allocator);
+    defer testing.allocator.free(hello);
+    const groups = try clientHelloSupportedGroups(hello);
+    try testing.expect(groups.len >= 2);
+    const hybrid = @as(u16, @backingInt(std.crypto.tls.NamedGroup.x25519_ml_kem768));
+    try testing.expectEqual(hybrid, readU16(groups));
+    try testing.expectEqual(hybrid, try clientHelloFirstKeyShareGroup(hello));
+}
+
 test "target: parse wss, ws, ports, paths, and refuse garbage" {
     const wss = try Target.parse("wss://relay.example.org/path");
     try testing.expect(wss.secure);
