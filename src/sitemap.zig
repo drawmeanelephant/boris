@@ -190,6 +190,70 @@ fn overlayContains(
     }
 }
 
+pub const StagedDigest = struct {
+    bytes: usize,
+    digest: [32]u8,
+};
+
+const HashingWriter = struct {
+    underlying: *std.Io.Writer,
+    hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    bytes: usize = 0,
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |part| {
+            if (part.len == 0) continue;
+            try self.underlying.writeAll(part);
+            self.hasher.update(part);
+            self.bytes += part.len;
+            written += part.len;
+        }
+        const pattern = data[data.len - 1];
+        if (pattern.len > 0) {
+            for (0..splat) |_| {
+                try self.underlying.writeAll(pattern);
+                self.hasher.update(pattern);
+                self.bytes += pattern.len;
+                written += pattern.len;
+            }
+        }
+        return written;
+    }
+
+    fn finish(self: *@This()) StagedDigest {
+        var digest: [32]u8 = undefined;
+        self.hasher.final(&digest);
+        return .{ .bytes = self.bytes, .digest = digest };
+    }
+};
+
+/// Atomically stage the sitemap for `page_paths` whose presence in the
+/// staged/live overlay has already been verified by the caller, returning the
+/// exact byte length and SHA-256 digest of the bytes written.
+pub fn writeStagedHashed(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    staged_dir: std.Io.Dir,
+    output_path: []const u8,
+    raw_site_url: []const u8,
+    page_paths: []const []const u8,
+) !StagedDigest {
+    try validateOutputPath(output_path);
+    var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
+    defer atomic.deinit(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = atomic.file.writer(io, &buffer);
+    var hashing: HashingWriter = .{ .underlying = &writer.interface };
+    var out = Sink.initWriter(allocator, &hashing.writer);
+    try renderInto(&out, allocator, raw_site_url, page_paths, max_urls, max_uncompressed_bytes);
+    try writer.interface.flush();
+    try atomic.replace(io);
+    return hashing.finish();
+}
+
 /// Verify every selected page exists in the staged/live overlay, then stage the
 /// sitemap atomically. The target publisher commits it with the HTML tree.
 pub fn writeOverlay(
@@ -205,14 +269,7 @@ pub fn writeOverlay(
     for (page_paths) |path| {
         if (!try overlayContains(io, staged_dir, live_dir, path)) return error.SitemapPageMissing;
     }
-    var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
-    defer atomic.deinit(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = atomic.file.writer(io, &buffer);
-    var out = Sink.initWriter(allocator, &writer.interface);
-    try renderInto(&out, allocator, raw_site_url, page_paths, max_urls, max_uncompressed_bytes);
-    try writer.interface.flush();
-    try atomic.replace(io);
+    _ = try writeStagedHashed(io, allocator, staged_dir, output_path, raw_site_url, page_paths);
 }
 
 test "sitemap XML is declaration-first, namespace-correct, escaped, Unicode-safe, and byte sorted" {

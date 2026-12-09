@@ -665,6 +665,70 @@ pub const CounterHooks = struct {
     output_hashes: ?*u64 = null,
 };
 
+pub const Precomputed = struct {
+    bytes: usize,
+    sha256: [64]u8,
+    dimensions: ?image_dimensions.Dimensions = null,
+};
+
+pub const Source = union(enum) {
+    /// Exact byte length, digest, and optional image dimensions already computed
+    /// for this build's staged/cached payload without rereading from disk.
+    precomputed: Precomputed,
+    /// Exact staged payload bytes already held in memory (e.g. theme/content
+    /// assets); hashed once here while skipping a redundant disk read.
+    memory: []const u8,
+    /// Read once from `staged_dir` (or `live_dir` when `spec.allow_live`).
+    overlay,
+};
+
+pub const Input = struct {
+    spec: Spec,
+    source: Source = .overlay,
+};
+
+fn validateSpec(spec: Spec) !void {
+    if (!validateRelativePath(spec.path)) return error.InvalidArtifactPath;
+    if (isReservedPath(spec.path)) return error.InventoryPathCollision;
+    if (!std.mem.eql(u8, spec.producer, spec.kind.producerName())) return error.InvalidArtifactProducer;
+    if (spec.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
+}
+
+fn makeRecord(
+    spec: Spec,
+    bytes_len: usize,
+    digest: [64]u8,
+    dimensions: ?image_dimensions.Dimensions,
+) Record {
+    return .{
+        .path = spec.path,
+        .kind = spec.kind,
+        .producer = spec.producer,
+        .required = spec.required,
+        .status = .committed,
+        .bytes = bytes_len,
+        .sha256 = digest,
+        .format_version = spec.format_version,
+        .dimensions = dimensions,
+        .semantics = switch (spec.kind) {
+            .theme_asset, .static_file => .static,
+            .content_asset => .content_reference,
+            else => null,
+        },
+        .advertised = spec.advertised,
+    };
+}
+
+fn finalizeRecords(gpa: std.mem.Allocator, target: []const u8, records: []Record) !Inventory {
+    std.mem.sort(Record, records, {}, recordLess);
+    if (records.len > 1) {
+        for (records[1..], records[0 .. records.len - 1]) |current, previous| {
+            if (std.mem.eql(u8, current.path, previous.path)) return error.DuplicateArtifactPath;
+        }
+    }
+    return .{ .gpa = gpa, .target = target, .records = records };
+}
+
 pub fn collect(
     io: Io,
     gpa: std.mem.Allocator,
@@ -687,51 +751,62 @@ pub fn collectCounted(
 ) !Inventory {
     if (target.len == 0) return error.InvalidTarget;
 
-    var records = try gpa.alloc(Record, specs.len);
-    var filled: usize = 0;
+    const records = try gpa.alloc(Record, specs.len);
     errdefer gpa.free(records);
 
-    for (specs) |spec| {
-        if (!validateRelativePath(spec.path)) return error.InvalidArtifactPath;
-        if (isReservedPath(spec.path)) {
-            return error.InventoryPathCollision;
-        }
-        if (!std.mem.eql(u8, spec.producer, spec.kind.producerName())) return error.InvalidArtifactProducer;
-        if (spec.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
+    for (specs, 0..) |spec, idx| {
+        try validateSpec(spec);
 
         const bytes = try readOverlay(io, staged_dir, live_dir, gpa, spec);
         if (hooks.output_reads) |c| c.* += 1;
         defer gpa.free(bytes);
         const digest = cache.hexDigest(cache.hashBytes(bytes));
         if (hooks.output_hashes) |c| c.* += 1;
-        records[filled] = .{
-            .path = spec.path,
-            .kind = spec.kind,
-            .producer = spec.producer,
-            .required = spec.required,
-            .status = .committed,
-            .bytes = bytes.len,
-            .sha256 = digest,
-            .format_version = spec.format_version,
-            .dimensions = image_dimensions.dimensions(spec.path, bytes),
-            .semantics = switch (spec.kind) {
-                .theme_asset, .static_file => .static,
-                .content_asset => .content_reference,
-                else => null,
-            },
-            .advertised = spec.advertised,
-        };
-        filled += 1;
+        records[idx] = makeRecord(spec, bytes.len, digest, image_dimensions.dimensions(spec.path, bytes));
     }
 
-    std.mem.sort(Record, records, {}, recordLess);
-    if (records.len > 1) {
-        for (records[1..], records[0 .. records.len - 1]) |current, previous| {
-            if (std.mem.eql(u8, current.path, previous.path)) return error.DuplicateArtifactPath;
+    return finalizeRecords(gpa, target, records);
+}
+
+pub fn collectInputsCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    staged_dir: Io.Dir,
+    live_dir: Io.Dir,
+    target: []const u8,
+    inputs: []const Input,
+    hooks: CounterHooks,
+) !Inventory {
+    if (target.len == 0) return error.InvalidTarget;
+
+    const records = try gpa.alloc(Record, inputs.len);
+    errdefer gpa.free(records);
+
+    for (inputs, 0..) |input, idx| {
+        const spec = input.spec;
+        try validateSpec(spec);
+
+        switch (input.source) {
+            .precomputed => |pre| {
+                records[idx] = makeRecord(spec, pre.bytes, pre.sha256, pre.dimensions);
+            },
+            .memory => |bytes| {
+                const digest = cache.hexDigest(cache.hashBytes(bytes));
+                if (hooks.output_hashes) |c| c.* += 1;
+                records[idx] = makeRecord(spec, bytes.len, digest, image_dimensions.dimensions(spec.path, bytes));
+            },
+            .overlay => {
+                const bytes = try readOverlay(io, staged_dir, live_dir, gpa, spec);
+                if (hooks.output_reads) |c| c.* += 1;
+                defer gpa.free(bytes);
+                const digest = cache.hexDigest(cache.hashBytes(bytes));
+                if (hooks.output_hashes) |c| c.* += 1;
+                records[idx] = makeRecord(spec, bytes.len, digest, image_dimensions.dimensions(spec.path, bytes));
+            },
         }
     }
 
-    return .{ .gpa = gpa, .target = target, .records = records };
+    return finalizeRecords(gpa, target, records);
 }
 
 /// Collect an inventory from already-committed payload bytes. Paths, producers,
@@ -876,6 +951,24 @@ pub fn writeOverlay(
     return writeOverlayCounted(io, gpa, staged_dir, live_dir, target, specs, .{});
 }
 
+fn stageInventoryFile(
+    io: Io,
+    gpa: std.mem.Allocator,
+    staged_dir: Io.Dir,
+    inventory: *const Inventory,
+) !void {
+    const bytes = try render(gpa, inventory);
+    defer gpa.free(bytes);
+
+    var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
+    defer atomic.deinit(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = atomic.file.writer(io, &buffer);
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+    try atomic.replace(io);
+}
+
 pub fn writeOverlayCounted(
     io: Io,
     gpa: std.mem.Allocator,
@@ -887,16 +980,21 @@ pub fn writeOverlayCounted(
 ) !void {
     var inventory = try collectCounted(io, gpa, staged_dir, live_dir, target, specs, hooks);
     defer inventory.deinit();
-    const bytes = try render(gpa, &inventory);
-    defer gpa.free(bytes);
+    try stageInventoryFile(io, gpa, staged_dir, &inventory);
+}
 
-    var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
-    defer atomic.deinit(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = atomic.file.writer(io, &buffer);
-    try writer.interface.writeAll(bytes);
-    try writer.interface.flush();
-    try atomic.replace(io);
+pub fn writeInputsOverlayCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    staged_dir: Io.Dir,
+    live_dir: Io.Dir,
+    target: []const u8,
+    inputs: []const Input,
+    hooks: CounterHooks,
+) !void {
+    var inventory = try collectInputsCounted(io, gpa, staged_dir, live_dir, target, inputs, hooks);
+    defer inventory.deinit();
+    try stageInventoryFile(io, gpa, staged_dir, &inventory);
 }
 
 test "inventory collects exact overlay bytes, sorts paths, and emits stable digests" {
@@ -1209,4 +1307,75 @@ test "published artifact schema matches the fixed runtime vocabulary" {
         "omitted-by-plan",
         "not-applicable",
     });
+}
+
+test "collectInputsCounted matches collectCounted byte-for-byte with honest counter accounting" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "stage/assets");
+    try tmp.dir.createDirPath(io, "live");
+    const page_bytes = "<main><h1>Page</h1></main>";
+    const css_bytes = "body{color:#111}";
+    const static_bytes = "User-agent: *\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "live/index.html", .data = page_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "stage/assets/site.css", .data = css_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "stage/robots.txt", .data = static_bytes });
+
+    var stage = try tmp.dir.openDir(io, "stage", .{ .iterate = true });
+    defer stage.close(io);
+    var live = try tmp.dir.openDir(io, "live", .{ .iterate = true });
+    defer live.close(io);
+
+    const specs = [_]Spec{
+        .{ .path = "index.html", .kind = .html_page, .producer = "html-render", .allow_live = true, .advertised = true },
+        .{ .path = "assets/site.css", .kind = .theme_asset, .producer = "theme-assets" },
+        .{ .path = "robots.txt", .kind = .static_file, .producer = "static-files" },
+    };
+    var overlay_reads: u64 = 0;
+    var overlay_hashes: u64 = 0;
+    var baseline = try collectCounted(io, gpa, stage, live, "public", &specs, .{
+        .output_reads = &overlay_reads,
+        .output_hashes = &overlay_hashes,
+    });
+    defer baseline.deinit();
+    const baseline_json = try render(gpa, &baseline);
+    defer gpa.free(baseline_json);
+    try std.testing.expectEqual(@as(u64, 3), overlay_reads);
+    try std.testing.expectEqual(@as(u64, 3), overlay_hashes);
+
+    const inputs = [_]Input{
+        .{
+            .spec = specs[0],
+            .source = .{ .precomputed = .{
+                .bytes = page_bytes.len,
+                .sha256 = cache.hexDigest(cache.hashBytes(page_bytes)),
+            } },
+        },
+        .{
+            .spec = specs[1],
+            .source = .{ .memory = css_bytes },
+        },
+        .{
+            .spec = specs[2],
+            .source = .overlay,
+        },
+    };
+    var mixed_reads: u64 = 0;
+    var mixed_hashes: u64 = 0;
+    var mixed = try collectInputsCounted(io, gpa, stage, live, "public", &inputs, .{
+        .output_reads = &mixed_reads,
+        .output_hashes = &mixed_hashes,
+    });
+    defer mixed.deinit();
+    const mixed_json = try render(gpa, &mixed);
+    defer gpa.free(mixed_json);
+
+    try std.testing.expectEqualStrings(baseline_json, mixed_json);
+    // Only the `.overlay` static file was read from disk; `.memory` + `.overlay`
+    // were hashed here while `.precomputed` carried its already-counted digest.
+    try std.testing.expectEqual(@as(u64, 1), mixed_reads);
+    try std.testing.expectEqual(@as(u64, 2), mixed_hashes);
 }

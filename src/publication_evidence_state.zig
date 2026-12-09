@@ -51,13 +51,28 @@ pub const CounterHooks = struct {
     output_hashes: ?*u64 = null,
 };
 
-fn sha256HexOfFile(io: Io, root: Io.Dir, gpa: std.mem.Allocator, sub_path: []const u8, hooks: CounterHooks) ?[64]u8 {
-    const bytes = readFileBounded(io, root, sub_path, gpa) orelse return null;
+fn sha256HexOfFile(io: Io, root: Io.Dir, sub_path: []const u8, hooks: CounterHooks) ?[64]u8 {
+    var file = root.openFile(io, sub_path, .{}) catch return null;
+    defer file.close(io);
+    var reader_buffer: [64 * 1024]u8 = undefined;
+    var chunk_buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &reader_buffer);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var total: usize = 0;
+    while (true) {
+        const remaining_allowed = max_state_bytes - total;
+        const want = chunk_buffer[0..@min(chunk_buffer.len, remaining_allowed + 1)];
+        const n = reader.interface.readSliceShort(want) catch return null;
+        if (n == 0) break;
+        if (n > remaining_allowed) return null;
+        hasher.update(want[0..n]);
+        total += n;
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
     if (hooks.output_reads) |c| c.* += 1;
-    defer gpa.free(bytes);
-    const digest = cache.hexDigest(cache.hashBytes(bytes));
     if (hooks.output_hashes) |c| c.* += 1;
-    return digest;
+    return cache.hexDigest(digest);
 }
 
 fn readFileBounded(io: Io, root: Io.Dir, sub_path: []const u8, gpa: std.mem.Allocator) ?[]u8 {
@@ -167,11 +182,11 @@ pub fn reuseValidCounted(
     // back to full derivation (fail-closed).
     const state = loadState(io, dist_dir, gpa, target_name, current_compiler_id, hooks.output_reads) orelse return false;
 
-    const current_artifacts = sha256HexOfFile(io, dist_dir, gpa, artifacts_path, hooks) orelse return false;
+    const current_artifacts = sha256HexOfFile(io, dist_dir, artifacts_path, hooks) orelse return false;
     if (!std.mem.eql(u8, &current_artifacts, &state.artifacts_hex)) return false;
 
     for (report_paths, 0..) |path, i| {
-        const hex = sha256HexOfFile(io, dist_dir, gpa, path, hooks) orelse return false;
+        const hex = sha256HexOfFile(io, dist_dir, path, hooks) orelse return false;
         if (!std.mem.eql(u8, &hex, &state.report_hex[i])) return false;
     }
     return true;
@@ -201,10 +216,10 @@ pub fn recordCounted(
     const sub = stateSubPath(gpa, target_name) orelse return;
     defer gpa.free(sub);
 
-    const artifacts_hex = sha256HexOfFile(io, dist_dir, gpa, artifacts_path, hooks) orelse return;
+    const artifacts_hex = sha256HexOfFile(io, dist_dir, artifacts_path, hooks) orelse return;
     var report_hex: [report_paths.len][64]u8 = undefined;
     for (report_paths, 0..) |path, i| {
-        report_hex[i] = sha256HexOfFile(io, dist_dir, gpa, path, hooks) orelse return;
+        report_hex[i] = sha256HexOfFile(io, dist_dir, path, hooks) orelse return;
     }
 
     var buf: std.ArrayList(u8) = .empty;
@@ -273,4 +288,39 @@ test "state sub-path rejects traversal and unusable targets" {
     try std.testing.expect(stateSubPath(gpa, "..") == null);
     try std.testing.expect(stateSubPath(gpa, "a/b") == null);
     try std.testing.expect(stateSubPath(gpa, "a\\b") == null);
+}
+
+test "streaming reuse verification accepts matching reports and rejects same-size tampering" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "_boris/proof");
+    try tmp.dir.writeFile(io, .{ .sub_path = artifacts_path, .data = "{\"artifacts\":[]}\n" });
+    for (report_paths) |p| {
+        try tmp.dir.writeFile(io, .{ .sub_path = p, .data = "report-payload-v1\n" });
+    }
+
+    var record_reads: u64 = 0;
+    var record_hashes: u64 = 0;
+    recordCounted(io, tmp.dir, gpa, "default", "boris/test", .{
+        .output_reads = &record_reads,
+        .output_hashes = &record_hashes,
+    });
+    try std.testing.expectEqual(@as(u64, 1 + report_paths.len), record_reads);
+    try std.testing.expectEqual(@as(u64, 1 + report_paths.len), record_hashes);
+
+    var reuse_reads: u64 = 0;
+    var reuse_hashes: u64 = 0;
+    try std.testing.expect(reuseValidCounted(io, tmp.dir, gpa, "default", "boris/test", .{
+        .output_reads = &reuse_reads,
+        .output_hashes = &reuse_hashes,
+    }));
+    try std.testing.expectEqual(@as(u64, 1 + 1 + report_paths.len), reuse_reads);
+    try std.testing.expectEqual(@as(u64, 1 + report_paths.len), reuse_hashes);
+
+    // Same-size tamper of the final report must still be caught and fail closed.
+    try tmp.dir.writeFile(io, .{ .sub_path = report_paths[report_paths.len - 1], .data = "report-payload-v2\n" });
+    try std.testing.expect(!reuseValidCounted(io, tmp.dir, gpa, "default", "boris/test", .{}));
 }

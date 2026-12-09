@@ -1919,7 +1919,7 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
     try std.testing.expect(!cold_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
     try std.testing.expectEqual(@as(u64, 4), cold_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 0), cold_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
-    try std.testing.expectEqual(@as(u64, 31), cold_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 21), cold_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 21), cold_rec.counters[@backingInt(timings.Counter.output_hashes)]);
     try std.testing.expectEqual(@as(u64, 6), cold_rec.counters[@backingInt(timings.Counter.committed_files)]);
     const cold_json = try cold_rec.renderJson(gpa, "html");
@@ -1940,8 +1940,8 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
     try std.testing.expect(seed_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
     try std.testing.expectEqual(@as(u64, 4), seed_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 0), seed_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
-    try std.testing.expectEqual(@as(u64, 43), seed_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 31), seed_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 28), seed_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 27), seed_rec.counters[@backingInt(timings.Counter.output_hashes)]);
     try std.testing.expectEqual(@as(u64, 8), seed_rec.counters[@backingInt(timings.Counter.committed_files)]);
 
     // 3. Unchanged incremental rebuild: dependency_expand still attributed, 0 dirty, 4 cached.
@@ -1959,8 +1959,8 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
     try std.testing.expectEqual(@as(u64, 0), unchanged_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 32), unchanged_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 19), unchanged_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 14), unchanged_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 11), unchanged_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     // 4. True-leaf edit: only the unreferenced leaf renders (1 dirty, 3 cached skips, 5 committed files).
     try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v2\n");
@@ -1978,8 +1978,8 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
     try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 3), leaf_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 5), leaf_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 50), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 35), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 32), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 28), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
     const leaf_json = try leaf_rec.renderJson(gpa, "html");
     defer gpa.free(leaf_json);
     try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"dependency_expand\"") != null);
@@ -2005,8 +2005,8 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
     try std.testing.expectEqual(@as(u64, 0), cascade_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expect(cascade_rec.counters[@backingInt(timings.Counter.fast_path_hits)] > 0);
     try std.testing.expectEqual(@as(u64, 8), cascade_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 50), cascade_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 35), cascade_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 35), cascade_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 31), cascade_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     // 6. Shared include edit: invalidates all 4 consumer pages directly at fingerprint time.
     try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v2.\n");
@@ -2024,8 +2024,8 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
     try std.testing.expectEqual(@as(u64, 4), include_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 0), include_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 8), include_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 47), include_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 32), include_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 32), include_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 28), include_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 }
 
 test "--timings exact output_reads and output_hashes across full evidence derivation and reuse" {
@@ -2062,8 +2062,8 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expectEqual(@as(u64, 2), first_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 0), first_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 6), first_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 31), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 25), first_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 23), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 23), first_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     var reuse_rec = timings.Recorder.init(io);
     const reuse_stats = try compileHtmlSite(io, gpa, .{
@@ -2078,8 +2078,8 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expectEqual(@as(u64, 0), reuse_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 2), reuse_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 4), reuse_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 22), reuse_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 13), reuse_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 12), reuse_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 9), reuse_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Child\nparent: page-0\n---\n\n# Child\n\nUpdated.\n");
     var leaf_rec = timings.Recorder.init(io);
@@ -2095,8 +2095,8 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 5), leaf_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 38), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 27), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 28), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 24), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     var refresh_rec = timings.Recorder.init(io);
     const refresh_stats = try compileHtmlSite(io, gpa, .{
@@ -2112,8 +2112,8 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expectEqual(@as(u64, 0), refresh_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 2), refresh_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 4), refresh_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 37), refresh_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 27), refresh_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 26), refresh_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 23), refresh_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 }
 
 test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
@@ -2181,8 +2181,8 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     try std.testing.expectEqual(@as(u64, 2), mig_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 0), mig_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 6), mig_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 20), mig_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 11), mig_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 12), mig_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 9), mig_rec.counters[@backingInt(timings.Counter.output_hashes)]);
     try std.testing.expectEqual(@as(u64, 2), mig_rec.counters[@backingInt(timings.Counter.page_reads)]);
 
     const migrated_man = try readFileAlloc(io, cwd, manifest_path, gpa);
@@ -2206,8 +2206,8 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     try std.testing.expectEqual(@as(u64, 0), warm_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 2), warm_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 4), warm_rec.counters[@backingInt(timings.Counter.committed_files)]);
-    try std.testing.expectEqual(@as(u64, 22), warm_rec.counters[@backingInt(timings.Counter.output_reads)]);
-    try std.testing.expectEqual(@as(u64, 13), warm_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 12), warm_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 9), warm_rec.counters[@backingInt(timings.Counter.output_hashes)]);
     try std.testing.expectEqual(@as(u64, 2), warm_rec.counters[@backingInt(timings.Counter.page_reads)]);
     try std.testing.expect(warm_rec.counters[@backingInt(timings.Counter.fast_path_hits)] >= 3);
 
@@ -2298,8 +2298,8 @@ test "--timings: FreshnessIndex duplicate chains read and hash each page output 
     try std.testing.expectEqual(@as(u64, 2), base_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     const base_reads = base_rec.counters[@backingInt(timings.Counter.output_reads)];
     const base_hashes = base_rec.counters[@backingInt(timings.Counter.output_hashes)];
-    try std.testing.expectEqual(@as(u64, 22), base_reads);
-    try std.testing.expectEqual(@as(u64, 13), base_hashes);
+    try std.testing.expectEqual(@as(u64, 12), base_reads);
+    try std.testing.expectEqual(@as(u64, 9), base_hashes);
 
     const bad_digest = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -2481,6 +2481,449 @@ test "--timings: FreshnessIndex duplicate chains read and hash each page output 
             one_rec.counters[@backingInt(timings.Counter.output_hashes)],
             two_rec.counters[@backingInt(timings.Counter.output_hashes)],
         );
+    }
+}
+
+test "unified output overlay: byte-identical outputs/reports and exact counters across cold, warm, cap-spill, leaf, cascade, missing-output, same-size corruption, and parallel --jobs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/unified-output-overlay", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "themes/site/layouts/main.html", "<!doctype html><html><head>{{head}}<link rel=\"stylesheet\" href=\"{{asset-url assets/css/site.css}}\"></head><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>");
+    try writeTreeFile(io, work, "themes/site/assets/css/site.css", "body{color:#222}\n");
+    try writeTreeFile(io, work, "static/robots.txt", "User-agent: *\nDisallow:\n");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v1.\n");
+    try writeTreeFile(io, work, "content/page-0.assets/note.txt", "asset-v1\n");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n\nNext: [[page-1]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Ring One\nparent: page-0\n---\n\n# Ring One\n\nNext: [[page-2]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v1\n");
+    try writeTreeFile(io, work, "content/draft.md", "---\nid: draft\ntitle: Draft Note\nparent: page-0\nstatus: draft\n---\n\n# Draft Note\n\nRoot: [[page-0]]\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/themes/site/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const static_dir = try std.fmt.allocPrint(gpa, "{s}/static", .{work});
+    defer gpa.free(static_dir);
+    const dist_cold = try std.fmt.allocPrint(gpa, "{s}/dist-cold", .{work});
+    defer gpa.free(dist_cold);
+    const dist_cold_par = try std.fmt.allocPrint(gpa, "{s}/dist-cold-par", .{work});
+    defer gpa.free(dist_cold_par);
+    const dist_inc = try std.fmt.allocPrint(gpa, "{s}/dist-inc", .{work});
+    defer gpa.free(dist_inc);
+    const dist_inc_par = try std.fmt.allocPrint(gpa, "{s}/dist-inc-par", .{work});
+    defer gpa.free(dist_inc_par);
+    const dist_ref = try std.fmt.allocPrint(gpa, "{s}/dist-ref", .{work});
+    defer gpa.free(dist_ref);
+
+    const head_metadata = @import("head_metadata.zig");
+    const head_cfg = head_metadata.Declaration{
+        .enabled = true,
+        .base_url = "https://example.test",
+    };
+    const feed_cfg = head_metadata.Feed{
+        .path = "feed.xml",
+        .title = "Unified Feed",
+        .description = "Unified overlay verification feed",
+    };
+
+    const checked_outputs = [_][]const u8{
+        "page-0.html",
+        "page-1.html",
+        "page-2.html",
+        "leaf.html",
+        "draft.html",
+        "assets/css/site.css",
+        "page-0.assets/note.txt",
+        "robots.txt",
+        "sitemap.xml",
+        "feed.xml",
+        "_boris/search/search-index.json",
+        "_boris/proof/artifacts.json",
+        "_boris/proof/checks.json",
+        "_boris/proof/claims.json",
+        "_boris/proof/touches.json",
+        "_boris/proof/proof-pack.json",
+        "_boris/proof/index.html",
+    };
+
+    const expectTreesEqual = struct {
+        fn call(io_: Io, gpa_: std.mem.Allocator, left_dir: []const u8, right_dir: []const u8) !void {
+            for (checked_outputs) |rel| {
+                const a = try readTargetPayload(io_, gpa_, left_dir, rel);
+                defer gpa_.free(a);
+                const b = try readTargetPayload(io_, gpa_, right_dir, rel);
+                defer gpa_.free(b);
+                try std.testing.expectEqualStrings(a, b);
+            }
+        }
+    }.call;
+
+    const makeOpts = struct {
+        fn call(
+            content_: []const u8,
+            dist_: []const u8,
+            layout_: []const u8,
+            static_: []const u8,
+            head_: *const head_metadata.Declaration,
+            feed_: head_metadata.Feed,
+            incremental: bool,
+            jobs: usize,
+            rec: *timings.Recorder,
+            cap: ?usize,
+        ) CompileOptions {
+            return .{
+                .content_root = content_,
+                .dist_dir = dist_,
+                .layout_path = layout_,
+                .static_dir = static_,
+                .sitemap_path = "sitemap.xml",
+                .site_url = "https://example.test",
+                .head = head_,
+                .feed = feed_,
+                .quiet = true,
+                .incremental = incremental,
+                .jobs = jobs,
+                .timings = rec,
+                .test_max_retained_output_bytes = cap,
+            };
+        }
+    }.call;
+
+    // 1. Cold builds: sequential (--jobs 1) vs parallel (--jobs 4) produce
+    //    byte-identical outputs/reports and identical exact counters.
+    var cold_seq_rec = timings.Recorder.init(io);
+    const cold_seq_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_cold, layout, static_dir, &head_cfg, feed_cfg, false, 1, &cold_seq_rec, null));
+    try std.testing.expectEqual(@as(usize, 5), cold_seq_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 29), cold_seq_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 33), cold_seq_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 13), cold_seq_rec.counters[@backingInt(timings.Counter.committed_files)]);
+
+    var cold_par_rec = timings.Recorder.init(io);
+    const cold_par_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_cold_par, layout, static_dir, &head_cfg, feed_cfg, false, 4, &cold_par_rec, null));
+    try std.testing.expectEqual(@as(usize, 5), cold_par_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 29), cold_par_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 33), cold_par_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 13), cold_par_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_cold_par);
+
+    // 2. Seed incremental targets (seq + parallel) and verify byte-identity with cold.
+    var seed_seq_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &seed_seq_rec, null));
+    try std.testing.expectEqual(@as(u64, 35), seed_seq_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 39), seed_seq_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 15), seed_seq_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc);
+
+    var seed_par_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc_par, layout, static_dir, &head_cfg, feed_cfg, true, 4, &seed_par_rec, null));
+    try std.testing.expectEqual(@as(u64, 35), seed_par_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 39), seed_par_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 15), seed_par_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc_par);
+
+    // 3. Unchanged warm rebuild (within retention cap): clean pages are read
+    //    once in freshness and never reread post-render.
+    var warm_seq_rec = timings.Recorder.init(io);
+    const warm_seq_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &warm_seq_rec, null));
+    try std.testing.expectEqual(@as(usize, 0), warm_seq_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), warm_seq_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 5), warm_seq_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 17), warm_seq_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 17), warm_seq_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 10), warm_seq_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc);
+
+    var warm_par_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc_par, layout, static_dir, &head_cfg, feed_cfg, true, 4, &warm_par_rec, null));
+    try std.testing.expectEqual(@as(u64, 17), warm_par_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 17), warm_par_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc_par);
+
+    // 4. Retention cap spill (cap = 0 and partial cap): spilled clean pages are
+    //    read once from dist_dir post-render without re-hashing, and every
+    //    output and proof report stays byte-identical.
+    var spill_zero_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &spill_zero_rec, 0));
+    try std.testing.expectEqual(@as(u64, 22), spill_zero_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 17), spill_zero_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc);
+
+    const leaf_html = try readTargetPayload(io, gpa, dist_cold, "leaf.html");
+    defer gpa.free(leaf_html);
+    var spill_partial_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &spill_partial_rec, leaf_html.len * 2));
+    try std.testing.expect(spill_partial_rec.counters[@backingInt(timings.Counter.output_reads)] > 17);
+    try std.testing.expect(spill_partial_rec.counters[@backingInt(timings.Counter.output_reads)] < 22);
+    try std.testing.expectEqual(@as(u64, 17), spill_partial_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc);
+
+    // 5. Missing output recovery: deleting dist-inc/leaf.html triggers re-render
+    //    of only that page without reading the missing path in freshness.
+    {
+        var inc_dir = try cwd.openDir(io, dist_inc, .{});
+        defer inc_dir.close(io);
+        try inc_dir.deleteFile(io, "leaf.html");
+    }
+    var missing_rec = timings.Recorder.init(io);
+    const missing_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &missing_rec, null));
+    try std.testing.expectEqual(@as(usize, 1), missing_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 1), missing_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 4), missing_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 17), missing_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 17), missing_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 11), missing_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc);
+
+    // 6. Same-size corruption recovery: flipping one byte in dist-inc/leaf.html
+    //    passes size prefilter, fails digest check in freshness (+1 read/hash),
+    //    never retains corrupted bytes, and restores byte-identical output.
+    {
+        const corrupt = try gpa.dupe(u8, leaf_html);
+        defer gpa.free(corrupt);
+        const pos = std.mem.indexOf(u8, corrupt, "Leaf v1").?;
+        corrupt[pos] = 'X';
+        var inc_dir = try cwd.openDir(io, dist_inc, .{});
+        defer inc_dir.close(io);
+        try inc_dir.writeFile(io, .{ .sub_path = "leaf.html", .data = corrupt });
+    }
+    var corrupt_rec = timings.Recorder.init(io);
+    const corrupt_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &corrupt_rec, null));
+    try std.testing.expectEqual(@as(usize, 1), corrupt_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 1), corrupt_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 4), corrupt_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 18), corrupt_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 18), corrupt_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 11), corrupt_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_cold, dist_inc);
+
+    // 7. True-leaf edit: seq and --jobs 4 match clean reference build byte-for-byte
+    //    and record identical exact counters.
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v2\n");
+    var ref_leaf_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_ref, layout, static_dir, &head_cfg, feed_cfg, false, 1, &ref_leaf_rec, null));
+
+    var leaf_seq_rec = timings.Recorder.init(io);
+    const leaf_seq_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &leaf_seq_rec, null));
+    try std.testing.expectEqual(@as(usize, 1), leaf_seq_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 1), leaf_seq_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 4), leaf_seq_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 41), leaf_seq_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 40), leaf_seq_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 11), leaf_seq_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_ref, dist_inc);
+
+    var leaf_par_rec = timings.Recorder.init(io);
+    const leaf_par_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc_par, layout, static_dir, &head_cfg, feed_cfg, true, 4, &leaf_par_rec, null));
+    try std.testing.expectEqual(@as(usize, 1), leaf_par_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 41), leaf_par_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 40), leaf_par_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 11), leaf_par_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_ref, dist_inc_par);
+
+    // 8. Ring-cascade edit: seq and --jobs 4 expand to all 5 pages, drop
+    //    pre-expansion retained cached HTML cleanly, match clean reference
+    //    byte-for-byte, and record identical exact counters.
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n\nCascade v2\n");
+    cwd.deleteTree(io, dist_ref) catch {};
+    var ref_cas_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, makeOpts(content, dist_ref, layout, static_dir, &head_cfg, feed_cfg, false, 1, &ref_cas_rec, null));
+
+    var cas_seq_rec = timings.Recorder.init(io);
+    const cas_seq_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc, layout, static_dir, &head_cfg, feed_cfg, true, 1, &cas_seq_rec, null));
+    try std.testing.expectEqual(@as(usize, 5), cas_seq_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 5), cas_seq_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), cas_seq_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 45), cas_seq_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 44), cas_seq_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 15), cas_seq_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_ref, dist_inc);
+
+    var cas_par_rec = timings.Recorder.init(io);
+    const cas_par_stats = try compileHtmlSite(io, gpa, makeOpts(content, dist_inc_par, layout, static_dir, &head_cfg, feed_cfg, true, 4, &cas_par_rec, null));
+    try std.testing.expectEqual(@as(usize, 5), cas_par_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 45), cas_par_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 44), cas_par_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 15), cas_par_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try expectTreesEqual(io, gpa, dist_ref, dist_inc_par);
+}
+
+test "incremental ring cascade matches clean build across early and late ring seeds, leaf edits, doclinks, and includes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/ring-cascade-equiv", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const n: usize = 20;
+    const ring_len = n - 1;
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>\n");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared fragment v1.\n");
+
+    const writeRingPage = struct {
+        fn call(io_arg: Io, alloc: std.mem.Allocator, root: []const u8, idx: usize, total: usize, rev: []const u8) !void {
+            const parent_line = if (idx == 0) "" else "parent: page-0\n";
+            const next_idx = if (idx == total - 1) 0 else (idx + 1) % (total - 1);
+            const path = try std.fmt.allocPrint(alloc, "content/page-{d}.md", .{idx});
+            defer alloc.free(path);
+            const doclink_line = if (idx == 1)
+                "Doc link: [Ring 2](page-2.md)\n\n"
+            else
+                "";
+            const body = try std.fmt.allocPrint(
+                alloc,
+                "---\nid: page-{d}\ntitle: Page {d}\n{s}---\n\n# Page {d}\n\nNext [[page-{d}]] and [[page-0]].\n\n{s}{{{{include includes/shared.md}}}}\n\nRev: {s}\n",
+                .{ idx, idx, parent_line, idx, next_idx, doclink_line, rev },
+            );
+            defer alloc.free(body);
+            try writeTreeFile(io_arg, root, path, body);
+        }
+    }.call;
+
+    for (0..n) |i| try writeRingPage(io, gpa, work, i, n, "v1");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+
+    // Seed incremental cache.
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    }
+
+    // Unchanged rebuild: 0 dirty, N cached skips, dependency_expand attributed.
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 0), st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // True unreferenced leaf edit: only page-(n-1) renders.
+    try writeRingPage(io, gpa, work, n - 1, n, "leaf-v2");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 1), st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, n - 1), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // Early lexicographic ring seed (page-1): cascades to all N pages without re-walking.
+    try writeRingPage(io, gpa, work, 1, n, "early-cascade-v2");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // Late ring seed (page-(ring_len-1)): cascades to all N pages and matches clean build byte-for-byte.
+    try writeRingPage(io, gpa, work, ring_len - 1, n, "late-cascade-v3");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // Shared include edit: all N pages dirty and match clean build byte-for-byte.
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared fragment v2.\n");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    }
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = false,
+    });
+
+    var inc_dir = try cwd.openDir(io, dist, .{});
+    defer inc_dir.close(io);
+    var clean_dir = try cwd.openDir(io, clean_dist, .{});
+    defer clean_dir.close(io);
+    for (0..n) |i| {
+        const html_name = try std.fmt.allocPrint(gpa, "page-{d}.html", .{i});
+        defer gpa.free(html_name);
+        const inc_bytes = try readAllFile(io, inc_dir, html_name, gpa);
+        defer gpa.free(inc_bytes);
+        const clean_bytes = try readAllFile(io, clean_dir, html_name, gpa);
+        defer gpa.free(clean_bytes);
+        try std.testing.expectEqualSlices(u8, clean_bytes, inc_bytes);
     }
 }
 

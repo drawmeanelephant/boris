@@ -233,16 +233,59 @@ pub fn expandDirtySet(
     nodes: []const graph_mod.Node,
     dep_index: *const dependency.DependencyIndex,
 ) !void {
-    // Both lookups are built once. Previously the node scan inside
-    // getAffectedPages and the entity-id scan below were linear, and both ran
-    // once per dirty page — quadratic in page count on a cold incremental
-    // build, where every page is dirty.
+    std.debug.assert(is_dirty.len == pages.len);
+
+    var seed_count: usize = 0;
+    for (is_dirty) |dirty| {
+        if (dirty) seed_count += 1;
+    }
+    if (seed_count == 0 or seed_count == pages.len) return;
+
+    // Snapshot the fingerprint seed set before mutating `is_dirty`, and run
+    // one shared direct-marking reverse walk so expansion-marked pages are
+    // never re-walked and affected ids are never copied or sorted.
+    const seeds = try gpa.alloc([]const u8, seed_count);
+    defer gpa.free(seeds);
+    var seed_idx: usize = 0;
+    for (pages, is_dirty) |page, dirty| {
+        if (!dirty) continue;
+        seeds[seed_idx] = page.source_path;
+        seed_idx += 1;
+    }
+
     var lookup = try cache_mod.NodeLookup.init(gpa, nodes);
     defer lookup.deinit();
 
+    const affected_nodes = try gpa.alloc(bool, nodes.len);
+    defer gpa.free(affected_nodes);
+    @memset(affected_nodes, false);
+
+    try cache_mod.markAffectedNodesIndexed(gpa, seeds, &lookup, dep_index, affected_nodes);
+
+    var affected_count: usize = 0;
+    var first_affected: usize = 0;
+    for (affected_nodes, 0..) |is_affected, node_idx| {
+        if (!is_affected) continue;
+        if (affected_count == 0) first_affected = node_idx;
+        affected_count += 1;
+    }
+    if (affected_count == 0) return;
+
+    if (affected_count == 1) {
+        const target_id = nodes[first_affected].id;
+        for (pages, 0..) |page, idx| {
+            if (std.mem.eql(u8, page.entity_id, target_id)) {
+                is_dirty[idx] = true;
+                break;
+            }
+        }
+        return;
+    }
+
     var by_entity_id: std.StringHashMapUnmanaged(usize) = .empty;
     defer by_entity_id.deinit(gpa);
-    try by_entity_id.ensureTotalCapacity(gpa, @intCast(pages.len));
+    const page_cap = std.math.cast(u32, pages.len) orelse return error.OutOfMemory;
+    try by_entity_id.ensureTotalCapacity(gpa, page_cap);
     for (pages, 0..) |page, idx| {
         // First writer wins, matching the previous scan's `break` on first match.
         if (!by_entity_id.contains(page.entity_id)) {
@@ -250,15 +293,10 @@ pub fn expandDirtySet(
         }
     }
 
-    for (pages, 0..) |page, page_idx| {
-        if (!is_dirty[page_idx]) continue;
-        const affected = try cache_mod.getAffectedPagesIndexed(gpa, page.source_path, &lookup, dep_index);
-        defer {
-            for (affected) |id| gpa.free(id);
-            gpa.free(affected);
-        }
-        for (affected) |id| {
-            if (by_entity_id.get(id)) |candidate_idx| is_dirty[candidate_idx] = true;
+    for (affected_nodes, 0..) |is_affected, node_idx| {
+        if (!is_affected) continue;
+        if (by_entity_id.get(nodes[node_idx].id)) |candidate_idx| {
+            is_dirty[candidate_idx] = true;
         }
     }
 }
@@ -486,4 +524,206 @@ test "FreshnessIndex.KeyContext.hash separates boundary-shifted NUL keys and pre
     var it_k2 = idx.matchChain(k2.fingerprint, k2.entity_id, k2.output_path);
     try std.testing.expectEqualStrings("k2-only", it_k2.nextEntry().?.output_digest);
     try std.testing.expectEqual(@as(?ParsedCacheEntry, null), it_k2.nextEntry());
+}
+
+const TestCountingAllocator = struct {
+    backing: std.mem.Allocator,
+    alloc_calls: usize = 0,
+    bytes_allocated: usize = 0,
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn allocator(self: *TestCountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *TestCountingAllocator = @ptrCast(@alignCast(ctx));
+        const res = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.alloc_calls += 1;
+        self.bytes_allocated += len;
+        return res;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *TestCountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *TestCountingAllocator = @ptrCast(@alignCast(ctx));
+        const res = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (new_len > memory.len) {
+            self.alloc_calls += 1;
+            self.bytes_allocated += new_len - memory.len;
+        }
+        return res;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *TestCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "expandDirtySet propagates parent, reference, html-link, and mixed source-path include edges independent of page order" {
+    const gpa = std.testing.allocator;
+
+    const nodes = [_]graph_mod.Node{
+        .{ .index = 0, .id = "a", .source_path = "a.md" },
+        .{ .index = 1, .id = "b", .source_path = "b.md" },
+        .{ .index = 2, .id = "c", .source_path = "c.md" },
+        .{ .index = 3, .id = "d", .source_path = "d.md" },
+        .{ .index = 4, .id = "e", .source_path = "e.md" },
+        .{ .index = 5, .id = "untouched", .source_path = "untouched.md" },
+    };
+
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+
+    // a <-(parent)- b <-(reference)- c <-(include by source_path)- d <-(html_link)- e
+    try dep_index.addDependency("b", "a", .parent);
+    try dep_index.addDependency("c", "b", .reference);
+    try dep_index.addDependency("d", "c.md", .include);
+    try dep_index.addDependency("e", "d", .html_link);
+
+    // Forward page order
+    {
+        const pages = [_]DurablePage{
+            .{ .entity_id = "a", .source_path = "a.md", .output_path = "a.html" },
+            .{ .entity_id = "b", .source_path = "b.md", .output_path = "b.html" },
+            .{ .entity_id = "c", .source_path = "c.md", .output_path = "c.html" },
+            .{ .entity_id = "d", .source_path = "d.md", .output_path = "d.html" },
+            .{ .entity_id = "e", .source_path = "e.md", .output_path = "e.html" },
+            .{ .entity_id = "untouched", .source_path = "untouched.md", .output_path = "untouched.html" },
+        };
+        var is_dirty = [_]bool{ true, false, false, false, false, false };
+        try expandDirtySet(gpa, &is_dirty, &pages, &nodes, &dep_index);
+        try std.testing.expectEqualSlices(bool, &[_]bool{ true, true, true, true, true, false }, &is_dirty);
+    }
+
+    // Reversed page order (seed sits last; previously missed mixed source-path edges)
+    {
+        const pages = [_]DurablePage{
+            .{ .entity_id = "untouched", .source_path = "untouched.md", .output_path = "untouched.html" },
+            .{ .entity_id = "e", .source_path = "e.md", .output_path = "e.html" },
+            .{ .entity_id = "d", .source_path = "d.md", .output_path = "d.html" },
+            .{ .entity_id = "c", .source_path = "c.md", .output_path = "c.html" },
+            .{ .entity_id = "b", .source_path = "b.md", .output_path = "b.html" },
+            .{ .entity_id = "a", .source_path = "a.md", .output_path = "a.html" },
+        };
+        var is_dirty = [_]bool{ false, false, false, false, false, true };
+        try expandDirtySet(gpa, &is_dirty, &pages, &nodes, &dep_index);
+        try std.testing.expectEqualSlices(bool, &[_]bool{ false, true, true, true, true, true }, &is_dirty);
+    }
+}
+
+test "expandDirtySet preserves duplicate entity_id first-writer-wins across single and multi-affected paths" {
+    const gpa = std.testing.allocator;
+
+    const nodes = [_]graph_mod.Node{
+        .{ .index = 0, .id = "dup", .source_path = "dup-1.md" },
+        .{ .index = 1, .id = "target", .source_path = "target.md" },
+    };
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+    try dep_index.addDependency("dup", "target", .reference);
+
+    const pages = [_]DurablePage{
+        .{ .entity_id = "dup", .source_path = "dup-1.md", .output_path = "dup.html" },
+        .{ .entity_id = "dup", .source_path = "dup-2.md", .output_path = "dup.html" },
+        .{ .entity_id = "target", .source_path = "target.md", .output_path = "target.html" },
+    };
+
+    // Multi-affected (target + dup): only the first "dup" page index is marked.
+    {
+        var is_dirty = [_]bool{ false, false, true };
+        try expandDirtySet(gpa, &is_dirty, &pages, &nodes, &dep_index);
+        try std.testing.expectEqualSlices(bool, &[_]bool{ true, false, true }, &is_dirty);
+    }
+
+    // Single-affected (dup-1 directly): still first-writer-wins.
+    {
+        var is_dirty = [_]bool{ false, true, false };
+        var empty_deps = dependency.DependencyIndex.init(gpa);
+        defer empty_deps.deinit();
+        const dup_nodes = [_]graph_mod.Node{
+            .{ .index = 0, .id = "dup", .source_path = "dup-2.md" },
+        };
+        try expandDirtySet(gpa, &is_dirty, &pages, &dup_nodes, &empty_deps);
+        try std.testing.expectEqualSlices(bool, &[_]bool{ true, true, false }, &is_dirty);
+    }
+}
+
+test "expandDirtySet ring cascade stays allocation-light and does not re-walk expansion-marked pages" {
+    const gpa = std.testing.allocator;
+    const sizes = [_]usize{ 128, 256 };
+
+    for (sizes) |n| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const pages = try a.alloc(DurablePage, n);
+        const nodes = try a.alloc(graph_mod.Node, n);
+        for (0..n) |i| {
+            const id = try std.fmt.allocPrint(a, "page-{d}", .{i});
+            const src = try std.fmt.allocPrint(a, "page-{d}.md", .{i});
+            const out = try std.fmt.allocPrint(a, "page-{d}.html", .{i});
+            pages[i] = .{ .entity_id = id, .source_path = src, .output_path = out };
+            nodes[i] = .{ .index = @intCast(i), .id = id, .source_path = src };
+        }
+
+        var dep_index = dependency.DependencyIndex.init(gpa);
+        defer dep_index.deinit();
+        const ring_len = n - 1;
+        for (0..n) |i| {
+            if (i > 0) try dep_index.addDependency(nodes[i].id, nodes[0].id, .parent);
+            const next_idx = if (i == n - 1) 0 else (i + 1) % ring_len;
+            try dep_index.addDependency(nodes[i].id, nodes[next_idx].id, .reference);
+            try dep_index.addDependency(nodes[i].id, nodes[0].id, .reference);
+        }
+
+        const is_dirty = try gpa.alloc(bool, n);
+        defer gpa.free(is_dirty);
+
+        // 1. Unchanged build (0 dirty seeds): zero allocations.
+        @memset(is_dirty, false);
+        var zero_counter: TestCountingAllocator = .{ .backing = gpa };
+        try expandDirtySet(zero_counter.allocator(), is_dirty, pages, nodes, &dep_index);
+        try std.testing.expectEqual(@as(usize, 0), zero_counter.alloc_calls);
+        for (is_dirty) |d| try std.testing.expect(!d);
+
+        // 2. All-dirty build (e.g. cold or shared include): zero allocations.
+        @memset(is_dirty, true);
+        var all_counter: TestCountingAllocator = .{ .backing = gpa };
+        try expandDirtySet(all_counter.allocator(), is_dirty, pages, nodes, &dep_index);
+        try std.testing.expectEqual(@as(usize, 0), all_counter.alloc_calls);
+        for (is_dirty) |d| try std.testing.expect(d);
+
+        // 3. True unreferenced leaf: marks only leaf and skips by_entity_id map.
+        @memset(is_dirty, false);
+        is_dirty[n - 1] = true;
+        var leaf_counter: TestCountingAllocator = .{ .backing = gpa };
+        try expandDirtySet(leaf_counter.allocator(), is_dirty, pages, nodes, &dep_index);
+        for (is_dirty, 0..) |d, i| try std.testing.expectEqual(i == n - 1, d);
+        try std.testing.expect(leaf_counter.alloc_calls <= 6);
+
+        // 4. Worst-case ring cascade seeded at index 0 (every other page sits
+        //    later in page order, which previously triggered O(N^2) re-walks
+        //    and per-page string allocations).
+        @memset(is_dirty, false);
+        is_dirty[0] = true;
+        var ring_counter: TestCountingAllocator = .{ .backing = gpa };
+        try expandDirtySet(ring_counter.allocator(), is_dirty, pages, nodes, &dep_index);
+        for (is_dirty) |d| try std.testing.expect(d);
+        // Only O(1) container allocations (seeds, lookup, affected/visited,
+        // stack growth, by_entity_id) — never O(N) or O(N^2) per-page copies.
+        try std.testing.expect(ring_counter.alloc_calls <= 16);
+    }
 }
