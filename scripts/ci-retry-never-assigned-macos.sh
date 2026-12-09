@@ -181,19 +181,22 @@ fetch_attempt_jobs_json() {
     fi
   fi
   if ! jq -s -e '
-    def isint: type == "number" and . == floor;
+    def isint: (type == "number") and ((tostring) | test("^-?[0-9]+$"));
     def jobok: type == "object"
-      and (.id | isint) and ((.name | type) == "string")
-      and ((.status | type) == "string")
-      and ((.conclusion == null) or ((.conclusion | type) == "string"))
-      and ((.steps | type) == "array") and ((.labels | type) == "array")
-      and ((.runner_id == null) or (.runner_id | isint))
-      and ((.runner_name == null) or ((.runner_name | type) == "string"))
-      and ((.check_run_url | type) == "string");
+      and (has("id")) and (.id | isint)
+      and (has("name")) and ((.name | type) == "string")
+      and (has("status")) and ((.status | type) == "string")
+      and (has("conclusion")) and ((.conclusion == null) or ((.conclusion | type) == "string"))
+      and (has("steps")) and ((.steps | type) == "array")
+      and (has("labels")) and ((.labels | type) == "array")
+      and (has("runner_id")) and ((.runner_id == null) or (.runner_id | isint))
+      and (has("runner_name")) and ((.runner_name == null) or ((.runner_name | type) == "string"))
+      and (has("check_run_url")) and ((.check_run_url | type) == "string");
     if (length == 0) or ([.[] | select(type != "object" or ((.total_count | isint) | not) or ((.jobs | type) != "array"))] | length) > 0 then null
     elif (([.[].total_count] | unique | length) != 1) then null
     elif ([.[].jobs[] | select(jobok | not)] | length) > 0 then null
     elif (([.[].jobs[].id] | unique | length) != ([.[].jobs[]] | length)) then null
+    elif (([.[].jobs[].check_run_url] | unique | length) != ([.[].jobs[]] | length)) then null
     elif (([.[].jobs[]] | length) != .[0].total_count) then null
     else {total_count: .[0].total_count, jobs: ([.[].jobs[]])} end' \
     "$raw_file" >"$out_file" 2>"$err_file"; then
@@ -355,7 +358,7 @@ revalidate_before_post() {
   # does not exactly match a complete unpaginated result all decline.
   local newer_count newer_desc
   if ! newer_count="$(jq -e -r --argjson rn "$orig_run_number" --argjson rid "$RUN_ID" '
-    def isint: type == "number" and . == floor;
+    def isint: (type == "number") and ((tostring) | test("^-?[0-9]+$"));
     if (type != "object") or ((.total_count | isint) | not) or ((.workflow_runs | type) != "array") then null
     elif (.workflow_runs | length) != .total_count then null
     elif ([.workflow_runs[] | select(type != "object" or ((.id | isint) | not) or ((.run_number | isint) | not) or ((.status | type) != "string"))] | length) > 0 then null
