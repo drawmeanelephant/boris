@@ -2484,6 +2484,179 @@ test "--timings: FreshnessIndex duplicate chains read and hash each page output 
     }
 }
 
+test "incremental ring cascade matches clean build across early and late ring seeds, leaf edits, doclinks, and includes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/ring-cascade-equiv", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const n: usize = 20;
+    const ring_len = n - 1;
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>\n");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared fragment v1.\n");
+
+    const writeRingPage = struct {
+        fn call(io_arg: Io, alloc: std.mem.Allocator, root: []const u8, idx: usize, total: usize, rev: []const u8) !void {
+            const parent_line = if (idx == 0) "" else "parent: page-0\n";
+            const next_idx = if (idx == total - 1) 0 else (idx + 1) % (total - 1);
+            const path = try std.fmt.allocPrint(alloc, "content/page-{d}.md", .{idx});
+            defer alloc.free(path);
+            const doclink_line = if (idx == 1)
+                "Doc link: [Ring 2](page-2.md)\n\n"
+            else
+                "";
+            const body = try std.fmt.allocPrint(
+                alloc,
+                "---\nid: page-{d}\ntitle: Page {d}\n{s}---\n\n# Page {d}\n\nNext [[page-{d}]] and [[page-0]].\n\n{s}{{{{include includes/shared.md}}}}\n\nRev: {s}\n",
+                .{ idx, idx, parent_line, idx, next_idx, doclink_line, rev },
+            );
+            defer alloc.free(body);
+            try writeTreeFile(io_arg, root, path, body);
+        }
+    }.call;
+
+    for (0..n) |i| try writeRingPage(io, gpa, work, i, n, "v1");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+
+    // Seed incremental cache.
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    }
+
+    // Unchanged rebuild: 0 dirty, N cached skips, dependency_expand attributed.
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 0), st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // True unreferenced leaf edit: only page-(n-1) renders.
+    try writeRingPage(io, gpa, work, n - 1, n, "leaf-v2");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 1), st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, n - 1), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // Early lexicographic ring seed (page-1): cascades to all N pages without re-walking.
+    try writeRingPage(io, gpa, work, 1, n, "early-cascade-v2");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // Late ring seed (page-(ring_len-1)): cascades to all N pages and matches clean build byte-for-byte.
+    try writeRingPage(io, gpa, work, ring_len - 1, n, "late-cascade-v3");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    }
+
+    // Shared include edit: all N pages dirty and match clean build byte-for-byte.
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared fragment v2.\n");
+    {
+        var rec = timings.Recorder.init(io);
+        const st = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(n, st.pages_written);
+        try std.testing.expect(rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+        try std.testing.expectEqual(@as(u64, n), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    }
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = false,
+    });
+
+    var inc_dir = try cwd.openDir(io, dist, .{});
+    defer inc_dir.close(io);
+    var clean_dir = try cwd.openDir(io, clean_dist, .{});
+    defer clean_dir.close(io);
+    for (0..n) |i| {
+        const html_name = try std.fmt.allocPrint(gpa, "page-{d}.html", .{i});
+        defer gpa.free(html_name);
+        const inc_bytes = try readAllFile(io, inc_dir, html_name, gpa);
+        defer gpa.free(inc_bytes);
+        const clean_bytes = try readAllFile(io, clean_dir, html_name, gpa);
+        defer gpa.free(clean_bytes);
+        try std.testing.expectEqualSlices(u8, clean_bytes, inc_bytes);
+    }
+}
+
 test "timings: incremental HTML dependency_expand stays strictly scoped without overlap" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
