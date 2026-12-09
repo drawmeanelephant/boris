@@ -260,15 +260,27 @@ pub fn expectPublicationClaimsShape(
 pub const cold_html_phases = [_]timings.Phase{
     .scan,        .parse,     .graph_validate,  .dependency_resolve,
     .fingerprint, .render,    .heading_harvest, .search,
-    .link_audit,  .inventory, .stage_commit,    .checks,
-    .claims,      .touches,   .proof_pack,
+    .link_audit,  .inventory, .stage_commit,    .evidence_state,
+    .checks,      .claims,    .touches,         .proof_pack,
 };
 
 pub const incremental_html_phases = [_]timings.Phase{
-    .scan,        .parse,             .graph_validate, .dependency_resolve,
-    .fingerprint, .dependency_expand, .render,         .heading_harvest,
-    .search,      .link_audit,        .inventory,      .stage_commit,
-    .checks,      .claims,            .touches,        .proof_pack,
+    .scan,           .parse,             .graph_validate, .dependency_resolve,
+    .fingerprint,    .dependency_expand, .render,         .heading_harvest,
+    .search,         .link_audit,        .inventory,      .stage_commit,
+    .evidence_state, .checks,            .claims,         .touches,
+    .proof_pack,
+};
+
+pub const incremental_reuse_html_phases = [_]timings.Phase{
+    .scan,           .parse,             .graph_validate, .dependency_resolve,
+    .fingerprint,    .dependency_expand, .render,         .heading_harvest,
+    .search,         .link_audit,        .inventory,      .stage_commit,
+    .evidence_state,
+};
+
+pub const evidence_derivation_phases = [_]timings.Phase{
+    .checks, .claims, .touches, .proof_pack,
 };
 
 pub const validate_html_phases = [_]timings.Phase{
@@ -278,8 +290,8 @@ pub const validate_html_phases = [_]timings.Phase{
 
 pub const validate_absent_phases = [_]timings.Phase{
     .fingerprint,  .dependency_expand, .search, .inventory,
-    .stage_commit, .checks,            .claims, .touches,
-    .proof_pack,
+    .stage_commit, .evidence_state,    .checks, .claims,
+    .touches,      .proof_pack,
 };
 
 pub fn htmlRenderSideNs(recorder: *const timings.Recorder) u64 {
@@ -291,6 +303,7 @@ pub fn htmlRenderSideNs(recorder: *const timings.Recorder) u64 {
         recorder.phaseNs(.link_audit) +
         recorder.phaseNs(.inventory) +
         recorder.phaseNs(.stage_commit) +
+        recorder.phaseNs(.evidence_state) +
         recorder.phaseNs(.checks) +
         recorder.phaseNs(.claims) +
         recorder.phaseNs(.touches) +
@@ -304,6 +317,7 @@ pub fn htmlPostExpandNs(recorder: *const timings.Recorder) u64 {
         recorder.phaseNs(.link_audit) +
         recorder.phaseNs(.inventory) +
         recorder.phaseNs(.stage_commit) +
+        recorder.phaseNs(.evidence_state) +
         recorder.phaseNs(.checks) +
         recorder.phaseNs(.claims) +
         recorder.phaseNs(.touches) +

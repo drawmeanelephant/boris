@@ -680,6 +680,7 @@ test "failed cold build leaves neither dist nor sibling stage tree behind" {
     try std.testing.expectError(error.FileNotFound, cwd.access(io, dist, .{}));
     try std.testing.expectError(error.FileNotFound, cwd.access(io, stage, .{}));
     try std.testing.expect(!rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
+    try std.testing.expect(!rec.ever_started[@backingInt(timings.Phase.evidence_state)]);
     try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.committed_files)]);
 }
 

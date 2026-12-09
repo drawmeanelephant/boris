@@ -3478,8 +3478,9 @@ fn publishEvidenceReports(
     // deterministic chain below would rewrite identical bytes. Skip it.
     // `--refresh-evidence` always derives; any mismatch falls back to the
     // full chain, so reuse is an optimization and never an authority.
-    if (!options.refresh_evidence and
-        publication_evidence_state.reuseValidCounted(
+    if (!options.refresh_evidence) {
+        if (options.timings) |t| t.start(.evidence_state);
+        const reuse_valid = publication_evidence_state.reuseValidCounted(
             io,
             dist_dir,
             gpa,
@@ -3489,19 +3490,9 @@ fn publishEvidenceReports(
                 .output_reads = t.counterPtr(.output_reads),
                 .output_hashes = t.counterPtr(.output_hashes),
             } else .{},
-        ))
-    {
-        if (options.timings) |t| {
-            t.start(.checks);
-            t.stop(.checks);
-            t.start(.claims);
-            t.stop(.claims);
-            t.start(.touches);
-            t.stop(.touches);
-            t.start(.proof_pack);
-            t.stop(.proof_pack);
-        }
-        return;
+        );
+        if (options.timings) |t| t.stop(.evidence_state);
+        if (reuse_valid) return;
     }
 
     // The payload transaction, including artifacts.json as its deferred last
@@ -3626,6 +3617,7 @@ fn publishEvidenceReports(
     // chain above. Incremental-only, mirroring the .boris-cache write rule;
     // best-effort — no state simply means the next build re-derives.
     if (options.incremental) {
+        if (options.timings) |t| t.start(.evidence_state);
         publication_evidence_state.recordCounted(
             io,
             dist_dir,
@@ -3637,6 +3629,7 @@ fn publishEvidenceReports(
                 .output_hashes = t.counterPtr(.output_hashes),
             } else .{},
         );
+        if (options.timings) |t| t.stop(.evidence_state);
     }
 }
 
