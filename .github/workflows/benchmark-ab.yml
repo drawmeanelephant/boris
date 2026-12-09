@@ -1,0 +1,146 @@
+name: Benchmark A/B (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Baseline git ref to compare against (default: main)'
+        required: false
+        default: 'main'
+      candidate_ref:
+        description: 'Candidate git ref (default: checked-out ref)'
+        required: false
+        default: ''
+      pages:
+        description: 'Corpus page count'
+        required: false
+        default: '2000'
+      runs:
+        description: 'Measured alternating iterations per side'
+        required: false
+        default: '7'
+      warmup:
+        description: 'Warmup alternating iterations per side'
+        required: false
+        default: '1'
+      jobs:
+        description: 'Comma-separated --jobs counts'
+        required: false
+        default: '1,4'
+      profile:
+        description: 'Layout profile (parent or full-nav)'
+        required: false
+        default: 'parent'
+      topologies:
+        description: 'Comma-separated topologies (flat,nested)'
+        required: false
+        default: 'flat,nested'
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark-ab-linux:
+    name: benchmark-ab (ubuntu-latest)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.label.name == 'benchmark-ab')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Zig
+        uses: drawmeanelephant/zig-zouave@2d8510d62b517fa786279562cf8b1bdcf0c47b9f
+        with:
+          version: 0.17.0
+
+      - name: Ensure strace is installed
+        run: |
+          if ! command -v strace >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq strace
+          fi
+
+      - name: Resolve and build base and candidate ReleaseFast binaries
+        id: build
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          INPUT_CAND_REF: ${{ inputs.candidate_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+            CAND_SHA="$PR_HEAD_SHA"
+          else
+            BASE_REF="${INPUT_BASE_REF:-main}"
+            git fetch origin "$BASE_REF" --depth=1 || true
+            BASE_SHA="$(git rev-parse "origin/$BASE_REF" 2>/dev/null || git rev-parse "$BASE_REF")"
+            if [ -n "$INPUT_CAND_REF" ]; then
+              git fetch origin "$INPUT_CAND_REF" --depth=1 || true
+              CAND_SHA="$(git rev-parse "origin/$INPUT_CAND_REF" 2>/dev/null || git rev-parse "$INPUT_CAND_REF")"
+            else
+              CAND_SHA="$(git rev-parse HEAD)"
+            fi
+          fi
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "cand_sha=$CAND_SHA" >> "$GITHUB_OUTPUT"
+
+          mkdir -p "$RUNNER_TEMP/bin"
+          git worktree add --detach "$RUNNER_TEMP/wt-base" "$BASE_SHA"
+          (cd "$RUNNER_TEMP/wt-base" && zig build -Doptimize=ReleaseFast)
+          cp "$RUNNER_TEMP/wt-base/zig-out/bin/boris" "$RUNNER_TEMP/bin/boris-base"
+          git worktree remove --force "$RUNNER_TEMP/wt-base"
+
+          git worktree add --detach "$RUNNER_TEMP/wt-cand" "$CAND_SHA"
+          (cd "$RUNNER_TEMP/wt-cand" && zig build -Doptimize=ReleaseFast)
+          cp "$RUNNER_TEMP/wt-cand/zig-out/bin/boris" "$RUNNER_TEMP/bin/boris-cand"
+          git worktree remove --force "$RUNNER_TEMP/wt-cand"
+
+      - name: Run interleaved A/B benchmark and strace limiter check
+        env:
+          PAGES: ${{ inputs.pages || '2000' }}
+          RUNS: ${{ inputs.runs || '7' }}
+          WARMUP: ${{ inputs.warmup || '1' }}
+          JOBS: ${{ inputs.jobs || '1,4' }}
+          PROFILE: ${{ inputs.profile || 'parent' }}
+          TOPOLOGIES: ${{ inputs.topologies || 'flat,nested' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/benchmark-ab.py \
+            --base-bin "$RUNNER_TEMP/bin/boris-base" \
+            --cand-bin "$RUNNER_TEMP/bin/boris-cand" \
+            --base-ref "${{ steps.build.outputs.base_sha }}" \
+            --cand-ref "${{ steps.build.outputs.cand_sha }}" \
+            --out "$RUNNER_TEMP/benchmark-ab" \
+            --pages "$PAGES" \
+            --runs "$RUNS" \
+            --warmup "$WARMUP" \
+            --jobs "$JOBS" \
+            --profile "$PROFILE" \
+            --topologies "$TOPOLOGIES" \
+            --strace
+          cat "$RUNNER_TEMP/benchmark-ab/ab-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Official boris-benchmark harness validation on Linux
+        run: |
+          set -euo pipefail
+          zig build --build-file tools/benchmark/build.zig -Doptimize=ReleaseFast
+          ./tools/benchmark/zig-out/bin/boris-benchmark \
+            --out .zig-cache/benchmark-linux-harness \
+            --pages 50 --runs 10 --warmup 1 --profile parent
+          cp .zig-cache/benchmark-linux-harness/report.json "$RUNNER_TEMP/benchmark-ab/harness-50p-report.json"
+          rm -rf .zig-cache/benchmark-linux-harness
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-ab-linux
+          path: ${{ runner.temp }}/benchmark-ab

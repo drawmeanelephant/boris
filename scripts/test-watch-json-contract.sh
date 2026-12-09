@@ -408,4 +408,96 @@ fi
 [[ ! -s "$VOUT2" ]] || fail "validate failure stdout is not empty: $(head -1 "$VOUT2")"
 pass "validate declaration failure: pure NDJSON, exit 2"
 
+# ---------------------------------------------------------------------------
+# Phase 5: dependency-expanded pages whose rendered bytes match live output
+# skip staging and must NOT inflate `pages_written` in `build-succeeded` or
+# log `wrote` in non-quiet CLI output (#1211).
+# ---------------------------------------------------------------------------
+note "phase 5: unchanged dependency-expanded pages do not inflate pages_written"
+RDIR="$OUT/reuse-repro"
+mkdir -p "$RDIR/content"
+cat > "$RDIR/content/index.md" <<'MD'
+---
+title: Home
+---
+
+# Home
+
+Version one.
+MD
+cat > "$RDIR/content/child.md" <<'MD'
+---
+title: Child
+parent: index
+---
+
+# Child
+
+See [[index]].
+MD
+
+RERR="$RDIR/watch-stderr.log"
+ROUT="$RDIR/watch-stdout.log"
+"$BORIS" watch --watch-json \
+    --input "$RDIR/content" \
+    --theme "$OUT/theme" \
+    --html-dir "$RDIR/site" \
+    >"$ROUT" 2>"$RERR" &
+WATCH_PID=$!
+
+wait_for "$RERR" '"event":"watcher-started"' "$WATCH_PID"
+expect_shape '^\{"event":"build-succeeded","phase":"initial","mode":"html","targets":\["default"\],"pages_written":2,"duration_ms":[0-9]+\}$' "$RERR"
+
+cat > "$RDIR/content/index.md.tmp" <<'MD'
+---
+title: Home
+---
+
+# Home
+
+Version two body-only edit.
+MD
+mv "$RDIR/content/index.md.tmp" "$RDIR/content/index.md"
+wait_for "$RERR" '"event":"build-succeeded","phase":"rebuild"' "$WATCH_PID"
+expect_shape '^\{"event":"build-succeeded","phase":"rebuild","mode":"html","targets":\["default"\],"changed":\["index\.md"\],"pages_written":1,"duration_ms":[0-9]+\}$' "$RERR"
+pass "watch-json build-succeeded reports pages_written:1 when child is reused unchanged"
+
+kill -TERM "$WATCH_PID"
+RC5=0
+wait "$WATCH_PID" || RC5=$?
+WATCH_PID=""
+if [[ "$WINDOWS_SHELL" == yes ]]; then
+    [[ "$RC5" == "143" ]] || fail "phase 5 watch exited $RC5 on SIGTERM (expected 143)"
+else
+    [[ "$RC5" == "0" ]] || fail "phase 5 watch exited $RC5 on SIGTERM (expected 0)"
+fi
+
+# Non-quiet incremental CLI run: verify `wrote` vs `unchanged` and summary count.
+cat > "$RDIR/content/index.md" <<'MD'
+---
+title: Home
+---
+
+# Home
+
+Version three body-only edit.
+MD
+CLI_ERR="$RDIR/cli-stderr.log"
+CLI_OUT="$RDIR/cli-stdout.log"
+"$BORIS" build --incremental --timings \
+    --input "$RDIR/content" \
+    --theme "$OUT/theme" \
+    --html-dir "$RDIR/site" \
+    >"$CLI_OUT" 2>"$CLI_ERR"
+grep -qF "  wrote $RDIR/site/index.html" "$CLI_ERR" || fail "CLI stderr missing wrote line for index.html: $(cat "$CLI_ERR")"
+grep -qF "  unchanged $RDIR/site/child.html" "$CLI_ERR" || fail "CLI stderr missing unchanged line for child.html: $(cat "$CLI_ERR")"
+if grep -qF "  wrote $RDIR/site/child.html" "$CLI_ERR"; then
+    fail "CLI stderr printed wrote for unchanged child.html: $(cat "$CLI_ERR")"
+fi
+grep -qF "ok: wrote HTML for 1 target(s):" "$CLI_ERR" || fail "CLI summary did not report build ok: $(cat "$CLI_ERR")"
+grep -q '"dirty_pages": 2' "$CLI_OUT" || fail "expected dirty_pages: 2 in timings: $(cat "$CLI_OUT")"
+grep -q '"staged_page_writes": 1' "$CLI_OUT" || fail "expected staged_page_writes: 1 in timings: $(cat "$CLI_OUT")"
+grep -q '"unchanged_page_reuses": 1' "$CLI_OUT" || fail "expected unchanged_page_reuses: 1 in timings: $(cat "$CLI_OUT")"
+pass "non-quiet CLI prints unchanged for reused page and reports 1 page(s) written"
+
 echo "watch-json-contract: all assertions passed"

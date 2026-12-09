@@ -50,17 +50,19 @@ artifacts intact. `--runs` requires at least ten; `--warmup` requires at least
 one.
 
 Read `report.json` (schema version 2) for the environment, binary hash, corpus
-hashes per profile, raw samples (including all 15 `--timings` phase durations,
-`timings_total_ms`, all 10 `--timings` counters, and deterministic
-`rendered_html_bytes`), and median/minimum/maximum summaries. Warmup
-samples remain in the report but are excluded from summaries. RSS and byte
-counters are in bytes; all times are in milliseconds. `environment.json` records
-the environment before compilation. Watch logs live under each corpus's ignored
-`.boris-cache/` directory, and rebuild events naming other inputs abort the run.
-Logs, `--timings` JSON captures, `gate-result.json` (when gated), and generated
-content remain in the output directory. An `INCOMPLETE` marker means the run
-failed or was interrupted: do not use that directory as a completed benchmark
-(`check` and `update-baseline` refuse directories containing `INCOMPLETE`).
+hashes per profile, raw samples (including all 16 `--timings` phase durations
+(including `stage_commit_ms`), `timings_total_ms`, all 13 `--timings` counters
+(including `staged_page_writes` / `unchanged_page_reuses` / `stage_renames`),
+and deterministic `rendered_html_bytes`), and median/minimum/maximum summaries.
+Warmup samples remain in the report but are excluded from summaries. RSS and
+byte counters are in bytes; all times are in milliseconds. `environment.json`
+records the environment before compilation. Watch logs live under each corpus's
+ignored `.boris-cache/` directory, and rebuild events naming other inputs abort
+the run. Logs, `--timings` JSON captures, `gate-result.json` (when gated), and
+generated content remain in the output directory. An `INCOMPLETE` marker means
+the run failed or was interrupted: do not use that directory as a completed
+benchmark (`check` and `update-baseline` refuse directories containing
+`INCOMPLETE`).
 
 ## Measurement boundaries
 

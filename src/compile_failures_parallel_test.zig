@@ -640,3 +640,129 @@ test "compilePages: parallel Unified constructs stable under jobs (D4)" {
         }
     }
 }
+
+test "failed cold build leaves neither dist nor sibling stage tree behind" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1211-cold-fail", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<main>{{content}}</main>");
+    try writeTreeFile(io, work, "content/index.md", "# Cold Fail\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const stage = try std.fmt.allocPrint(gpa, "{s}.boris-stage", .{dist});
+    defer gpa.free(stage);
+
+    var rec = timings.Recorder.init(io);
+    try std.testing.expectError(
+        error.TestInjectedWriteFailure,
+        compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .quiet = true,
+            .test_fail_publish_at = 0,
+            .timings = &rec,
+        }),
+    );
+
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, dist, .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, stage, .{}));
+    try std.testing.expect(!rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
+    try std.testing.expectEqual(@as(u64, 0), rec.counters[@backingInt(timings.Counter.committed_files)]);
+}
+
+test "mid-commit injected failure preserves prior artifact inventory and restores obsolete sitemap backup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1211-mid-commit-fail", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<main>{{content}}</main>");
+    try writeTreeFile(io, work, "content/alpha.md", "# Alpha v1\n");
+    try writeTreeFile(io, work, "content/zeta.md", "# Zeta v1\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const stage = try std.fmt.allocPrint(gpa, "{s}.boris-stage", .{dist});
+    defer gpa.free(stage);
+    const backup = try std.fmt.allocPrint(gpa, "{s}.boris-sitemap-prev", .{dist});
+    defer gpa.free(backup);
+
+    // 1. Seed successful build with sitemap at `old-map.xml`.
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .sitemap_path = "old-map.xml",
+        .site_url = "https://example.test/docs",
+        .quiet = true,
+    });
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    const prior_inventory = try readAllFile(io, dist_dir, artifact_inventory.output_path, gpa);
+    defer gpa.free(prior_inventory);
+    const prior_sitemap = try readAllFile(io, dist_dir, "old-map.xml", gpa);
+    defer gpa.free(prior_sitemap);
+
+    // 2. Rebuild moving sitemap to `new-map.xml`, failing mid-commit before `zeta.html`.
+    try writeTreeFile(io, work, "content/alpha.md", "# Alpha v2\n");
+    try writeTreeFile(io, work, "content/zeta.md", "# Zeta v2\n");
+    try std.testing.expectError(
+        error.TestInjectedCommitFailure,
+        compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .sitemap_path = "new-map.xml",
+            .site_url = "https://example.test/docs",
+            .quiet = true,
+            .test_fail_commit_publish_path = "zeta.html",
+        }),
+    );
+
+    // Prior artifact inventory stays untouched, prior sitemap is restored, and no stage/backup debris remains.
+    const after_inventory = try readAllFile(io, dist_dir, artifact_inventory.output_path, gpa);
+    defer gpa.free(after_inventory);
+    try std.testing.expectEqualStrings(prior_inventory, after_inventory);
+    const restored_sitemap = try readAllFile(io, dist_dir, "old-map.xml", gpa);
+    defer gpa.free(restored_sitemap);
+    try std.testing.expectEqualStrings(prior_sitemap, restored_sitemap);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, stage, .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, backup, .{}));
+
+    // 3. Subsequent retry without fault converges cleanly to v2 and removes old-map.xml.
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .sitemap_path = "new-map.xml",
+        .site_url = "https://example.test/docs",
+        .quiet = true,
+    });
+    const zeta_v2 = try readAllFile(io, dist_dir, "zeta.html", gpa);
+    defer gpa.free(zeta_v2);
+    try std.testing.expect(std.mem.indexOf(u8, zeta_v2, "Zeta v2") != null);
+    try std.testing.expectError(error.FileNotFound, dist_dir.access(io, "old-map.xml", .{}));
+    try dist_dir.access(io, "new-map.xml", .{});
+}

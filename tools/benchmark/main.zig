@@ -27,6 +27,9 @@ const Sample = struct {
     link_resolutions: ?u64 = null,
     fast_path_hits: ?u64 = null,
     rendered_html_bytes: ?u64 = null,
+    staged_page_writes: ?u64 = null,
+    unchanged_page_reuses: ?u64 = null,
+    stage_renames: ?u64 = null,
     timings_total_ms: ?f64 = null,
     scan_ms: ?f64 = null,
     parse_ms: ?f64 = null,
@@ -39,6 +42,7 @@ const Sample = struct {
     search_ms: ?f64 = null,
     link_audit_ms: ?f64 = null,
     inventory_ms: ?f64 = null,
+    stage_commit_ms: ?f64 = null,
     checks_ms: ?f64 = null,
     claims_ms: ?f64 = null,
     touches_ms: ?f64 = null,
@@ -67,6 +71,7 @@ const TimingsPhases = struct {
     search: ?u64 = null,
     link_audit: ?u64 = null,
     inventory: ?u64 = null,
+    stage_commit: ?u64 = null,
     checks: ?u64 = null,
     claims: ?u64 = null,
     touches: ?u64 = null,
@@ -83,6 +88,9 @@ const TimingsCounters = struct {
     output_reads: u64,
     output_hashes: u64,
     committed_files: u64,
+    staged_page_writes: u64 = 0,
+    unchanged_page_reuses: u64 = 0,
+    stage_renames: u64 = 0,
 };
 const TimingsReport = struct {
     format: []const u8,
@@ -153,6 +161,7 @@ const all_metrics = [_][]const u8{
     "search_ms",
     "link_audit_ms",
     "inventory_ms",
+    "stage_commit_ms",
     "checks_ms",
     "claims_ms",
     "touches_ms",
@@ -168,6 +177,9 @@ const all_metrics = [_][]const u8{
     "output_hashes",
     "committed_files",
     "rendered_html_bytes",
+    "staged_page_writes",
+    "unchanged_page_reuses",
+    "stage_renames",
 };
 const Runner = struct {
     a: std.mem.Allocator,
@@ -329,6 +341,9 @@ const Runner = struct {
             .link_resolutions = counters.link_resolutions,
             .fast_path_hits = counters.fast_path_hits,
             .rendered_html_bytes = rendered_bytes,
+            .staged_page_writes = counters.staged_page_writes,
+            .unchanged_page_reuses = counters.unchanged_page_reuses,
+            .stage_renames = counters.stage_renames,
             .timings_total_ms = msU64(parsed.value.totalNs),
             .scan_ms = optMsU64(phases.scan),
             .parse_ms = optMsU64(phases.parse),
@@ -341,6 +356,7 @@ const Runner = struct {
             .search_ms = optMsU64(phases.search),
             .link_audit_ms = optMsU64(phases.link_audit),
             .inventory_ms = optMsU64(phases.inventory),
+            .stage_commit_ms = optMsU64(phases.stage_commit),
             .checks_ms = optMsU64(phases.checks),
             .claims_ms = optMsU64(phases.claims),
             .touches_ms = optMsU64(phases.touches),
@@ -748,6 +764,7 @@ fn sampleMetric(s: Sample, metric: []const u8) ?f64 {
     if (std.mem.eql(u8, metric, "search_ms")) return s.search_ms;
     if (std.mem.eql(u8, metric, "link_audit_ms")) return s.link_audit_ms;
     if (std.mem.eql(u8, metric, "inventory_ms")) return s.inventory_ms;
+    if (std.mem.eql(u8, metric, "stage_commit_ms")) return s.stage_commit_ms;
     if (std.mem.eql(u8, metric, "checks_ms")) return s.checks_ms;
     if (std.mem.eql(u8, metric, "claims_ms")) return s.claims_ms;
     if (std.mem.eql(u8, metric, "touches_ms")) return s.touches_ms;
@@ -763,6 +780,9 @@ fn sampleMetric(s: Sample, metric: []const u8) ?f64 {
     if (std.mem.eql(u8, metric, "output_hashes")) return optU64(s.output_hashes);
     if (std.mem.eql(u8, metric, "committed_files")) return optU64(s.committed_files);
     if (std.mem.eql(u8, metric, "rendered_html_bytes")) return optU64(s.rendered_html_bytes);
+    if (std.mem.eql(u8, metric, "staged_page_writes")) return optU64(s.staged_page_writes);
+    if (std.mem.eql(u8, metric, "unchanged_page_reuses")) return optU64(s.unchanged_page_reuses);
+    if (std.mem.eql(u8, metric, "stage_renames")) return optU64(s.stage_renames);
     return null;
 }
 fn optU64(v: ?u64) ?f64 {
@@ -1221,12 +1241,16 @@ test "timings verification enforces scenario dirty counts and dependency_expand 
     try std.testing.expectError(error.UnexpectedDirtyPageCount, verifyScenarioTimings("incremental-cascade", 50, leaf_parsed.value));
 
     const cascade_json =
-        \\{"format":"boris-timings","schemaVersion":"1","mode":"html","phases":{"fingerprint":100,"dependency_expand":80,"render":500},"counters":{"page_reads":150,"include_reads":1,"hash_bytes":1000,"link_resolutions":50,"fast_path_hits":49,"dirty_pages":50,"cached_page_skips":0,"output_reads":200,"output_hashes":100,"committed_files":54},"totalNs":1000}
+        \\{"format":"boris-timings","schemaVersion":"1","mode":"html","phases":{"fingerprint":100,"dependency_expand":80,"render":500,"stage_commit":42},"counters":{"page_reads":150,"include_reads":1,"hash_bytes":1000,"link_resolutions":50,"fast_path_hits":49,"dirty_pages":50,"cached_page_skips":0,"output_reads":200,"output_hashes":100,"committed_files":5,"staged_page_writes":1,"unchanged_page_reuses":49,"stage_renames":9},"totalNs":1000}
     ;
     const cascade_parsed = try parseTimings(gpa, cascade_json);
     defer cascade_parsed.deinit();
     try verifyScenarioTimings("incremental-cascade", 50, cascade_parsed.value);
     try verifyScenarioTimings("incremental-include", 50, cascade_parsed.value);
+    try std.testing.expectEqual(@as(?u64, 42), cascade_parsed.value.phases.stage_commit);
+    try std.testing.expectEqual(@as(u64, 1), cascade_parsed.value.counters.staged_page_writes);
+    try std.testing.expectEqual(@as(u64, 49), cascade_parsed.value.counters.unchanged_page_reuses);
+    try std.testing.expectEqual(@as(u64, 9), cascade_parsed.value.counters.stage_renames);
     try std.testing.expectError(error.UnexpectedDirtyPageCount, verifyScenarioTimings("incremental-leaf", 50, cascade_parsed.value));
 
     const missing_expand_json =
