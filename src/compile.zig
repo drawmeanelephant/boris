@@ -221,14 +221,14 @@ pub fn freezeSiteFromPageDb(
 
     // Sync durable graph fields onto PageDb by entity id.
     for (db.itemsMut()) |*p| {
-        if (findNodeById(g.nodes, p.entity_id)) |n| {
-            p.role = switch (n.role) {
-                .trunk => .trunk,
-                .satellite => .satellite,
-            };
-            p.index = n.index;
-            p.parent_index = n.parent_index;
-        }
+        const gi = std.sort.binarySearch(graph_mod.Node, g.nodes, p.entity_id, nodeIdOrder) orelse continue;
+        const n = g.nodes[gi];
+        p.role = switch (n.role) {
+            .trunk => .trunk,
+            .satellite => .satellite,
+        };
+        p.index = n.index;
+        p.parent_index = n.parent_index;
     }
 
     var site_nav_digest: []const u8 = "";
@@ -249,11 +249,8 @@ pub fn freezeSiteFromPageDb(
     };
 }
 
-fn findNodeById(nodes: []const graph_mod.Node, id: []const u8) ?graph_mod.Node {
-    for (nodes) |n| {
-        if (std.mem.eql(u8, n.id, id)) return n;
-    }
-    return null;
+fn nodeIdOrder(id: []const u8, n: graph_mod.Node) std.math.Order {
+    return std.mem.order(u8, id, n.id);
 }
 
 /// Experimental path marker — keep CLI default off this surface.
@@ -5076,6 +5073,192 @@ test "targetFailureLocus: every usage-class error maps off the layout fallback" 
     // The symlink arm blames the target output, not the layout.
     const sym = targetFailureLocus(error.TargetOutputSymlink, plan, options, &buf);
     try std.testing.expectEqualStrings("dist-a", sym.source_path);
+}
+
+test "freeze-sync lookup: binary search matches linear scan over id-sorted frozen nodes" {
+    const gpa = std.testing.allocator;
+    const nodes = try gpa.alloc(graph_mod.Node, 5);
+    defer gpa.free(nodes);
+    nodes[0] = .{ .id = "zeta", .source_path = "zeta.md" };
+    nodes[1] = .{ .id = "alpha", .source_path = "alpha.md" };
+    nodes[2] = .{ .id = "mid", .source_path = "mid.md" };
+    nodes[3] = .{ .id = "gamma", .source_path = "gamma.md" };
+    nodes[4] = .{ .id = "beta", .source_path = "beta.md" };
+
+    const g = try graph_mod.freeze(gpa, nodes, null);
+    defer gpa.free(g.edges);
+
+    for (g.nodes, 0..) |n, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), n.index);
+    }
+
+    for (g.nodes) |n| {
+        const gi = std.sort.binarySearch(graph_mod.Node, g.nodes, n.id, nodeIdOrder) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(n.id, g.nodes[gi].id);
+        var lin: ?usize = null;
+        for (g.nodes, 0..) |m, i| {
+            if (std.mem.eql(u8, m.id, n.id)) {
+                lin = i;
+                break;
+            }
+        }
+        try std.testing.expectEqual(lin, gi);
+    }
+    for ([_][]const u8{ "", "00-before", "missing", "zzzz" }) |absent| {
+        try std.testing.expect(std.sort.binarySearch(graph_mod.Node, g.nodes, absent, nodeIdOrder) == null);
+    }
+    try std.testing.expect(std.sort.binarySearch(graph_mod.Node, &.{}, @as([]const u8, "alpha"), nodeIdOrder) == null);
+}
+
+test "freezeSiteFromPageDb syncs role, index, and parent_index across unsorted PageDb" {
+    const gpa = std.testing.allocator;
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    var db = PageDb.init(gpa, retain_arena.allocator());
+    defer db.deinit();
+
+    try db.append(.{
+        .entity_id = "beta",
+        .id_explicit = true,
+        .source_path = "01-beta.md",
+        .output_path = "beta.html",
+        .parent = "zeta",
+    });
+    try db.append(.{
+        .entity_id = "mid",
+        .source_path = "02-mid.md",
+        .output_path = "mid.html",
+        .parent = "gamma",
+    });
+    try db.append(.{
+        .entity_id = "zeta",
+        .id_explicit = true,
+        .source_path = "03-root-z.md",
+        .output_path = "zeta.html",
+        .parent = null,
+    });
+    try db.append(.{
+        .entity_id = "gamma",
+        .source_path = "04-gamma.md",
+        .output_path = "gamma.html",
+        .parent = "alpha",
+    });
+    try db.append(.{
+        .entity_id = "alpha",
+        .id_explicit = true,
+        .source_path = "05-root-a.md",
+        .output_path = "alpha.html",
+        .parent = null,
+    });
+
+    var site = try freezeSiteFromPageDb(gpa, &db, true, true, null, null);
+    defer site.deinit();
+
+    const pages = db.items();
+    try std.testing.expectEqual(@as(usize, 5), pages.len);
+    try std.testing.expectEqualStrings("beta", pages[0].entity_id);
+    try std.testing.expectEqual(page_mod.Role.satellite, pages[0].role);
+    try std.testing.expectEqual(@as(u32, 1), pages[0].index);
+    try std.testing.expectEqual(@as(?u32, 4), pages[0].parent_index);
+
+    try std.testing.expectEqualStrings("mid", pages[1].entity_id);
+    try std.testing.expectEqual(page_mod.Role.satellite, pages[1].role);
+    try std.testing.expectEqual(@as(u32, 3), pages[1].index);
+    try std.testing.expectEqual(@as(?u32, 2), pages[1].parent_index);
+
+    try std.testing.expectEqualStrings("zeta", pages[2].entity_id);
+    try std.testing.expectEqual(page_mod.Role.trunk, pages[2].role);
+    try std.testing.expectEqual(@as(u32, 4), pages[2].index);
+    try std.testing.expectEqual(@as(?u32, null), pages[2].parent_index);
+
+    try std.testing.expectEqualStrings("gamma", pages[3].entity_id);
+    try std.testing.expectEqual(page_mod.Role.satellite, pages[3].role);
+    try std.testing.expectEqual(@as(u32, 2), pages[3].index);
+    try std.testing.expectEqual(@as(?u32, 0), pages[3].parent_index);
+
+    try std.testing.expectEqualStrings("alpha", pages[4].entity_id);
+    try std.testing.expectEqual(page_mod.Role.trunk, pages[4].role);
+    try std.testing.expectEqual(@as(u32, 0), pages[4].index);
+    try std.testing.expectEqual(@as(?u32, null), pages[4].parent_index);
+
+    for (pages) |p| {
+        const n = site.nodes[p.index];
+        try std.testing.expectEqualStrings(p.entity_id, n.id);
+        try std.testing.expectEqual(p.index, n.index);
+        try std.testing.expectEqual(p.parent_index, n.parent_index);
+        try std.testing.expectEqual(
+            switch (n.role) {
+                .trunk => page_mod.Role.trunk,
+                .satellite => page_mod.Role.satellite,
+            },
+            p.role,
+        );
+    }
+    try std.testing.expect(site.site_nav_digest.len > 0);
+}
+
+test "freezeSiteFromPageDb rejects duplicate and case-colliding ids without mutating PageDb" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    {
+        var retain_arena = std.heap.ArenaAllocator.init(gpa);
+        defer retain_arena.deinit();
+        var db = PageDb.init(gpa, retain_arena.allocator());
+        defer db.deinit();
+        try db.append(.{
+            .entity_id = "dup",
+            .source_path = "a.md",
+            .output_path = "dup.html",
+            .index = 77,
+        });
+        try db.append(.{
+            .entity_id = "dup",
+            .source_path = "b.md",
+            .output_path = "dup.html",
+            .index = 88,
+        });
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(
+            error.GraphValidationFailed,
+            freezeSiteFromPageDb(gpa, &db, true, false, null, &collector),
+        );
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        try std.testing.expectEqual(diag.Code.EDUPLICATEID, collector.list.items[0].code);
+        try std.testing.expectEqualStrings("b.md", collector.list.items[0].source_path);
+        try std.testing.expectEqual(@as(u32, 77), db.items()[0].index);
+        try std.testing.expectEqual(@as(u32, 88), db.items()[1].index);
+    }
+
+    {
+        var retain_arena = std.heap.ArenaAllocator.init(gpa);
+        defer retain_arena.deinit();
+        var db = PageDb.init(gpa, retain_arena.allocator());
+        defer db.deinit();
+        try db.append(.{
+            .entity_id = "guides/intro",
+            .source_path = "a.md",
+            .output_path = "guides/intro.html",
+        });
+        try db.append(.{
+            .entity_id = "GUIDES/INTRO",
+            .source_path = "b.md",
+            .output_path = "GUIDES/INTRO.html",
+        });
+
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        try std.testing.expectError(
+            error.GraphValidationFailed,
+            freezeSiteFromPageDb(gpa, &db, true, false, null, &collector),
+        );
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        try std.testing.expectEqual(diag.Code.EINVALIDPATH, collector.list.items[0].code);
+        try std.testing.expectEqualStrings("b.md", collector.list.items[0].source_path);
+    }
 }
 
 test {
