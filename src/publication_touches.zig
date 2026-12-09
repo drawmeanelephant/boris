@@ -86,6 +86,8 @@ pub const Options = struct {
     /// point; the already-opened handles must be unaffected.
     after_open: ?*const fn (?*anyopaque) void = null,
     after_open_context: ?*anyopaque = null,
+    output_reads_counter: ?*u64 = null,
+    output_hashes_counter: ?*u64 = null,
 };
 
 pub const Error = std.mem.Allocator.Error || error{
@@ -3272,14 +3274,18 @@ pub fn writeAfterClaims(
     defer report_arena.deinit();
     const report_gpa = report_arena.allocator();
 
+    const evidence_hooks: evidence_mod.CounterHooks = .{
+        .output_reads = options.output_reads_counter,
+        .output_hashes = options.output_hashes_counter,
+    };
     var artifacts_input: EvidenceInput = .{};
-    try artifacts_input.open(io, root, artifact_inventory.output_path, error.InvalidArtifactsReport);
+    try artifacts_input.openCounted(io, root, artifact_inventory.output_path, error.InvalidArtifactsReport, evidence_hooks);
     defer artifacts_input.close(io);
     var checks_input: EvidenceInput = .{};
-    try checks_input.open(io, root, publication_checks.output_path, error.InvalidChecksReport);
+    try checks_input.openCounted(io, root, publication_checks.output_path, error.InvalidChecksReport, evidence_hooks);
     defer checks_input.close(io);
     var claims_input: EvidenceInput = .{};
-    try claims_input.open(io, root, publication_claims.output_path, error.InvalidClaimsReport);
+    try claims_input.openCounted(io, root, publication_claims.output_path, error.InvalidClaimsReport, evidence_hooks);
     defer claims_input.close(io);
     if (options.after_open) |hook| hook(options.after_open_context);
 

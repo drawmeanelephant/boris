@@ -498,6 +498,18 @@ pub fn writeOverlay(
     page_paths: []const []const u8,
     require_root_marker: bool,
 ) !void {
+    return writeOverlayCounted(io, allocator, staged_dir, live_dir, page_paths, require_root_marker, null);
+}
+
+pub fn writeOverlayCounted(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    staged_dir: std.Io.Dir,
+    live_dir: std.Io.Dir,
+    page_paths: []const []const u8,
+    require_root_marker: bool,
+    output_reads_counter: ?*u64,
+) !void {
     const paths = try allocator.alloc([]const u8, page_paths.len);
     defer allocator.free(paths);
     @memcpy(paths, page_paths);
@@ -514,6 +526,7 @@ pub fn writeOverlay(
     }
     for (paths) |path| {
         const html = try readOverlayFile(io, staged_dir, live_dir, path, allocator);
+        if (output_reads_counter) |c| c.* += 1;
         defer allocator.free(html);
         const document = try indexHtml(allocator, path, html, require_root_marker);
         try documents.append(allocator, document);

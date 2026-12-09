@@ -129,6 +129,9 @@ pub const Options = struct {
     /// When set, counts common references resolved in caller-owned scratch
     /// storage. Never used for decisions.
     fast_path_counter: ?*u64 = null,
+    /// When set, counts each rendered output HTML file read from the
+    /// staged/live overlay during link auditing. Never used for decisions.
+    output_reads_counter: ?*u64 = null,
     /// Opt out of failing the build on a local Markdown destination the
     /// pre-render rewriter deliberately left literal.
     ///
@@ -689,6 +692,7 @@ pub fn audit(
             },
             else => return err,
         };
+        if (opts.output_reads_counter) |c| c.* += 1;
         defer gpa.free(html);
         try auditDocumentWithOptions(gpa, &intended, path, html, audit_opts, findings);
     }

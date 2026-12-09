@@ -2262,8 +2262,9 @@ fn readPriorSitemapOwnership(
     io: Io,
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
+    output_reads_counter: ?*u64,
 ) !PriorSitemapOwnership {
-    return compile_cache.readPriorSitemapOwnership(io, gpa, dist_dir);
+    return compile_cache.readPriorSitemapOwnershipCounted(io, gpa, dist_dir, output_reads_counter);
 }
 
 fn stageSitemapOwnership(
@@ -3337,10 +3338,12 @@ fn loadIncrementalCacheState(
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
     incremental: bool,
+    output_reads_counter: ?*u64,
 ) IncrementalCacheState {
     var state: IncrementalCacheState = .{};
     if (!incremental) return state;
     if (readFileAlloc(io, dist_dir, ".boris-cache/manifest.json", gpa)) |bytes| {
+        if (output_reads_counter) |c| c.* += 1;
         state.manifest_bytes = bytes;
         if (std.json.parseFromSlice(ParsedCacheManifest, gpa, bytes, .{ .ignore_unknown_fields = true })) |pm| {
             // Reject pre-P3.3 or foreign manifests so fingerprints cannot be misread.
@@ -3352,6 +3355,7 @@ fn loadIncrementalCacheState(
         } else |_| {}
     } else |_| {}
     if (readFileAlloc(io, dist_dir, ".boris-cache/heading-harvest.json", gpa)) |bytes| {
+        if (output_reads_counter) |c| c.* += 1;
         state.heading_harvest_bytes = bytes;
         if (std.json.parseFromSlice(ParsedHeadingHarvest, gpa, bytes, .{ .ignore_unknown_fields = true })) |ph| {
             if (std.mem.eql(u8, ph.value.format, HEADING_HARVEST_FORMAT)) {
@@ -3377,7 +3381,17 @@ fn publishEvidenceReports(
     // `--refresh-evidence` always derives; any mismatch falls back to the
     // full chain, so reuse is an optimization and never an authority.
     if (!options.refresh_evidence and
-        publication_evidence_state.reuseValid(io, dist_dir, gpa, options.target_name, pipeline.compiler_id))
+        publication_evidence_state.reuseValidCounted(
+            io,
+            dist_dir,
+            gpa,
+            options.target_name,
+            pipeline.compiler_id,
+            if (options.timings) |t| .{
+                .output_reads = t.counterPtr(.output_reads),
+                .output_hashes = t.counterPtr(.output_hashes),
+            } else .{},
+        ))
     {
         if (options.timings) |t| {
             t.start(.checks);
@@ -3402,6 +3416,8 @@ fn publishEvidenceReports(
         .test_fail_execution = options.test_fail_publication_checks,
         .test_fail_write = options.test_fail_publication_checks_write,
         .outcomes_out = &check_outcomes,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         // Prose suppression is active under --watch-json and in unit-test
         // binaries (#768): the same failure still fails the compile and
@@ -3439,6 +3455,8 @@ fn publishEvidenceReports(
     publication_claims.writeAfterChecks(io, gpa, dist_dir, options.target_name, .{
         .test_fail_execution = options.test_fail_publication_claims,
         .test_fail_write = options.test_fail_publication_claims_write,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         if (options.publication_claims_failure_writer) |writer| {
             writePublicationClaimsFailure(writer, options.target_name, err) catch {};
@@ -3460,6 +3478,8 @@ fn publishEvidenceReports(
     publication_touches.writeAfterClaims(io, gpa, dist_dir, options.target_name, .{
         .test_fail_execution = options.test_fail_publication_touches,
         .test_fail_write = options.test_fail_publication_touches_write,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         if (options.publication_touches_failure_writer) |writer| {
             writePublicationTouchesFailure(writer, options.target_name, err) catch {};
@@ -3490,6 +3510,8 @@ fn publishEvidenceReports(
         .test_fail_install_json = options.test_fail_proof_pack_install_json,
         .test_fail_restore_html = options.test_fail_proof_pack_restore_html,
         .test_fail_restore_json = options.test_fail_proof_pack_restore_json,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         if (options.publication_proof_pack_failure_writer) |writer| {
             writePublicationProofPackFailure(writer, options.target_name, err) catch {};
@@ -3506,7 +3528,17 @@ fn publishEvidenceReports(
     // chain above. Incremental-only, mirroring the .boris-cache write rule;
     // best-effort — no state simply means the next build re-derives.
     if (options.incremental) {
-        publication_evidence_state.record(io, dist_dir, gpa, options.target_name, pipeline.compiler_id);
+        publication_evidence_state.recordCounted(
+            io,
+            dist_dir,
+            gpa,
+            options.target_name,
+            pipeline.compiler_id,
+            if (options.timings) |t| .{
+                .output_reads = t.counterPtr(.output_reads),
+                .output_hashes = t.counterPtr(.output_hashes),
+            } else .{},
+        );
     }
 }
 
@@ -3736,7 +3768,9 @@ fn pageOutputIsFresh(
             digest_checked = true;
             if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
                 defer gpa.free(out_bytes);
+                if (options.timings) |t| t.bump(.output_reads, 1);
                 output_digest = cache.hexDigest(cache.hashBytes(out_bytes));
+                if (options.timings) |t| t.bump(.output_hashes, 1);
             } else |_| {}
         }
 
@@ -3885,6 +3919,8 @@ fn computeFingerprintsAndDirty(
     // dependency story expands those seeds to parent/reference dependents.
     // This happens before workers and mutates only coordinator-owned state.
     if (options.incremental) {
+        if (options.timings) |t| t.start(.dependency_expand);
+        defer if (options.timings) |t| t.stop(.dependency_expand);
         try expandDirtySet(gpa, is_dirty, db.items(), site.nodes, &shared.dep_index);
     }
 
@@ -4133,8 +4169,10 @@ fn writeIncrementalCaches(
         else |_| if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |b| b else |_| null;
         if (maybe_bytes) |bytes| {
             defer gpa.free(bytes);
+            if (options.timings) |t| t.bump(.output_reads, 1);
             out_size = bytes.len;
             const dig_hex = cache.hexDigest(cache.hashBytes(bytes));
+            if (options.timings) |t| t.bump(.output_hashes, 1);
             output_digests[page_idx] = try gpa.dupe(u8, &dig_hex);
             out_digest = output_digests[page_idx];
         }
@@ -4221,7 +4259,15 @@ fn writeSearchSitemapAndStandardSite(
         search_page_paths.appendAssumeCapacity(page.output_path);
     }
     if (options.timings) |t| t.start(.search);
-    try search_index.writeOverlay(io, gpa, stage_dir, dist_dir, search_page_paths.items, false);
+    try search_index.writeOverlayCounted(
+        io,
+        gpa,
+        stage_dir,
+        dist_dir,
+        search_page_paths.items,
+        false,
+        if (options.timings) |t| t.counterPtr(.output_reads) else null,
+    );
     if (options.timings) |t| t.stop(.search);
 
     var sitemap_page_paths: std.ArrayList([]const u8) = .empty;
@@ -4250,7 +4296,12 @@ fn writeSearchSitemapAndStandardSite(
     errdefer if (wke) |*w| w.deinit(gpa);
     var prior_emitted = false;
     if (options.standard_site_verification) |ctx| {
-        prior_emitted = (try standard_site_emit.readPriorOwnership(io, gpa, dist_dir)).emitted;
+        prior_emitted = (try standard_site_emit.readPriorOwnershipCounted(
+            io,
+            gpa,
+            dist_dir,
+            if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        )).emitted;
         wke = try standard_site_emit.writeWellKnownOverlay(io, gpa, stage_dir, ctx.surfaces);
         try standard_site_emit.stageOwnership(io, stage_dir, ctx.surfaces.well_known.emittable);
     }
@@ -4288,6 +4339,7 @@ fn auditOutputLinks(
     if (options.timings) |t| {
         link_audit_opts.resolution_counter = t.counterPtr(.link_resolutions);
         link_audit_opts.fast_path_counter = t.counterPtr(.fast_path_hits);
+        link_audit_opts.output_reads_counter = t.counterPtr(.output_reads);
     }
     if (options.timings) |t| t.start(.link_audit);
     try link_audit.audit(io, gpa, stage_dir, dist_dir, live_page_paths, audit_assets.items, link_audit_opts, &findings);
@@ -4378,13 +4430,17 @@ fn writeInventoryOverlay(
     }
     if (options.test_fail_before_inventory_write) return error.TestInjectedInventoryWriteFailure;
     if (options.timings) |t| t.start(.inventory);
-    try artifact_inventory.writeOverlay(
+    try artifact_inventory.writeOverlayCounted(
         io,
         gpa,
         stage_dir,
         dist_dir,
         options.target_name,
         inventory_specs.items,
+        if (options.timings) |t| .{
+            .output_reads = t.counterPtr(.output_reads),
+            .output_hashes = t.counterPtr(.output_hashes),
+        } else .{},
     );
     if (options.timings) |t| t.stop(.inventory);
 }
@@ -4398,6 +4454,7 @@ fn commitStagedTree(
     prior_sitemap_path: ?[]const u8,
     sitemap_path: ?[]const u8,
     dist_dir_rel: []const u8,
+    recorder: ?*timings.Recorder,
 ) !void {
     // Move an obsolete compiler-owned sitemap aside immediately before commit.
     // A failed commit restores it; a successful commit removes the backup with
@@ -4427,7 +4484,14 @@ fn commitStagedTree(
 
     // Search, sitemap, and ownership metadata are members of the same staged
     // target commit as HTML.
-    publishStageTree(io, gpa, stage_dir, dist_dir, artifact_inventory.output_path) catch |err| {
+    compile_stage.publishStageTreeCounted(
+        io,
+        gpa,
+        stage_dir,
+        dist_dir,
+        artifact_inventory.output_path,
+        if (recorder) |t| t.counterPtr(.committed_files) else null,
+    ) catch |err| {
         if (sitemap_backed_up) {
             try cwd.rename(sitemap_backup_rel, dist_dir, prior_sitemap_path.?, io);
         }
@@ -4738,7 +4802,8 @@ fn compilePagesInner(
     var dist_dir = try cwd.openDir(io, options.dist_dir, .{ .iterate = true });
     defer dist_dir.close(io);
 
-    var prior_sitemap = try readPriorSitemapOwnership(io, gpa, dist_dir);
+    const output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null;
+    var prior_sitemap = try readPriorSitemapOwnership(io, gpa, dist_dir, output_reads_counter);
     defer prior_sitemap.deinit(gpa);
 
     // Best-effort: remove orphan createFileAtomic temps left by interrupted runs.
@@ -4762,7 +4827,7 @@ fn compilePagesInner(
         try static_files.copyToStage(io, cwd, stage_dir, options.static_dir.?, static_entries);
     }
 
-    var cache_state = loadIncrementalCacheState(io, gpa, dist_dir, options.incremental);
+    var cache_state = loadIncrementalCacheState(io, gpa, dist_dir, options.incremental, output_reads_counter);
     defer cache_state.deinit(gpa);
 
     // Precreate output directories under staging
@@ -4823,6 +4888,16 @@ fn compilePagesInner(
         );
     }
 
+    if (options.timings) |t| {
+        var dirty_count: u64 = 0;
+        var cached_count: u64 = 0;
+        for (is_dirty) |dirty| {
+            if (dirty) dirty_count += 1 else cached_count += 1;
+        }
+        t.bump(.dirty_pages, dirty_count);
+        t.bump(.cached_page_skips, cached_count);
+    }
+
     const stats = try renderPages(
         io,
         gpa,
@@ -4861,12 +4936,12 @@ fn compilePagesInner(
     // Prior static-file ownership is read from the committed inventory before
     // the swap so stale passthrough files can be scrubbed after a successful
     // commit (#804). An unreadable inventory declares no static ownership.
-    const prior_static_paths = try static_files.readPriorStaticPaths(io, gpa, dist_dir, options.target_name);
+    const prior_static_paths = try static_files.readPriorStaticPathsCounted(io, gpa, dist_dir, options.target_name, output_reads_counter);
     defer static_files.freePriorStaticPaths(gpa, prior_static_paths);
-    const prior_feed_paths = try static_files.readPriorKindPaths(io, gpa, dist_dir, options.target_name, .rss);
+    const prior_feed_paths = try static_files.readPriorKindPathsCounted(io, gpa, dist_dir, options.target_name, .rss, output_reads_counter);
     defer static_files.freePriorStaticPaths(gpa, prior_feed_paths);
 
-    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir);
+    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir, options.timings);
     for (prior_feed_paths) |path| {
         // Do not remove a route that another current producer now owns.
         if (options.feed) |feed| if (std.mem.eql(u8, path, feed.path)) continue;

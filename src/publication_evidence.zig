@@ -12,6 +12,11 @@ pub fn bindingEqual(a: FileBinding, b: FileBinding) bool {
     return a.bytes == b.bytes and std.mem.eql(u8, &a.sha256, &b.sha256);
 }
 
+pub const CounterHooks = struct {
+    output_reads: ?*u64 = null,
+    output_hashes: ?*u64 = null,
+};
+
 pub fn EvidenceInput(comptime E: type) type {
     return struct {
         file: Io.File = undefined,
@@ -21,6 +26,7 @@ pub fn EvidenceInput(comptime E: type) type {
         digest: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
         count: usize = 0,
         ended: bool = false,
+        hooks: CounterHooks = .{},
 
         /// Committed evidence reports are metadata-scale JSON inventories,
         /// never payload-sized; a larger file is a malformed report, not a
@@ -32,7 +38,18 @@ pub fn EvidenceInput(comptime E: type) type {
         const Self = @This();
 
         pub fn open(self: *Self, io: Io, root: Io.Dir, path: []const u8, missing_error: E) E!void {
-            self.* = .{};
+            return self.openCounted(io, root, path, missing_error, .{});
+        }
+
+        pub fn openCounted(
+            self: *Self,
+            io: Io,
+            root: Io.Dir,
+            path: []const u8,
+            missing_error: E,
+            hooks: CounterHooks,
+        ) E!void {
+            self.* = .{ .hooks = hooks };
             self.file = publication_checks.openFileNoFollow(io, root, path) catch
                 return missing_error;
             self.file_reader = self.file.reader(io, &.{});
@@ -77,6 +94,8 @@ pub fn EvidenceInput(comptime E: type) type {
             std.debug.assert(self.ended and self.reader.bufferedLen() == 0);
             var digest: [32]u8 = undefined;
             self.digest.final(&digest);
+            if (self.hooks.output_reads) |c| c.* += 1;
+            if (self.hooks.output_hashes) |c| c.* += 1;
             return .{ .bytes = self.count, .sha256 = cache.hexDigest(digest) };
         }
     };
@@ -142,4 +161,45 @@ test "evidence reader propagates an input failure rather than manufacturing EOF"
     var json = std.json.Reader.init(std.testing.allocator, input.parseReader());
     defer json.deinit();
     try std.testing.expectError(error.ReadFailed, std.json.parseFromTokenSource(std.json.Value, std.testing.allocator, &json, .{}));
+}
+
+test "evidence reader counts completed reads and hashes once and ignores failures" {
+    const io = std.testing.io;
+    const Input = EvidenceInput(error{InvalidArtifactsReport});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "report.json", .data = "{\"ok\":true}\n" });
+
+    var reads: u64 = 0;
+    var hashes: u64 = 0;
+    const hooks: CounterHooks = .{ .output_reads = &reads, .output_hashes = &hashes };
+
+    var missing: Input = .{};
+    try std.testing.expectError(
+        error.InvalidArtifactsReport,
+        missing.openCounted(io, tmp.dir, "absent.json", error.InvalidArtifactsReport, hooks),
+    );
+    try std.testing.expectEqual(@as(u64, 0), reads);
+    try std.testing.expectEqual(@as(u64, 0), hashes);
+
+    var failed: Input = .{};
+    try failed.openCounted(io, tmp.dir, "report.json", error.InvalidArtifactsReport, hooks);
+    defer failed.close(io);
+    failed.file_reader.interface = .failing;
+    var fail_json = std.json.Reader.init(std.testing.allocator, failed.parseReader());
+    defer fail_json.deinit();
+    try std.testing.expectError(error.ReadFailed, std.json.parseFromTokenSource(std.json.Value, std.testing.allocator, &fail_json, .{}));
+    try std.testing.expectEqual(@as(u64, 0), reads);
+    try std.testing.expectEqual(@as(u64, 0), hashes);
+
+    var input: Input = .{};
+    try input.openCounted(io, tmp.dir, "report.json", error.InvalidArtifactsReport, hooks);
+    defer input.close(io);
+    var json = std.json.Reader.init(std.testing.allocator, input.parseReader());
+    defer json.deinit();
+    var parsed = try std.json.parseFromTokenSource(std.json.Value, std.testing.allocator, &json, .{});
+    defer parsed.deinit();
+    _ = input.finish();
+    try std.testing.expectEqual(@as(u64, 1), reads);
+    try std.testing.expectEqual(@as(u64, 1), hashes);
 }

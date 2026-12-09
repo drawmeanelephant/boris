@@ -292,10 +292,20 @@ pub fn readPriorSitemapOwnership(
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
 ) !PriorSitemapOwnership {
+    return readPriorSitemapOwnershipCounted(io, gpa, dist_dir, null);
+}
+
+pub fn readPriorSitemapOwnershipCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    output_reads_counter: ?*u64,
+) !PriorSitemapOwnership {
     const bytes = readFileAlloc(io, dist_dir, sitemap_ownership_path, gpa) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
+    if (output_reads_counter) |c| c.* += 1;
     defer gpa.free(bytes);
     if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.SitemapOwnershipCorrupt;
     const value = std.mem.trimEnd(u8, bytes, "\r\n");

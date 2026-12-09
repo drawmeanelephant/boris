@@ -75,6 +75,8 @@ pub const Options = struct {
     /// the already-opened handles must remain authoritative.
     after_open: ?*const fn (?*anyopaque) void = null,
     after_open_context: ?*anyopaque = null,
+    output_reads_counter: ?*u64 = null,
+    output_hashes_counter: ?*u64 = null,
 };
 
 pub const Error = std.mem.Allocator.Error || error{
@@ -584,6 +586,7 @@ fn renderPairAndInstall(
     };
     var json_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(json_bytes, &json_digest, .{});
+    if (options.output_hashes_counter) |c| c.* += 1;
     const json_sha256 = cache.hexDigest(json_digest);
     const html_bytes = renderHtml(gpa, model, json_sha256) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -606,6 +609,7 @@ fn renderPairAndInstall(
         .test_fail_restore_json = options.test_fail_restore_json,
         .test_fail_remove_html = options.test_fail_remove_html,
         .test_fail_remove_json = options.test_fail_remove_json,
+        .output_reads_counter = options.output_reads_counter,
     };
     try proof_txn.installPair(io, root, json_bytes, published_html, txn_options);
 }
@@ -701,18 +705,22 @@ pub fn writeAfterTouches(
     defer arena.deinit();
     const arena_gpa = arena.allocator();
 
+    const evidence_hooks: evidence_mod.CounterHooks = .{
+        .output_reads = options.output_reads_counter,
+        .output_hashes = options.output_hashes_counter,
+    };
     // Open all four evidence files before reading any of them.
     var artifacts_input: EvidenceInput = .{};
-    try artifacts_input.open(io, root, artifact_inventory.output_path, error.InvalidArtifactsReport);
+    try artifacts_input.openCounted(io, root, artifact_inventory.output_path, error.InvalidArtifactsReport, evidence_hooks);
     defer artifacts_input.close(io);
     var checks_input: EvidenceInput = .{};
-    try checks_input.open(io, root, publication_checks.output_path, error.InvalidChecksReport);
+    try checks_input.openCounted(io, root, publication_checks.output_path, error.InvalidChecksReport, evidence_hooks);
     defer checks_input.close(io);
     var claims_input: EvidenceInput = .{};
-    try claims_input.open(io, root, publication_claims.output_path, error.InvalidClaimsReport);
+    try claims_input.openCounted(io, root, publication_claims.output_path, error.InvalidClaimsReport, evidence_hooks);
     defer claims_input.close(io);
     var touches_input: EvidenceInput = .{};
-    try touches_input.open(io, root, publication_touches.output_path, error.InvalidTouchesReport);
+    try touches_input.openCounted(io, root, publication_touches.output_path, error.InvalidTouchesReport, evidence_hooks);
     defer touches_input.close(io);
     if (options.after_open) |hook| hook(options.after_open_context);
 

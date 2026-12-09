@@ -185,7 +185,17 @@ pub fn readPriorStaticPaths(
     dist_dir: Io.Dir,
     target_name: []const u8,
 ) ![][]const u8 {
-    return readPriorKindPaths(io, gpa, dist_dir, target_name, .static_file);
+    return readPriorKindPathsCounted(io, gpa, dist_dir, target_name, .static_file, null);
+}
+
+pub fn readPriorStaticPathsCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    target_name: []const u8,
+    output_reads_counter: ?*u64,
+) ![][]const u8 {
+    return readPriorKindPathsCounted(io, gpa, dist_dir, target_name, .static_file, output_reads_counter);
 }
 
 pub fn readPriorKindPaths(
@@ -195,8 +205,20 @@ pub fn readPriorKindPaths(
     target_name: []const u8,
     kind: artifact_inventory.Kind,
 ) ![][]const u8 {
+    return readPriorKindPathsCounted(io, gpa, dist_dir, target_name, kind, null);
+}
+
+pub fn readPriorKindPathsCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    target_name: []const u8,
+    kind: artifact_inventory.Kind,
+    output_reads_counter: ?*u64,
+) ![][]const u8 {
     const bytes = dist_dir.readFileAlloc(io, artifact_inventory.output_path, gpa, .unlimited) catch
         return try gpa.alloc([]const u8, 0);
+    if (output_reads_counter) |c| c.* += 1;
     defer gpa.free(bytes);
 
     var inventory = artifact_inventory.parse(gpa, bytes, target_name) catch
