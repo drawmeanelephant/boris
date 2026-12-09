@@ -10,6 +10,7 @@ const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
 const cache = @import("cache.zig");
 const doctor = @import("doctor.zig");
+const evidence_mod = @import("publication_evidence.zig");
 const json_out = @import("json_out.zig");
 const search_index = @import("search_index.zig");
 
@@ -231,22 +232,6 @@ pub fn streamFileNoFollow(
     };
 }
 
-fn parseInventoryFile(
-    io: Io,
-    root: Io.Dir,
-    gpa: std.mem.Allocator,
-    target: []const u8,
-) Error!artifact_inventory.Inventory {
-    var file = openFileNoFollow(io, root, artifact_inventory.output_path) catch return error.InvalidInventory;
-    defer file.close(io);
-    var reader_buffer: [64 * 1024]u8 = undefined;
-    var file_reader = file.reader(io, &reader_buffer);
-    return artifact_inventory.parseStream(gpa, &file_reader.interface, target) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidInventory,
-    };
-}
-
 fn appendArtifactFinding(
     findings: *std.ArrayList(doctor.Finding),
     gpa: std.mem.Allocator,
@@ -455,15 +440,12 @@ fn buildReport(
     payload_gpa: std.mem.Allocator,
     root: Io.Dir,
     target: []const u8,
+    inventory: *const artifact_inventory.Inventory,
     inventory_binding: InventoryBinding,
     outcomes_out: ?*std.ArrayList(Outcome),
     output_reads_counter: ?*u64,
     output_hashes_counter: ?*u64,
 ) Error![]u8 {
-    var inventory = try parseInventoryFile(io, root, report_gpa, target);
-    if (output_reads_counter) |c| c.* += 1;
-    defer inventory.deinit();
-
     var findings: std.ArrayList(doctor.Finding) = .empty;
     defer findings.deinit(report_gpa);
     var page_paths: std.ArrayList([]const u8) = .empty;
@@ -510,6 +492,11 @@ fn buildReport(
     defer if (search_payload) |bytes| payload_gpa.free(bytes);
     const integrity_offset = findings.items.len;
 
+    // Post-commit verification boundary (docs/contracts/publication-checks.md):
+    // checks must reopen each committed subject beneath `root` with no-follow
+    // semantics after `commitStagedTree` and `cleanupStaleOutputs`, rather than
+    // trusting pre-commit staged bytes, so missing files, symlinks, size drift,
+    // and same-size digest mismatches on the committed target are always caught.
     for (inventory.records) |record| {
         if (record.status != .committed) continue;
         committed_count += 1;
@@ -588,7 +575,7 @@ fn buildReport(
         .scope = .{
             .subject_statuses = &committed_statuses,
             .subject_kinds = &no_kinds,
-            .subject_sha256 = try scopeDigest(report_gpa, &inventory, &committed_statuses, &no_kinds),
+            .subject_sha256 = try scopeDigest(report_gpa, inventory, &committed_statuses, &no_kinds),
             .supporting_statuses = &no_statuses,
             .supporting_kinds = &no_kinds,
             .supporting_sha256 = emptyDigest(),
@@ -629,10 +616,10 @@ fn buildReport(
         .scope = .{
             .subject_statuses = &committed_statuses,
             .subject_kinds = &html_page_kinds,
-            .subject_sha256 = try scopeDigest(report_gpa, &inventory, &committed_statuses, &html_page_kinds),
+            .subject_sha256 = try scopeDigest(report_gpa, inventory, &committed_statuses, &html_page_kinds),
             .supporting_statuses = &committed_statuses,
             .supporting_kinds = &no_kinds,
-            .supporting_sha256 = try scopeDigest(report_gpa, &inventory, &committed_statuses, &no_kinds),
+            .supporting_sha256 = try scopeDigest(report_gpa, inventory, &committed_statuses, &no_kinds),
         },
         .counts = .{ .eligible = page_paths.items.len, .checked = page_paths.items.len - analysis_builder.missing_expected_pages, .findings = html_findings },
         .finding_offset = html_offset,
@@ -653,7 +640,7 @@ fn buildReport(
                 .subject_sha256 = emptyDigest(),
                 .supporting_statuses = &committed_statuses,
                 .supporting_kinds = &html_page_kinds,
-                .supporting_sha256 = try scopeDigest(report_gpa, &inventory, &committed_statuses, &html_page_kinds),
+                .supporting_sha256 = try scopeDigest(report_gpa, inventory, &committed_statuses, &html_page_kinds),
             },
             .counts = .{ .eligible = 0, .checked = 0, .findings = 0 },
             .finding_offset = search_offset,
@@ -678,10 +665,10 @@ fn buildReport(
             .scope = .{
                 .subject_statuses = &committed_statuses,
                 .subject_kinds = &rendered_search_kinds,
-                .subject_sha256 = try scopeDigest(report_gpa, &inventory, &committed_statuses, &rendered_search_kinds),
+                .subject_sha256 = try scopeDigest(report_gpa, inventory, &committed_statuses, &rendered_search_kinds),
                 .supporting_statuses = &committed_statuses,
                 .supporting_kinds = &html_page_kinds,
-                .supporting_sha256 = try scopeDigest(report_gpa, &inventory, &committed_statuses, &html_page_kinds),
+                .supporting_sha256 = try scopeDigest(report_gpa, inventory, &committed_statuses, &html_page_kinds),
             },
             .counts = .{ .eligible = 1, .checked = if (search_checked) 1 else 0, .findings = search_findings },
             .finding_offset = search_offset,
@@ -690,11 +677,13 @@ fn buildReport(
 
     const checks = [_]Check{ integrity_check, html_check, search_check };
     try appendOutcomes(outcomes_out, payload_gpa, &checks);
-    return writeReport(report_gpa, target, inventory_binding, &inventory, &checks, findings.items) catch |err| switch (err) {
+    return writeReport(report_gpa, target, inventory_binding, inventory, &checks, findings.items) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoSpaceLeft => unreachable,
     };
 }
+
+const InventoryInput = evidence_mod.EvidenceInput(Error);
 
 /// Read the committed inventory, run all selected checks, and atomically
 /// replace the target-local report. Any error before `replace` preserves an
@@ -711,13 +700,23 @@ pub fn writeAfterCommit(
     defer report_arena.deinit();
     const report_gpa = report_arena.allocator();
 
-    const inventory_binding = streamFileNoFollow(io, root, gpa, artifact_inventory.output_path, false) catch {
-        return error.InvalidInventory;
+    // Open `artifacts.json` once with no-follow semantics and hash the exact
+    // byte stream parsed into `inventory`, eliminating the duplicate read and
+    // closing the open-hash / reopen-parse window.
+    var artifacts_input: InventoryInput = .{};
+    try artifacts_input.openCounted(io, root, artifact_inventory.output_path, error.InvalidInventory, .{
+        .output_reads = options.output_reads_counter,
+        .output_hashes = options.output_hashes_counter,
+    });
+    defer artifacts_input.close(io);
+    var inventory = artifact_inventory.parseStream(report_gpa, artifacts_input.parseReader(), target) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidInventory,
     };
-    if (options.output_reads_counter) |c| c.* += 1;
-    if (options.output_hashes_counter) |c| c.* += 1;
+    defer inventory.deinit();
+    const inventory_binding = artifacts_input.finish();
 
-    const report = try buildReport(io, report_gpa, gpa, root, target, .{
+    const report = try buildReport(io, report_gpa, gpa, root, target, &inventory, .{
         .bytes = inventory_binding.bytes,
         .sha256 = inventory_binding.sha256,
     }, options.outcomes_out, options.output_reads_counter, options.output_hashes_counter);
@@ -1741,4 +1740,37 @@ test "invalid inventory and atomic write failure preserve a prior report" {
         error.CheckerExecutionFailed,
         writeAfterCommit(io, gpa, tmp.dir, "public", .{ .test_fail_execution = true }),
     );
+}
+
+test "writeAfterCommit reads and hashes artifacts.json once while checking committed payloads" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const html = "<!doctype html><html><body><main data-boris-search-root><h1>Home</h1></main></body></html>";
+    const css = "body{margin:0}";
+    try writePayload(io, tmp.dir, "index.html", html);
+    try writePayload(io, tmp.dir, "assets/site.css", css);
+    const records = [_]artifact_inventory.Record{
+        recordFor("assets/site.css", .theme_asset, css),
+        recordFor("index.html", .html_page, html),
+    };
+    const inv_bytes = try writeInventory(io, gpa, tmp.dir, "public", &records);
+    defer gpa.free(inv_bytes);
+
+    var reads: u64 = 0;
+    var hashes: u64 = 0;
+    try writeAfterCommit(io, gpa, tmp.dir, "public", .{
+        .output_reads_counter = &reads,
+        .output_hashes_counter = &hashes,
+    });
+    // 1 single streaming read+hash of artifacts.json + 2 committed payload files.
+    try std.testing.expectEqual(@as(u64, 3), reads);
+    try std.testing.expectEqual(@as(u64, 3), hashes);
+
+    const report_bytes = try readPayload(io, tmp.dir, gpa, output_path);
+    defer gpa.free(report_bytes);
+    const expected_inv_digest = cache.hexDigest(cache.hashBytes(inv_bytes));
+    try std.testing.expect(std.mem.indexOf(u8, report_bytes, &expected_inv_digest) != null);
 }

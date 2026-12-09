@@ -303,6 +303,10 @@ pub const CompileOptions = struct {
     refresh_evidence: bool = false,
     /// When set, inject failure before publishing cache manifest to test rollback.
     test_fail_cache_publish: bool = false,
+    /// Test-only byte budget override for verified cached HTML retained from
+    /// freshness verification into the post-render overlay pass. Production
+    /// callers leave this `null` (`default_max_retained_output_bytes`).
+    test_max_retained_output_bytes: ?usize = null,
     /// Bounded parallel rendering worker count.
     jobs: usize = 1,
     /// Optional thread-safe collector for the HTML-path diagnostics report
@@ -3542,10 +3546,28 @@ fn publishEvidenceReports(
     }
 }
 
+/// Bound retained verified cached HTML carried from `fingerprint` into the
+/// post-render overlay pass so large whole-site navigation trees cannot grow
+/// peak RSS without bound. Clean pages within the cap are read once total
+/// pre-commit; pages past the cap retain their verified `(size, digest)` and
+/// are read once in the unified post-render overlay pass without re-hashing.
+const default_max_retained_output_bytes: usize = 32 * 1024 * 1024;
+
+const VerifiedPageOutput = struct {
+    has_digest: bool = false,
+    size: u64 = 0,
+    digest: [64]u8 = undefined,
+    /// Owned by coordinator `gpa`; null for dirty pages and pages spilled past
+    /// the retention cap. Freed immediately after `expandDirtySet` dirties a
+    /// page or as soon as the post-render overlay pass finishes consuming it.
+    bytes: ?[]u8 = null,
+};
+
 const FingerprintPlan = struct {
     fingerprints: [][]const u8,
     content_digests: [][32]u8,
     is_dirty: []bool,
+    verified_outputs: []VerifiedPageOutput,
     /// Fragment-bearing wiki hits captured during the fingerprint scan,
     /// consumed by heading harvest and deferred fragment validation (#1216).
     /// Views into shared source/include bytes — live for the build.
@@ -3562,6 +3584,10 @@ const FingerprintPlan = struct {
         gpa.free(self.fingerprints);
         gpa.free(self.content_digests);
         gpa.free(self.is_dirty);
+        for (self.verified_outputs) |vo| {
+            if (vo.bytes) |b| gpa.free(b);
+        }
+        gpa.free(self.verified_outputs);
         for (self.page_fragment_hits) |*list| list.deinit(gpa);
         gpa.free(self.page_fragment_hits);
         gpa.free(self.page_body_offsets);
@@ -3725,6 +3751,9 @@ fn pageOutputIsFresh(
     fingerprint: []const u8,
     selected_layout: []const u8,
     freshness_index: ?*const compile_cache.FreshnessIndex,
+    retained_bytes: *usize,
+    retained_cap: usize,
+    verified_out: *VerifiedPageOutput,
 ) bool {
     if (!options.incremental) return false;
     const index = freshness_index orelse return false;
@@ -3732,12 +3761,15 @@ fn pageOutputIsFresh(
     var it = index.matchChain(fingerprint, page.entity_id, page.output_path);
     if (it.current == null) return false;
 
-    var stat_checked = false;
-    var output_exists = false;
+    var open_checked = false;
+    var opened_file: ?Io.File = null;
+    defer if (opened_file) |f| f.close(io);
     var output_size: u64 = 0;
 
     var digest_checked = false;
     var output_digest: ?[64]u8 = null;
+    var output_bytes: ?[]u8 = null;
+    defer if (output_bytes) |b| gpa.free(b);
 
     while (it.nextEntry()) |entry| {
         if (entry.selected_layout.len != 0 and !std.mem.eql(u8, entry.selected_layout, selected_layout)) {
@@ -3745,18 +3777,21 @@ fn pageOutputIsFresh(
         }
         if (entry.output_digest.len == 0) continue;
 
-        if (!stat_checked) {
-            stat_checked = true;
+        if (!open_checked) {
+            open_checked = true;
             if (dist_dir.openFile(io, page.output_path, .{})) |file| {
                 if (file.stat(io)) |st| {
                     if (st.size > 0) {
-                        output_exists = true;
+                        opened_file = file;
                         output_size = st.size;
+                    } else {
+                        file.close(io);
                     }
-                } else |_| {}
-                file.close(io);
+                } else |_| {
+                    file.close(io);
+                }
             } else |_| {}
-            if (!output_exists) return false;
+            if (opened_file == null) return false;
         }
 
         // Content-addressed output freshness: require a non-empty
@@ -3766,16 +3801,33 @@ fn pageOutputIsFresh(
 
         if (!digest_checked) {
             digest_checked = true;
-            if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
-                defer gpa.free(out_bytes);
+            var reader = opened_file.?.reader(io, &.{});
+            if (reader.interface.allocRemaining(gpa, .unlimited)) |out_bytes| {
                 if (options.timings) |t| t.bump(.output_reads, 1);
                 output_digest = cache.hexDigest(cache.hashBytes(out_bytes));
                 if (options.timings) |t| t.bump(.output_hashes, 1);
+                output_bytes = out_bytes;
             } else |_| {}
+            opened_file.?.close(io);
+            opened_file = null;
         }
 
         if (output_digest) |dig_hex| {
             if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
+                const bytes = output_bytes.?;
+                verified_out.* = .{
+                    .has_digest = true,
+                    .size = bytes.len,
+                    .digest = dig_hex,
+                    .bytes = null,
+                };
+                if (retained_bytes.* <= retained_cap and
+                    bytes.len <= retained_cap - retained_bytes.*)
+                {
+                    verified_out.bytes = bytes;
+                    retained_bytes.* += bytes.len;
+                    output_bytes = null;
+                }
                 return true;
             }
         } else {
@@ -3815,6 +3867,15 @@ fn computeFingerprintsAndDirty(
     @memset(is_dirty, false);
     errdefer gpa.free(is_dirty);
 
+    const verified_outputs = try gpa.alloc(VerifiedPageOutput, db.len());
+    for (verified_outputs) |*vo| vo.* = .{};
+    errdefer {
+        for (verified_outputs) |vo| {
+            if (vo.bytes) |b| gpa.free(b);
+        }
+        gpa.free(verified_outputs);
+    }
+
     const page_fragment_hits = try gpa.alloc(std.ArrayList(wikilink.IdLoc), db.len());
     for (page_fragment_hits) |*list| list.* = .empty;
     errdefer {
@@ -3847,6 +3908,9 @@ fn computeFingerprintsAndDirty(
     // target build; every page using that layout mixes the fixed-size digests.
     var constant_digests: std.StringHashMapUnmanaged(LayoutConstantDigests) = .empty;
     defer constant_digests.deinit(gpa);
+
+    const retained_cap = options.test_max_retained_output_bytes orelse default_max_retained_output_bytes;
+    var retained_bytes: usize = 0;
 
     for (db.items(), 0..) |page, page_idx| {
         const sel_path = page_sel_paths[page_idx];
@@ -3907,6 +3971,9 @@ fn computeFingerprintsAndDirty(
             fingerprints[page_idx],
             page_sel_paths[page_idx],
             if (freshness_index) |*idx| idx else null,
+            &retained_bytes,
+            retained_cap,
+            &verified_outputs[page_idx],
         );
         is_dirty[page_idx] = !skip_render;
         if (skip_render) {
@@ -3922,12 +3989,22 @@ fn computeFingerprintsAndDirty(
         if (options.timings) |t| t.start(.dependency_expand);
         defer if (options.timings) |t| t.stop(.dependency_expand);
         try expandDirtySet(gpa, is_dirty, db.items(), site.nodes, &shared.dep_index);
+        for (is_dirty, 0..) |dirty, i| {
+            if (dirty) {
+                if (verified_outputs[i].bytes) |b| {
+                    gpa.free(b);
+                    verified_outputs[i].bytes = null;
+                }
+                verified_outputs[i].has_digest = false;
+            }
+        }
     }
 
     return .{
         .fingerprints = fingerprints,
         .content_digests = content_digests,
         .is_dirty = is_dirty,
+        .verified_outputs = verified_outputs,
         .page_fragment_hits = page_fragment_hits,
         .page_body_offsets = page_body_offsets,
         .page_line_bases = page_line_bases,
@@ -4141,48 +4218,25 @@ fn writeIncrementalCaches(
     db: *const PageDb,
     options: CompileOptions,
     stage_dir: Io.Dir,
-    dist_dir: Io.Dir,
     fingerprints: []const []const u8,
     page_sel_paths: []const []const u8,
+    verified_outputs: []const VerifiedPageOutput,
     heading_snapshot: *const HeadingHarvestSnapshot,
 ) !void {
     if (!options.incremental) return;
     if (options.test_fail_cache_publish) return error.TestInjectedCachePublishFailure;
 
-    var cache_entries = try gpa.alloc(CacheEntry, db.len());
+    const cache_entries = try gpa.alloc(CacheEntry, db.len());
     defer gpa.free(cache_entries);
-    // Owned hex digests live only for the manifest write below.
-    var output_digests = try gpa.alloc([]u8, db.len());
-    for (output_digests) |*d| d.* = &.{};
-    defer {
-        for (output_digests) |d| {
-            if (d.len > 0) gpa.free(d);
-        }
-        gpa.free(output_digests);
-    }
     for (db.items(), 0..) |page, page_idx| {
-        var out_size: u64 = 0;
-        var out_digest: []const u8 = "";
-        // Prefer staged (just-written) bytes; fall back to final dist for cached pages.
-        const maybe_bytes: ?[]u8 = if (readFileAlloc(io, stage_dir, page.output_path, gpa)) |b|
-            b
-        else |_| if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |b| b else |_| null;
-        if (maybe_bytes) |bytes| {
-            defer gpa.free(bytes);
-            if (options.timings) |t| t.bump(.output_reads, 1);
-            out_size = bytes.len;
-            const dig_hex = cache.hexDigest(cache.hashBytes(bytes));
-            if (options.timings) |t| t.bump(.output_hashes, 1);
-            output_digests[page_idx] = try gpa.dupe(u8, &dig_hex);
-            out_digest = output_digests[page_idx];
-        }
+        const verified = &verified_outputs[page_idx];
         cache_entries[page_idx] = .{
             .entity_id = page.entity_id,
             .fingerprint = fingerprints[page_idx],
             .output_path = page.output_path,
             .selected_layout = page_sel_paths[page_idx],
-            .output_size = out_size,
-            .output_digest = out_digest,
+            .output_size = if (verified.has_digest) verified.size else 0,
+            .output_digest = if (verified.has_digest) &verified.digest else "",
         };
     }
 
@@ -4192,7 +4246,7 @@ fn writeIncrementalCaches(
     });
     defer atomic_manifest.deinit(io);
 
-    var m_buf: [4096]u8 = undefined;
+    var m_buf: [64 * 1024]u8 = undefined;
     var m_writer = atomic_manifest.file.writer(io, &m_buf);
     try writeCacheManifest(gpa, &m_writer.interface, .{
         .format_version = cache.CACHE_FORMAT_VERSION,
@@ -4209,7 +4263,7 @@ fn writeIncrementalCaches(
             .make_path = true,
         });
         defer atomic_hh.deinit(io);
-        var hh_buf: [4096]u8 = undefined;
+        var hh_buf: [64 * 1024]u8 = undefined;
         var hh_writer = atomic_hh.file.writer(io, &hh_buf);
         try writeHeadingHarvestCache(gpa, &hh_writer.interface, heading_snapshot.entries);
         try hh_writer.flush();
@@ -4218,74 +4272,223 @@ fn writeIncrementalCaches(
 }
 
 const SiteOverlay = struct {
-    live_page_paths: [][]const u8,
-    wke: ?standard_site_emit.WellKnownEmission,
-    prior_emitted: bool,
+    wke: ?standard_site_emit.WellKnownEmission = null,
+    prior_emitted: bool = false,
 
     fn deinit(self: *SiteOverlay, gpa: std.mem.Allocator) void {
-        gpa.free(self.live_page_paths);
         if (self.wke) |*w| w.deinit(gpa);
     }
 };
 
-fn writeSearchSitemapAndStandardSite(
+/// Single coordinator-sequential post-render overlay pass (#1206).
+///
+/// Each page's HTML bytes are visited once: clean cached pages within the
+/// retention cap reuse the verified bytes already read during freshness
+/// verification; dirty pages are read once from `stage_dir` and hashed once;
+/// spilled clean pages are read once from `dist_dir` while reusing their
+/// verified digest. Those bytes feed rendered-search extraction, output link
+/// auditing, incremental manifest digests, sitemap verification, and artifact
+/// inventory without repeated overlay scans.
+///
+/// Post-commit evidence (`publication_checks`, `publication_claims`,
+/// `publication_touches`, `publication_proof_pack`, and `evidence_state`)
+/// deliberately remains outside this pass and reopens committed target files
+/// after `commitStagedTree` per `docs/contracts/publication-checks.md`.
+fn runPostRenderOverlay(
     io: Io,
     gpa: std.mem.Allocator,
     db: *const PageDb,
     options: CompileOptions,
     stage_dir: Io.Dir,
     dist_dir: Io.Dir,
+    fingerprints: []const []const u8,
+    page_sel_paths: []const []const u8,
+    is_dirty: []const bool,
+    verified_outputs: []VerifiedPageOutput,
+    heading_snapshot: *const HeadingHarvestSnapshot,
+    theme_bundle: *const theme_mod.ThemeBundle,
+    content_assets: *const content_asset.SiteAssetInventory,
+    static_entries: []const static_files.Entry,
     prior_sitemap_marker_present: bool,
 ) !SiteOverlay {
+    if (options.incremental and options.test_fail_cache_publish) {
+        return error.TestInjectedCachePublishFailure;
+    }
+
+    var feed_precomputed: ?artifact_inventory.Precomputed = null;
     if (options.feed) |feed| {
         const bytes = try renderTargetFeed(gpa, db, options);
         defer gpa.free(bytes);
         if (std.fs.path.dirname(feed.path)) |parent| try stage_dir.createDirPath(io, parent);
         try stage_dir.writeFile(io, .{ .sub_path = feed.path, .data = bytes });
+        feed_precomputed = .{
+            .bytes = bytes.len,
+            .sha256 = cache.hexDigest(cache.hashBytes(bytes)),
+        };
+        if (options.timings) |t| t.bump(.output_hashes, 1);
     }
-    var live_page_paths = try gpa.alloc([]const u8, db.len());
-    errdefer gpa.free(live_page_paths);
-    for (db.items(), 0..) |page, page_idx| live_page_paths[page_idx] = page.output_path;
 
-    // Search is public surface, so it obeys the same publication rule as the
-    // sitemap below: a `status: draft` page is not advertised. It gets its own
-    // slice rather than filtering `live_page_paths`, because the link audit
-    // needs the *complete* output set.
-    var search_page_paths: std.ArrayList([]const u8) = .empty;
-    defer search_page_paths.deinit(gpa);
-    try search_page_paths.ensureTotalCapacity(gpa, live_page_paths.len);
-    for (db.items()) |page| {
-        if (page.status == .draft) continue;
-        search_page_paths.appendAssumeCapacity(page.output_path);
+    // Complete intended output route manifest for the output link audit.
+    var intended: std.StringHashMapUnmanaged(void) = .empty;
+    defer intended.deinit(gpa);
+    const audit_content_outs = try content_assets.collectOutputPaths(gpa);
+    defer gpa.free(audit_content_outs);
+    const intended_cap = db.len() + audit_content_outs.len + theme_bundle.assets.len + static_entries.len + 2;
+    if (std.math.cast(u32, intended_cap)) |cap| {
+        try intended.ensureTotalCapacity(gpa, cap);
     }
-    if (options.timings) |t| t.start(.search);
-    try search_index.writeOverlayCounted(
-        io,
-        gpa,
-        stage_dir,
-        dist_dir,
-        search_page_paths.items,
-        false,
-        if (options.timings) |t| t.counterPtr(.output_reads) else null,
-    );
-    if (options.timings) |t| t.stop(.search);
+    for (db.items()) |page| try intended.put(gpa, page.output_path, {});
+    for (audit_content_outs) |p| try intended.put(gpa, p, {});
+    for (theme_bundle.assets) |a| try intended.put(gpa, a.rel_path, {});
+    for (static_entries) |entry| try intended.put(gpa, entry.rel_path, {});
+    if (options.sitemap_path) |path| try intended.put(gpa, path, {});
+    if (options.feed) |feed| try intended.put(gpa, feed.path, {});
+
+    var search_docs: std.ArrayList(search_index.Document) = .empty;
+    defer {
+        for (search_docs.items) |doc| search_index.freeDocument(gpa, doc);
+        search_docs.deinit(gpa);
+    }
+    try search_docs.ensureTotalCapacity(gpa, db.len());
 
     var sitemap_page_paths: std.ArrayList([]const u8) = .empty;
     defer sitemap_page_paths.deinit(gpa);
-    if (options.sitemap_path) |sitemap_path| {
-        for (db.items()) |page| {
-            if (page.status == .draft) continue;
-            try sitemap_page_paths.append(gpa, page.output_path);
+    if (options.sitemap_path != null) {
+        try sitemap_page_paths.ensureTotalCapacity(gpa, db.len());
+    }
+
+    var id_index: link_audit.IdIndex = .{};
+    defer link_audit.freeIdIndex(gpa, &id_index);
+    var pending_fragments: std.ArrayList(link_audit.PendingFragment) = .empty;
+    defer link_audit.freePendingFragments(gpa, &pending_fragments);
+    var findings: std.ArrayList(link_audit.Finding) = .empty;
+    defer link_audit.freeFindings(gpa, &findings);
+    var link_audit_opts = link_audit.Options{
+        .publication_location = options.publication_location,
+        .allow_markdown_literals = options.allow_markdown_literals,
+        .id_index = &id_index,
+        .fragments = &pending_fragments,
+    };
+    if (options.timings) |t| {
+        link_audit_opts.resolution_counter = t.counterPtr(.link_resolutions);
+        link_audit_opts.fast_path_counter = t.counterPtr(.fast_path_hits);
+    }
+
+    for (db.items(), 0..) |page, page_idx| {
+        var owned_html: ?[]u8 = null;
+        defer if (owned_html) |b| gpa.free(b);
+
+        if (verified_outputs[page_idx].bytes) |retained| {
+            std.debug.assert(!is_dirty[page_idx] and verified_outputs[page_idx].has_digest);
+            owned_html = retained;
+            verified_outputs[page_idx].bytes = null;
+        } else if (is_dirty[page_idx]) {
+            const bytes = readFileAlloc(io, stage_dir, page.output_path, gpa) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (page.status != .draft) return error.FileNotFound;
+                    if (std.mem.endsWith(u8, page.output_path, ".html")) {
+                        try link_audit.appendMissingPageFinding(gpa, &findings, page.output_path);
+                    }
+                    continue;
+                },
+                else => return err,
+            };
+            owned_html = bytes;
+            if (options.timings) |t| t.bump(.output_reads, 1);
+            const digest = cache.hexDigest(cache.hashBytes(bytes));
+            if (options.timings) |t| t.bump(.output_hashes, 1);
+            verified_outputs[page_idx] = .{
+                .has_digest = true,
+                .size = bytes.len,
+                .digest = digest,
+                .bytes = null,
+            };
+        } else {
+            // Clean cached page spilled past the retained-bytes cap: read
+            // directly from `dist_dir` (never probing `stage_dir`) and reuse
+            // its already-verified digest unless the length changed.
+            const bytes = readFileAlloc(io, dist_dir, page.output_path, gpa) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (page.status != .draft) return error.FileNotFound;
+                    if (std.mem.endsWith(u8, page.output_path, ".html")) {
+                        try link_audit.appendMissingPageFinding(gpa, &findings, page.output_path);
+                    }
+                    continue;
+                },
+                else => return err,
+            };
+            owned_html = bytes;
+            if (options.timings) |t| t.bump(.output_reads, 1);
+            if (!verified_outputs[page_idx].has_digest or bytes.len != verified_outputs[page_idx].size) {
+                const digest = cache.hexDigest(cache.hashBytes(bytes));
+                if (options.timings) |t| t.bump(.output_hashes, 1);
+                verified_outputs[page_idx] = .{
+                    .has_digest = true,
+                    .size = bytes.len,
+                    .digest = digest,
+                    .bytes = null,
+                };
+            }
         }
-        try sitemap.writeOverlay(
+
+        const html = owned_html.?;
+        if (page.status != .draft) {
+            {
+                if (options.timings) |t| t.start(.search);
+                defer if (options.timings) |t| t.stop(.search);
+                const doc = try search_index.indexHtml(gpa, page.output_path, html, false);
+                errdefer search_index.freeDocument(gpa, doc);
+                try search_docs.append(gpa, doc);
+            }
+            if (options.sitemap_path != null) {
+                sitemap_page_paths.appendAssumeCapacity(page.output_path);
+            }
+        }
+        if (std.mem.endsWith(u8, page.output_path, ".html")) {
+            if (options.timings) |t| t.start(.link_audit);
+            defer if (options.timings) |t| t.stop(.link_audit);
+            try link_audit.auditDocumentWithOptions(gpa, &intended, page.output_path, html, link_audit_opts, &findings);
+        }
+    }
+
+    try writeIncrementalCaches(
+        io,
+        gpa,
+        db,
+        options,
+        stage_dir,
+        fingerprints,
+        page_sel_paths,
+        verified_outputs,
+        heading_snapshot,
+    );
+
+    const search_precomputed: artifact_inventory.Precomputed = blk: {
+        if (options.timings) |t| t.start(.search);
+        defer if (options.timings) |t| t.stop(.search);
+        const written = try search_index.writeDocumentsHashed(io, stage_dir, search_docs.items);
+        if (options.timings) |t| t.bump(.output_hashes, 1);
+        break :blk .{
+            .bytes = written.bytes,
+            .sha256 = cache.hexDigest(written.digest),
+        };
+    };
+
+    var sitemap_precomputed: ?artifact_inventory.Precomputed = null;
+    if (options.sitemap_path) |sitemap_path| {
+        const written = try sitemap.writeStagedHashed(
             io,
             gpa,
             stage_dir,
-            dist_dir,
             sitemap_path,
             options.site_url.?,
             sitemap_page_paths.items,
         );
+        if (options.timings) |t| t.bump(.output_hashes, 1);
+        sitemap_precomputed = .{
+            .bytes = written.bytes,
+            .sha256 = cache.hexDigest(written.digest),
+        };
         if (options.test_fail_after_sitemap_stage) return error.TestInjectedSitemapFailure;
     }
     if (options.sitemap_path != null or prior_sitemap_marker_present) {
@@ -4306,45 +4509,30 @@ fn writeSearchSitemapAndStandardSite(
         try standard_site_emit.stageOwnership(io, stage_dir, ctx.surfaces.well_known.emittable);
     }
 
-    return .{ .live_page_paths = live_page_paths, .wke = wke, .prior_emitted = prior_emitted };
-}
-
-fn auditOutputLinks(
-    io: Io,
-    gpa: std.mem.Allocator,
-    options: CompileOptions,
-    stage_dir: Io.Dir,
-    dist_dir: Io.Dir,
-    live_page_paths: []const []const u8,
-    theme_bundle: *const theme_mod.ThemeBundle,
-    content_assets: *const content_asset.SiteAssetInventory,
-    static_entries: []const static_files.Entry,
-) !void {
-    var audit_assets: std.ArrayList([]const u8) = .empty;
-    defer audit_assets.deinit(gpa);
-    const audit_content_outs = try content_assets.collectOutputPaths(gpa);
-    defer gpa.free(audit_content_outs);
-    try audit_assets.appendSlice(gpa, audit_content_outs);
-    for (theme_bundle.assets) |a| try audit_assets.append(gpa, a.rel_path);
-    for (static_entries) |entry| try audit_assets.append(gpa, entry.rel_path);
-    if (options.sitemap_path) |path| try audit_assets.append(gpa, path);
-    if (options.feed) |feed| try audit_assets.append(gpa, feed.path);
-
-    var findings: std.ArrayList(link_audit.Finding) = .empty;
-    defer link_audit.freeFindings(gpa, &findings);
-    var link_audit_opts = link_audit.Options{
-        .publication_location = options.publication_location,
-        .allow_markdown_literals = options.allow_markdown_literals,
-    };
-    if (options.timings) |t| {
-        link_audit_opts.resolution_counter = t.counterPtr(.link_resolutions);
-        link_audit_opts.fast_path_counter = t.counterPtr(.fast_path_hits);
-        link_audit_opts.output_reads_counter = t.counterPtr(.output_reads);
+    {
+        if (options.timings) |t| t.start(.link_audit);
+        defer if (options.timings) |t| t.stop(.link_audit);
+        try link_audit.checkPendingFragments(gpa, pending_fragments.items, &id_index, &findings);
     }
-    if (options.timings) |t| t.start(.link_audit);
-    try link_audit.audit(io, gpa, stage_dir, dist_dir, live_page_paths, audit_assets.items, link_audit_opts, &findings);
-    if (options.timings) |t| t.stop(.link_audit);
     try reportLinkAuditFindings(options.diagnostics, findings.items);
+
+    try writeInventoryOverlay(
+        io,
+        gpa,
+        db,
+        options,
+        stage_dir,
+        dist_dir,
+        verified_outputs,
+        search_precomputed,
+        sitemap_precomputed,
+        feed_precomputed,
+        theme_bundle,
+        content_assets,
+        static_entries,
+    );
+
+    return .{ .wke = wke, .prior_emitted = prior_emitted };
 }
 
 fn writeInventoryOverlay(
@@ -4354,95 +4542,124 @@ fn writeInventoryOverlay(
     options: CompileOptions,
     stage_dir: Io.Dir,
     dist_dir: Io.Dir,
+    verified_outputs: []const VerifiedPageOutput,
+    search_precomputed: artifact_inventory.Precomputed,
+    sitemap_precomputed: ?artifact_inventory.Precomputed,
+    feed_precomputed: ?artifact_inventory.Precomputed,
     theme_bundle: *const theme_mod.ThemeBundle,
     content_assets: *const content_asset.SiteAssetInventory,
     static_entries: []const static_files.Entry,
 ) !void {
-    var inventory_specs: std.ArrayList(artifact_inventory.Spec) = .empty;
-    defer inventory_specs.deinit(gpa);
-    try inventory_specs.ensureTotalCapacity(
+    var inventory_inputs: std.ArrayList(artifact_inventory.Input) = .empty;
+    defer inventory_inputs.deinit(gpa);
+    try inventory_inputs.ensureTotalCapacity(
         gpa,
-        db.len() + theme_bundle.assets.len + content_assets.pages.len + static_entries.len + 2,
+        db.len() + theme_bundle.assets.len + content_assets.pages.len + static_entries.len + 3,
     );
-    for (db.items()) |page| {
-        try inventory_specs.append(gpa, .{
-            .path = page.output_path,
-            .kind = .html_page,
-            .producer = "html-render",
-            .required = true,
-            .allow_live = true,
-            // #752: a draft page is emitted but deliberately unadvertised.
-            // The rendered-search check consumes this so its eligible subject
-            // set mirrors the search producer's own filtered slice.
-            .advertised = page.status != .draft,
+    for (db.items(), 0..) |page, page_idx| {
+        const verified = &verified_outputs[page_idx];
+        try inventory_inputs.append(gpa, .{
+            .spec = .{
+                .path = page.output_path,
+                .kind = .html_page,
+                .producer = "html-render",
+                .required = true,
+                .allow_live = true,
+                // #752: a draft page is emitted but deliberately unadvertised.
+                // The rendered-search check consumes this so its eligible subject
+                // set mirrors the search producer's own filtered slice.
+                .advertised = page.status != .draft,
+            },
+            .source = if (verified.has_digest) .{ .precomputed = .{
+                .bytes = @intCast(verified.size),
+                .sha256 = verified.digest,
+            } } else .overlay,
         });
     }
     for (theme_bundle.assets) |asset| {
-        try inventory_specs.append(gpa, .{
-            .path = asset.rel_path,
-            .kind = .theme_asset,
-            .producer = "theme-assets",
-            .required = true,
+        try inventory_inputs.append(gpa, .{
+            .spec = .{
+                .path = asset.rel_path,
+                .kind = .theme_asset,
+                .producer = "theme-assets",
+                .required = true,
+            },
+            .source = .{ .memory = asset.bytes },
         });
     }
     for (content_assets.pages) |page_assets| {
         for (page_assets.entries) |asset| {
-            try inventory_specs.append(gpa, .{
-                .path = asset.output_rel,
-                .kind = .content_asset,
-                .producer = "content-assets",
-                .required = true,
+            try inventory_inputs.append(gpa, .{
+                .spec = .{
+                    .path = asset.output_rel,
+                    .kind = .content_asset,
+                    .producer = "content-assets",
+                    .required = true,
+                },
+                .source = .{ .memory = asset.bytes },
             });
         }
     }
-    try inventory_specs.append(gpa, .{
-        .path = search_index.output_path,
-        .kind = .rendered_search,
-        .producer = "rendered-search",
-        .required = true,
-        .format_version = "1",
-    });
-    if (options.sitemap_path) |sitemap_path| {
-        try inventory_specs.append(gpa, .{
-            .path = sitemap_path,
-            .kind = .sitemap,
-            .producer = "sitemap",
+    try inventory_inputs.append(gpa, .{
+        .spec = .{
+            .path = search_index.output_path,
+            .kind = .rendered_search,
+            .producer = "rendered-search",
             .required = true,
             .format_version = "1",
+        },
+        .source = .{ .precomputed = search_precomputed },
+    });
+    if (options.sitemap_path) |sitemap_path| {
+        try inventory_inputs.append(gpa, .{
+            .spec = .{
+                .path = sitemap_path,
+                .kind = .sitemap,
+                .producer = "sitemap",
+                .required = true,
+                .format_version = "1",
+            },
+            .source = .{ .precomputed = sitemap_precomputed.? },
         });
     }
     if (options.feed) |feed| {
-        try inventory_specs.append(gpa, .{
-            .path = feed.path,
-            .kind = .rss,
-            .producer = "rss",
-            .required = true,
-            .format_version = "2.0",
+        try inventory_inputs.append(gpa, .{
+            .spec = .{
+                .path = feed.path,
+                .kind = .rss,
+                .producer = "rss",
+                .required = true,
+                .format_version = "2.0",
+            },
+            .source = .{ .precomputed = feed_precomputed.? },
         });
     }
     for (static_entries) |entry| {
-        try inventory_specs.append(gpa, .{
-            .path = entry.rel_path,
-            .kind = .static_file,
-            .producer = "static-files",
-            .required = true,
+        try inventory_inputs.append(gpa, .{
+            .spec = .{
+                .path = entry.rel_path,
+                .kind = .static_file,
+                .producer = "static-files",
+                .required = true,
+            },
+            .source = .overlay,
         });
     }
     if (options.test_fail_before_inventory_write) return error.TestInjectedInventoryWriteFailure;
     if (options.timings) |t| t.start(.inventory);
-    try artifact_inventory.writeOverlayCounted(
+    defer if (options.timings) |t| t.stop(.inventory);
+    try artifact_inventory.writeInputsOverlayCounted(
         io,
         gpa,
         stage_dir,
         dist_dir,
         options.target_name,
-        inventory_specs.items,
+        inventory_inputs.items,
         if (options.timings) |t| .{
             .output_reads = t.counterPtr(.output_reads),
             .output_hashes = t.counterPtr(.output_hashes),
         } else .{},
     );
-    if (options.timings) |t| t.stop(.inventory);
 }
 
 fn commitStagedTree(
@@ -4916,7 +5133,7 @@ fn compilePagesInner(
         &include_cache,
     );
 
-    try writeIncrementalCaches(
+    var site_overlay = try runPostRenderOverlay(
         io,
         gpa,
         db,
@@ -4925,24 +5142,24 @@ fn compilePagesInner(
         dist_dir,
         fingerprints,
         page_sel_paths,
+        is_dirty,
+        fp_plan.verified_outputs,
         &heading_indexes.snapshot,
+        &theme_bundle,
+        &content_assets,
+        static_entries,
+        prior_sitemap.marker_present,
     );
-
-    var site_overlay = try writeSearchSitemapAndStandardSite(io, gpa, db, options, stage_dir, dist_dir, prior_sitemap.marker_present);
     defer site_overlay.deinit(gpa);
-    try auditOutputLinks(io, gpa, options, stage_dir, dist_dir, site_overlay.live_page_paths, &theme_bundle, &content_assets, static_entries);
-    try writeInventoryOverlay(io, gpa, db, options, stage_dir, dist_dir, &theme_bundle, &content_assets, static_entries);
 
-    // Prior static-file ownership is read from the committed inventory before
-    // the swap so stale passthrough files can be scrubbed after a successful
-    // commit (#804). An unreadable inventory declares no static ownership.
-    const prior_static_paths = try static_files.readPriorStaticPathsCounted(io, gpa, dist_dir, options.target_name, output_reads_counter);
-    defer static_files.freePriorStaticPaths(gpa, prior_static_paths);
-    const prior_feed_paths = try static_files.readPriorKindPathsCounted(io, gpa, dist_dir, options.target_name, .rss, output_reads_counter);
-    defer static_files.freePriorStaticPaths(gpa, prior_feed_paths);
+    // Prior static-file and feed ownership is read from the committed inventory
+    // once before the swap so stale files can be scrubbed after a successful
+    // commit (#804). An unreadable inventory declares no prior ownership.
+    var prior_cleanup = try static_files.readPriorCleanupPathsCounted(io, gpa, dist_dir, options.target_name, output_reads_counter);
+    defer prior_cleanup.deinit(gpa);
 
     try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir, options.timings);
-    for (prior_feed_paths) |path| {
+    for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns.
         if (options.feed) |feed| if (std.mem.eql(u8, path, feed.path)) continue;
         var owned_now = false;
@@ -4970,7 +5187,7 @@ fn compilePagesInner(
         }
     }
 
-    static_files.scrubStaleStaticFiles(io, dist_dir, prior_static_paths, static_entries);
+    static_files.scrubStaleStaticFiles(io, dist_dir, prior_cleanup.static_paths, static_entries);
 
     // Standard.site verification evidence, derived from the exact committed
     // bytes and written post-commit like the other proof artifacts.

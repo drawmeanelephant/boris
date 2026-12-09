@@ -315,7 +315,7 @@ test "standard-site base-path build records limited and reports missing head slo
         .timings = &first_rec,
     });
     try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
-    try std.testing.expectEqual(@as(u64, 19), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 15), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 15), first_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     var second_rec = timings.Recorder.init(io);
@@ -328,7 +328,7 @@ test "standard-site base-path build records limited and reports missing head slo
         .timings = &second_rec,
     });
     try std.testing.expectEqual(@as(usize, 1), stats_second.pages_written);
-    try std.testing.expectEqual(@as(u64, 22), second_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 17), second_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 15), second_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     // The base-path limitation is explicit: no plausible public well-known

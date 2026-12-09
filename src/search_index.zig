@@ -501,6 +501,71 @@ pub fn writeOverlay(
     return writeOverlayCounted(io, allocator, staged_dir, live_dir, page_paths, require_root_marker, null);
 }
 
+pub const StagedDigest = struct {
+    bytes: usize,
+    digest: [32]u8,
+};
+
+const HashingWriter = struct {
+    underlying: *std.Io.Writer,
+    hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    bytes: usize = 0,
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |part| {
+            if (part.len == 0) continue;
+            try self.underlying.writeAll(part);
+            self.hasher.update(part);
+            self.bytes += part.len;
+            written += part.len;
+        }
+        const pattern = data[data.len - 1];
+        if (pattern.len > 0) {
+            for (0..splat) |_| {
+                try self.underlying.writeAll(pattern);
+                self.hasher.update(pattern);
+                self.bytes += pattern.len;
+                written += pattern.len;
+            }
+        }
+        return written;
+    }
+
+    fn finish(self: *@This()) StagedDigest {
+        var digest: [32]u8 = undefined;
+        self.hasher.final(&digest);
+        return .{ .bytes = self.bytes, .digest = digest };
+    }
+};
+
+fn documentPathLess(_: void, left: Document, right: Document) bool {
+    return std.mem.order(u8, left.path, right.path) == .lt;
+}
+
+/// Sort already-extracted documents into canonical path order, atomically stage
+/// `_boris/search/search-index.json`, and return the exact byte length and
+/// SHA-256 digest of the bytes written.
+pub fn writeDocumentsHashed(
+    io: std.Io,
+    staged_dir: std.Io.Dir,
+    documents: []Document,
+) !StagedDigest {
+    std.mem.sort(Document, documents, {}, documentPathLess);
+
+    var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
+    defer atomic.deinit(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = atomic.file.writer(io, &buffer);
+    var hashing: HashingWriter = .{ .underlying = &writer.interface };
+    try writeJsonTo(&hashing.writer, documents);
+    try writer.interface.flush();
+    try atomic.replace(io);
+    return hashing.finish();
+}
+
 pub fn writeOverlayCounted(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -532,13 +597,7 @@ pub fn writeOverlayCounted(
         try documents.append(allocator, document);
     }
 
-    var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
-    defer atomic.deinit(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = atomic.file.writer(io, &buffer);
-    try writeJsonTo(&writer.interface, documents.items);
-    try writer.interface.flush();
-    try atomic.replace(io);
+    _ = try writeDocumentsHashed(io, staged_dir, documents.items);
 }
 
 pub fn freeDocument(a: std.mem.Allocator, d: Document) void {
