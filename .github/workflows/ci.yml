@@ -326,6 +326,54 @@ jobs:
             ${{ runner.temp }}/release-html-smoke-gate.json
             ${{ runner.temp }}/release-html-smoke-gate.log
 
+  # Bounded Linux-only ReleaseFast performance regression gate (#1218). Keeps
+  # scarce hosted macOS runners free while gating deterministic counters,
+  # required --timings phases, paired within-run phase ratios, and 10x corpus
+  # scaling against tools/benchmark/baselines/ci-gate-v2.json. Always uploads
+  # report.json, environment.json, gate-result.json, and raw phase/stderr logs
+  # so any failure is debuggable without rerunning.
+  benchmark-gate:
+    name: benchmark-gate (Linux, ReleaseFast)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Zig
+        uses: drawmeanelephant/zig-zouave@2d8510d62b517fa786279562cf8b1bdcf0c47b9f
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: ReleaseFast benchmark regression gate
+        run: |
+          set +e
+          bash scripts/gate-benchmark.sh >"$RUNNER_TEMP/benchmark-gate.log" 2>&1
+          rc=$?
+          set -e
+          tail -1 "$RUNNER_TEMP/benchmark-gate.log" > "$RUNNER_TEMP/benchmark-gate.json"
+          node scripts/gate-summary.mjs "$RUNNER_TEMP/benchmark-gate.log" "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/benchmark-gate.log"
+          exit "$rc"
+
+      - name: Upload benchmark gate artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-gate-artifacts
+          path: |
+            ${{ runner.temp }}/benchmark-gate.json
+            ${{ runner.temp }}/benchmark-gate.log
+            .zig-cache/benchmark-gate/report.json
+            .zig-cache/benchmark-gate/environment.json
+            .zig-cache/benchmark-gate/source.diff
+            .zig-cache/benchmark-gate/gate-result.json
+            .zig-cache/benchmark-gate/INCOMPLETE
+            .zig-cache/benchmark-gate/corpus-*/*.timings.json
+            .zig-cache/benchmark-gate/corpus-*/*.stderr.log
+            .zig-cache/benchmark-gate/corpus-*/.boris-cache/watch.ndjson
+
   # Single required status check for branch protection / rulesets.
   ci:
     name: ci
@@ -338,6 +386,7 @@ jobs:
       - testdata_generator_test
       - job-runner-image
       - release-html-smoke
+      - benchmark-gate
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -351,6 +400,7 @@ jobs:
           testdata_generator_test="${{ needs.testdata_generator_test.result }}"
           job_runner_image="${{ needs.job-runner-image.result }}"
           release_html_smoke="${{ needs.release-html-smoke.result }}"
+          benchmark_gate="${{ needs.benchmark-gate.result }}"
           echo "changes result: ${changes}"
           echo "build-and-test result: ${build_and_test}"
           echo "editor-test result: ${editor_test}"
@@ -359,6 +409,7 @@ jobs:
           echo "testdata-generator-test result: ${testdata_generator_test}"
           echo "job-runner-image result: ${job_runner_image}"
           echo "release-html-smoke result: ${release_html_smoke}"
+          echo "benchmark-gate result: ${benchmark_gate}"
           test "${build_and_test}" = "success"
           test "${editor_test}" = "success"
           # The lint lane must actually succeed: a skip must never read as green.
@@ -369,6 +420,8 @@ jobs:
           # Same for the release smoke: it is the only guard against a release-only
           # crash, so a skip must never read as green.
           test "${release_html_smoke}" = "success"
+          # Bounded ReleaseFast performance regression gate (Linux-only): must succeed.
+          test "${benchmark_gate}" = "success"
           # Change detection is a load-bearing input for the conditional lanes:
           # if it fails, those lanes skip and the skips read green below, so a
           # failed `changes` must fail the aggregate outright.

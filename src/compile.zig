@@ -947,7 +947,8 @@ pub const RenderOptions = struct {
 };
 
 const PagePublishOutcome = enum {
-    staged,
+    staged_direct,
+    staged_atomic,
     reused_unchanged,
 };
 
@@ -1215,7 +1216,7 @@ pub fn renderAndPublishPage(
     page_index: usize,
     render_opts_in: RenderOptions,
 ) !void {
-    _ = try renderAndPublishPageOutcome(
+    const outcome = try renderAndPublishPageOutcome(
         io,
         gpa,
         content_dir,
@@ -1227,6 +1228,9 @@ pub fn renderAndPublishPage(
         page_index,
         render_opts_in,
     );
+    if (outcome == .staged_atomic) {
+        if (options.timings) |t| t.bump(.stage_renames, 1);
+    }
 }
 
 fn renderAndPublishPageOutcome(
@@ -1278,7 +1282,7 @@ fn renderAndPublishPageOutcome(
         .fail_before_publish = fail_publish,
         .direct_stage = render_opts.direct_stage,
     });
-    return .staged;
+    return if (render_opts.direct_stage) .staged_direct else .staged_atomic;
 }
 
 pub const CacheEntry = compile_cache.CacheEntry;
@@ -2100,6 +2104,7 @@ const ParallelContext = struct {
     pages_written: usize = 0,
     staged_page_writes: u64 = 0,
     unchanged_page_reuses: u64 = 0,
+    intra_stage_renames: u64 = 0,
     peak_whiteboard_capacity: usize = 0,
 };
 
@@ -2162,13 +2167,18 @@ fn parallelWorker(ctx: *ParallelContext) void {
                 break;
             };
 
-            ctx.page_staged[page_index] = (outcome == .staged);
+            ctx.page_staged[page_index] = (outcome != .reused_unchanged);
             const cap = doc_arena.queryCapacity();
             ctx.mutex.lockUncancelable(ctx.io);
             switch (outcome) {
-                .staged => {
+                .staged_direct => {
                     ctx.pages_written += 1;
                     ctx.staged_page_writes += 1;
+                },
+                .staged_atomic => {
+                    ctx.pages_written += 1;
+                    ctx.staged_page_writes += 1;
+                    ctx.intra_stage_renames += 1;
                 },
                 .reused_unchanged => ctx.unchanged_page_reuses += 1,
             }
@@ -4220,6 +4230,7 @@ fn renderPages(
     var stats: CompileStats = .{};
     var staged_page_writes: u64 = 0;
     var unchanged_page_reuses: u64 = 0;
+    var intra_stage_renames: u64 = 0;
 
     if (options.timings) |t| t.start(.render);
     // Per-pass shared node maps (#726): workers/serial pages reuse them
@@ -4291,6 +4302,7 @@ fn renderPages(
         stats.pages_rendered = stats.pages_written + stats.pages_reused;
         staged_page_writes = ctx.staged_page_writes;
         unchanged_page_reuses = ctx.unchanged_page_reuses;
+        intra_stage_renames = ctx.intra_stage_renames;
         stats.peak_whiteboard_capacity = ctx.peak_whiteboard_capacity;
         stats.last_reset_capacity = 0;
 
@@ -4346,12 +4358,13 @@ fn renderPages(
                         .verified_output = &verified_outputs[page_index],
                     },
                 );
-                page_staged[page_index] = (outcome == .staged);
+                page_staged[page_index] = (outcome != .reused_unchanged);
                 stats.pages_rendered += 1;
                 switch (outcome) {
-                    .staged => {
+                    .staged_direct, .staged_atomic => {
                         stats.pages_written += 1;
                         staged_page_writes += 1;
+                        if (outcome == .staged_atomic) intra_stage_renames += 1;
                         if (!options.quiet) {
                             std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
                         }
@@ -4377,6 +4390,7 @@ fn renderPages(
     if (options.timings) |t| {
         t.bump(.staged_page_writes, staged_page_writes);
         t.bump(.unchanged_page_reuses, unchanged_page_reuses);
+        if (intra_stage_renames > 0) t.bump(.stage_renames, intra_stage_renames);
         t.stop(.render);
     }
 

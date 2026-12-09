@@ -346,16 +346,24 @@ standard discovery hint to a layout when the deployed feed URL is known:
 
 ## Benchmarking
 
-Boris performance should be measured on a stated machine, toolchain, content
-tree, optimization mode, and worker count. A single fast run is not a
-benchmark.
+Boris performance should be measured in **`ReleaseFast`**
+(`zig build -Doptimize=ReleaseFast`; the local `zig build` default stays Debug)
+on a stated machine, toolchain, content tree, optimization mode, and worker
+count. A single fast run is not a benchmark.
 
-The opt-in [benchmark harness](tools/benchmark/README.md) generates deterministic
-50-, 500-, and 2,000-page corpora and records cold builds, edited incremental
-builds, peak RSS, and `watch --serve` freshness and request TTFB. Reports include
-raw samples, warmup, median and spread, machine details, build mode, worker
-count, and binary provenance. It runs outside the normal build and CI gates.
-Cross-generator comparisons and publishable performance claims remain pending.
+The standalone [benchmark harness](tools/benchmark/README.md) generates
+deterministic corpora and records cold builds, split incremental builds
+(`incremental-leaf`, `incremental-cascade`, `incremental-include`), peak RSS,
+`--timings` phase/counter data, and `watch --serve` freshness and request TTFB.
+Reports include raw samples, warmup, median/min/max spread, machine details,
+build mode, worker count, and binary provenance. The ReleaseFast performance
+regression gate (`bash scripts/gate-benchmark.sh`, wired into the bounded Linux
+`benchmark-gate` CI lane) checks deterministic counters, required phases,
+per-iteration paired phase ratios, and 10× corpus scaling against the checked-in
+baseline
+([`tools/benchmark/baselines/ci-gate-v2.json`](tools/benchmark/baselines/ci-gate-v2.json))
+and retains full report and log artifacts on failure. Cross-generator
+comparisons and publishable comparative claims remain pending.
 
 ## Migration
 

@@ -3336,3 +3336,79 @@ test "timings: incremental HTML dependency_expand stays strictly scoped without 
     try std.testing.expectEqual(@as(u64, 0), cascade_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try kit.expectPhaseSumScope(&cascade_rec, cascade_total, &kit.incremental_html_phases, &.{});
 }
+
+test "renderAndPublishPage counts intra-stage atomic replace in stage_renames only when direct_stage is false" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/stage-renames-direct-vs-atomic", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const source_text = "---\nid: page-0\ntitle: Home\n---\n\n# Home\n\nHello.\n";
+    try writeTreeFile(io, work, "content/page-0.md", source_text);
+    const content_path = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content_path);
+    const direct_path = try std.fmt.allocPrint(gpa, "{s}/dist-direct", .{work});
+    defer gpa.free(direct_path);
+    const atomic_path = try std.fmt.allocPrint(gpa, "{s}/dist-atomic", .{work});
+    defer gpa.free(atomic_path);
+    try cwd.createDirPath(io, direct_path);
+    try cwd.createDirPath(io, atomic_path);
+
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    var db = PageDb.init(gpa, retain_arena.allocator());
+    defer db.deinit();
+    try loadAndPromote(io, gpa, &db, content_path);
+    try std.testing.expectEqual(@as(usize, 1), db.len());
+
+    var content_dir = try cwd.openDir(io, content_path, .{ .iterate = true });
+    defer content_dir.close(io);
+    var dist_direct = try cwd.openDir(io, direct_path, .{ .iterate = true });
+    defer dist_direct.close(io);
+    var dist_atomic = try cwd.openDir(io, atomic_path, .{ .iterate = true });
+    defer dist_atomic.close(io);
+
+    const layout = try assemble.Layout.split("<main>{{content}}</main>");
+    const page = &db.items()[0];
+
+    var doc_arena = std.heap.ArenaAllocator.init(gpa);
+    defer doc_arena.deinit();
+
+    var direct_rec = timings.Recorder.init(io);
+    try compile.renderAndPublishPage(io, gpa, content_dir, dist_direct, page, layout, &doc_arena, .{
+        .content_root = content_path,
+        .dist_dir = direct_path,
+        .layout_path = "layout.html",
+        .quiet = true,
+        .timings = &direct_rec,
+    }, 0, .{
+        .source_bytes = source_text,
+        .direct_stage = true,
+    });
+    try std.testing.expectEqual(@as(u64, 0), direct_rec.counters[@backingInt(timings.Counter.stage_renames)]);
+
+    _ = doc_arena.reset(.free_all);
+
+    var atomic_rec = timings.Recorder.init(io);
+    try compile.renderAndPublishPage(io, gpa, content_dir, dist_atomic, page, layout, &doc_arena, .{
+        .content_root = content_path,
+        .dist_dir = atomic_path,
+        .layout_path = "layout.html",
+        .quiet = true,
+        .timings = &atomic_rec,
+    }, 0, .{
+        .source_bytes = source_text,
+        .direct_stage = false,
+    });
+    try std.testing.expectEqual(@as(u64, 1), atomic_rec.counters[@backingInt(timings.Counter.stage_renames)]);
+
+    const direct_bytes = try dist_direct.readFileAlloc(io, "page-0.html", gpa, .unlimited);
+    defer gpa.free(direct_bytes);
+    const atomic_bytes = try dist_atomic.readFileAlloc(io, "page-0.html", gpa, .unlimited);
+    defer gpa.free(atomic_bytes);
+    try std.testing.expectEqualStrings(direct_bytes, atomic_bytes);
+}

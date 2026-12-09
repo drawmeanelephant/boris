@@ -1,0 +1,2213 @@
+{
+  "format": "boris-benchmark-baseline",
+  "schema_version": 2,
+  "name": "ci-gate-v2",
+  "provenance": {
+    "updated_at_utc": "2026-12-09T05:55:00Z",
+    "commit": "58a39edafdf8db4da6fb85b66309a663866bbcd7",
+    "boris_version": "boris/2026.12.0",
+    "binary_sha256": "f221cf378560b1018878db37e82599aa19aab9203bd294614dee079da9a7fac5",
+    "zig_version": "0.17.1",
+    "optimization": "ReleaseFast",
+    "jobs": 1,
+    "runs": 10,
+    "warmup": 2,
+    "corpus_version": 2,
+    "measured_hosts": [
+      {
+        "os": "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
+        "cpu": "AMD EPYC 7763 64-Core Processor",
+        "logical_cpus": 4
+      },
+      {
+        "os": "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
+        "cpu": "AMD EPYC 9V74 80-Core Processor",
+        "logical_cpus": 4
+      },
+      {
+        "os": "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
+        "cpu": "AMD EPYC 9V45 96-Core Processor",
+        "logical_cpus": 4
+      },
+      {
+        "os": "Linux ip-10-0-143-10 7.0.0-1018-aws #19-Ubuntu SMP PREEMPT Tue Nov 10 20:30:58 UTC 2026 x86_64 GNU/Linux",
+        "cpu": "Intel(R) Xeon(R) 6975P-C",
+        "logical_cpus": 4
+      },
+      {
+        "os": "Darwin drawmeanelephant.local 27.3.0 Darwin Kernel Version 27.3.0: Sat Nov 14 16:56:10 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T8132 arm64",
+        "cpu": "Apple M4",
+        "logical_cpus": 10
+      }
+    ],
+    "update_reason": "Wave 5 runner-class-aware gate and deterministic #1238 counter calibration from post-#1238 multi-SKU evidence (full gate runs on Azure EPYC 7763 48224265487/48227140582/48233382160 and Apple M4 at d63b0337, plus immediate pre-#1238 778fe21f vs post-#1238 58a39eda paired A/B parent:500/parent:50 runs on AWS Xeon 6975P-C 48237914575, Azure EPYC 7763 48237910799, Azure EPYC 9V74 48235800710/48235804035/48235807612, and Azure EPYC 9V45 48235810938/48237906860): (1) gate deterministic #1238 counters (staged_page_writes, unchanged_page_reuses, stage_renames, and full-nav:100 cascade/include counters, tolerance 0) so direct_stage/fresh-dir/cascade-reuse regressions fail with 0% host noise on every runner; (2) add host-invariant parent-500-cascade-render-vs-cold-render; (3) switch incremental-include stage_commit_ms checks to statistic=min to resist bimodal Azure ext4 writeback stalls (48235800710: 5/10 iterations 224-405ms vs stable min 72.2ms and 50->500 min 9.27x); (4) add disjoint runner_profiles (linux-aws-xeon-6975p, linux-azure-epyc-7763, linux-azure-epyc-9v74, linux-azure-epyc-9v45, darwin-apple-m4) over a cross-host default fallback so render/parse, X/render, and include stage_commit are calibrated per measured hardware class without cross-runner flakes (full-nav:100 post-#1238 remains directly measured on EPYC 7763 and Apple M4 only)",
+    "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh`, then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report .zig-cache/benchmark-gate/report.json --baseline tools/benchmark/baselines/ci-gate-v2.json --reason \"<why>\"`. Loosening any check is refused by default: pass `--only-tighten` after an optimization win, `--keep-slower` when consciously merging across host classes, or `--allow-loosen` only for a deliberate re-anchor. Never loosen a baseline to mask an unexplained regression."
+  },
+  "host_assumptions": {
+    "target_runner": "ubuntu-latest (bounded Linux GitHub Actions runner) and local Linux/macOS developer hosts",
+    "optimization": "ReleaseFast",
+    "jobs": 1,
+    "min_runs": 10,
+    "min_warmup": 2,
+    "zig_version_policy": "Require matching Zig major.minor series (0.17.x); allow patch-level drift between CI (0.17.0) and local developer hosts (0.17.1) while recording both versions in gate-result.json and failing closed on minor/major changes.",
+    "watch_excluded_reason": "watch-edit is excluded from the first CI regression gate because boris watch uses a 500 ms idle poll and 100 ms debounce (~5x wall-time phase jitter) and does not emit --timings phase attribution; watch correctness and lifecycle remain gated in zig build test, and boris-benchmark still runs watch-edit by default when --skip-watch is not passed.",
+    "wall_time_policy": "No absolute host wall-time assertions. Regression detection combines: (1) exact/upper-bound deterministic counters (including #1238 staged_page_writes, unchanged_page_reuses, and stage_renames) and emitted HTML bytes (zero host noise across every runner class); (2) per-iteration paired dimensionless phase ratios (`pairing: per_iteration`, `median` for CPU/mixed phases and `min` for disk-writeback-stall-prone incremental-include stage_commit over n >= 10 non-warmup iterations); (3) cross-corpus 10x scaling ratios (`pairing: unpaired_summary`, over n >= 10 non-warmup samples); and (4) explicit disjoint `runner_profiles` keyed on `(environment.os, environment.cpu)` for hardware-dependent ratio composition shifts across ubuntu-latest runner SKUs (AWS Xeon 6975P-C vs Azure EPYC 7763/9V74/9V45) and Apple M4, falling back to the cross-host `default` envelope on unrecognized hosts and failing closed on ambiguous profile matches."
+  },
+  "corpora": [
+    {
+      "profile": "parent",
+      "pages": 50,
+      "sha256": "76eb1292eb97bb170c73daf228b2c035863dc3fb95fbea0f590d077caf211bc7"
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "sha256": "7f2faa7c164ebd9055bfaf6a1b349c655420333d44acef87c92ca82d76d9f7ab"
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "sha256": "d0532d55349f4796d7e89ef5a0555682f4ff91a9adeb83c42d937eed620563d8"
+    }
+  ],
+  "required_phases": [
+    {
+      "scenario": "cold",
+      "phases": [
+        "scan",
+        "parse",
+        "graph_validate",
+        "dependency_resolve",
+        "fingerprint",
+        "render",
+        "heading_harvest",
+        "search",
+        "link_audit",
+        "inventory",
+        "stage_commit",
+        "checks",
+        "claims",
+        "touches",
+        "proof_pack"
+      ]
+    },
+    {
+      "scenario": "incremental-leaf",
+      "phases": [
+        "scan",
+        "parse",
+        "graph_validate",
+        "dependency_resolve",
+        "fingerprint",
+        "dependency_expand",
+        "render",
+        "heading_harvest",
+        "search",
+        "link_audit",
+        "inventory",
+        "stage_commit",
+        "checks",
+        "claims",
+        "touches",
+        "proof_pack"
+      ]
+    },
+    {
+      "scenario": "incremental-cascade",
+      "phases": [
+        "scan",
+        "parse",
+        "graph_validate",
+        "dependency_resolve",
+        "fingerprint",
+        "dependency_expand",
+        "render",
+        "heading_harvest",
+        "search",
+        "link_audit",
+        "inventory",
+        "stage_commit",
+        "checks",
+        "claims",
+        "touches",
+        "proof_pack"
+      ]
+    },
+    {
+      "scenario": "incremental-include",
+      "phases": [
+        "scan",
+        "parse",
+        "graph_validate",
+        "dependency_resolve",
+        "fingerprint",
+        "dependency_expand",
+        "render",
+        "heading_harvest",
+        "search",
+        "link_audit",
+        "inventory",
+        "stage_commit",
+        "checks",
+        "claims",
+        "touches",
+        "proof_pack"
+      ]
+    }
+  ],
+  "counter_checks": [
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "page_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "include_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "link_resolutions",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1499,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 0,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1013,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1013,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 502,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "rendered_html_bytes",
+      "unit": "bytes",
+      "comparator": "max",
+      "baseline": 659357,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "hash_bytes",
+      "unit": "bytes",
+      "comparator": "max",
+      "baseline": 619721,
+      "tolerance": 0,
+      "tolerance_pct": 5
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "page_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "include_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 499,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1024,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1020,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 5,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "page_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "include_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 0,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1024,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1020,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 5,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "page_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "include_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 0,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1024,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1020,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 504,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "page_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 100,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "include_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "link_resolutions",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 10299,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 100,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 0,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 213,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 213,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 102,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "rendered_html_bytes",
+      "unit": "bytes",
+      "comparator": "max",
+      "baseline": 921347,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "hash_bytes",
+      "unit": "bytes",
+      "comparator": "max",
+      "baseline": 123543,
+      "tolerance": 0,
+      "tolerance_pct": 5
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 99,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 224,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 220,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 5,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "cold",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 3,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 9,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "unchanged_page_reuses",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 499,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 9,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 500,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "parent",
+      "pages": 500,
+      "scenario": "incremental-include",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 508,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 100,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "cold",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 3,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-leaf",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 9,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 100,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 0,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 224,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 220,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 5,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 1,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "unchanged_page_reuses",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 99,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-cascade",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 9,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "dirty_pages",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 100,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "cached_page_skips",
+      "unit": "count",
+      "comparator": "exact",
+      "baseline": 0,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "output_reads",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 224,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "output_hashes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 220,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "committed_files",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 104,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "staged_page_writes",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 100,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    },
+    {
+      "profile": "full-nav",
+      "pages": 100,
+      "scenario": "incremental-include",
+      "metric": "stage_renames",
+      "unit": "count",
+      "comparator": "max",
+      "baseline": 108,
+      "tolerance": 0,
+      "tolerance_pct": 0
+    }
+  ],
+  "phase_ratio_checks": [
+    {
+      "id": "parent-500-cold-scan-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "scan_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0433,
+      "max_multiplier": 1.6,
+      "additive_floor": 0.01
+    },
+    {
+      "id": "parent-500-cold-parse-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "parse_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.3007,
+      "max_multiplier": 1.35,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-render-vs-parse",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "render_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "parse_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 4.5888,
+      "max_multiplier": 1.25,
+      "additive_floor": 0.1
+    },
+    {
+      "id": "parent-500-cold-graph-validate-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "graph_validate_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0118,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.004
+    },
+    {
+      "id": "parent-500-cold-dependency-resolve-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "dependency_resolve_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.1907,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-fingerprint-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "fingerprint_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.3353,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-search-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "search_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.3587,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-link-audit-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "link_audit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0576,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-inventory-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "inventory_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0284,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-stage-commit-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0041,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-checks-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "checks_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.7235,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-claims-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "claims_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0452,
+      "max_multiplier": 1.6,
+      "additive_floor": 0.01
+    },
+    {
+      "id": "parent-500-cold-touches-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "touches_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.1515,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-proof-pack-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "proof_pack_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.3174,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-leaf-render-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-leaf",
+      "numerator_metric": "render_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0131,
+      "max_multiplier": 1.75,
+      "additive_floor": 0.008
+    },
+    {
+      "id": "parent-500-leaf-dependency-expand-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-leaf",
+      "numerator_metric": "dependency_expand_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0018,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.005
+    },
+    {
+      "id": "parent-500-leaf-fingerprint-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-leaf",
+      "numerator_metric": "fingerprint_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.4388,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-leaf-total-vs-cold-total",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-leaf",
+      "numerator_metric": "timings_total_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "timings_total_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.7533,
+      "max_multiplier": 1.35,
+      "additive_floor": 0.05
+    },
+    {
+      "id": "parent-500-cascade-dependency-expand-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-cascade",
+      "numerator_metric": "dependency_expand_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0053,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.01
+    },
+    {
+      "id": "parent-500-cascade-fingerprint-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-cascade",
+      "numerator_metric": "fingerprint_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.4353,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cascade-render-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-cascade",
+      "numerator_metric": "render_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.7639,
+      "max_multiplier": 1.18,
+      "additive_floor": 0.03
+    },
+    {
+      "id": "parent-500-cascade-stage-commit-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-cascade",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0435,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.02
+    },
+    {
+      "id": "parent-500-include-dependency-expand-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-include",
+      "numerator_metric": "dependency_expand_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0001,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.005
+    },
+    {
+      "id": "parent-500-include-stage-commit-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-include",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "min",
+      "unit": "ratio",
+      "baseline": 2.7217,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.05
+    },
+    {
+      "id": "full-nav-100-leaf-render-vs-cold-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "incremental-leaf",
+      "numerator_metric": "render_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.036,
+      "max_multiplier": 1.6,
+      "additive_floor": 0.01
+    },
+    {
+      "id": "full-nav-100-cold-search-vs-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "cold",
+      "numerator_metric": "search_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.68,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "full-nav-100-cold-link-audit-vs-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "cold",
+      "numerator_metric": "link_audit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.5,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "full-nav-100-cold-checks-vs-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "cold",
+      "numerator_metric": "checks_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 2.25,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.05
+    },
+    {
+      "id": "full-nav-100-cold-proof-pack-vs-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "cold",
+      "numerator_metric": "proof_pack_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.305,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "full-nav-100-include-stage-commit-vs-cold-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "incremental-include",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "min",
+      "unit": "ratio",
+      "baseline": 2.25,
+      "max_multiplier": 1.55,
+      "additive_floor": 0.1
+    }
+  ],
+  "scaling_checks": [
+    {
+      "id": "parent-cold-parse-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "parse_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 10.1348,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cold-render-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "render_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 11.4,
+      "max_multiplier": 1.25,
+      "additive_floor": 0.5
+    },
+    {
+      "id": "parent-cold-search-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "search_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 8.5675,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cold-link-audit-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "link_audit_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 9.791,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cold-inventory-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "inventory_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 4.2729,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cold-checks-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "checks_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 8.7763,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cold-proof-pack-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "proof_pack_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 6.4445,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cold-total-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "cold",
+      "metric": "timings_total_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 9.1124,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-leaf-fingerprint-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "fingerprint_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 10.4883,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-leaf-total-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-leaf",
+      "metric": "timings_total_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 7.5076,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cascade-fingerprint-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "fingerprint_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 10.7768,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-cascade-render-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "render_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 9.63,
+      "max_multiplier": 1.25,
+      "additive_floor": 0.5
+    },
+    {
+      "id": "parent-cascade-total-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-cascade",
+      "metric": "timings_total_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 7.7779,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    },
+    {
+      "id": "parent-include-render-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-include",
+      "metric": "render_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 11.15,
+      "max_multiplier": 1.25,
+      "additive_floor": 0.5
+    },
+    {
+      "id": "parent-include-stage-commit-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-include",
+      "metric": "stage_commit_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "min",
+      "unit": "ratio",
+      "baseline": 10.33,
+      "max_multiplier": 1.5,
+      "additive_floor": 1.5
+    },
+    {
+      "id": "parent-include-total-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-include",
+      "metric": "timings_total_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 8.8574,
+      "max_multiplier": 1.6,
+      "additive_floor": 2
+    }
+  ],
+  "runner_profiles": [
+    {
+      "id": "linux-aws-xeon-6975p",
+      "os_contains": [
+        "Linux",
+        "-aws"
+      ],
+      "cpu_contains": [
+        "6975P"
+      ],
+      "phase_ratio_overrides": [
+        {
+          "id": "parent-500-cold-parse-vs-render",
+          "baseline": 0.2613,
+          "max_multiplier": 1.4,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-render-vs-parse",
+          "baseline": 3.8264,
+          "max_multiplier": 1.15,
+          "additive_floor": 0.1
+        },
+        {
+          "id": "parent-500-cold-graph-validate-vs-render",
+          "baseline": 0.0118,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.004
+        },
+        {
+          "id": "parent-500-cold-fingerprint-vs-render",
+          "baseline": 0.3353,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-search-vs-render",
+          "baseline": 0.3587,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-checks-vs-render",
+          "baseline": 0.7235,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-touches-vs-render",
+          "baseline": 0.1515,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-proof-pack-vs-render",
+          "baseline": 0.3174,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cascade-render-vs-cold-render",
+          "baseline": 0.7639,
+          "max_multiplier": 1.18,
+          "additive_floor": 0.03
+        },
+        {
+          "id": "parent-500-cascade-stage-commit-vs-cold-render",
+          "baseline": 0.0171,
+          "max_multiplier": 2.0,
+          "additive_floor": 0.02
+        },
+        {
+          "id": "parent-500-include-stage-commit-vs-cold-render",
+          "baseline": 0.4492,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        }
+      ],
+      "scaling_overrides": [
+        {
+          "id": "parent-cold-render-50-to-500",
+          "baseline": 10.84,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-cascade-render-50-to-500",
+          "baseline": 9.55,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-include-render-50-to-500",
+          "baseline": 10.53,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-include-stage-commit-50-to-500",
+          "baseline": 9.7,
+          "max_multiplier": 1.5,
+          "additive_floor": 1.5
+        }
+      ]
+    },
+    {
+      "id": "linux-azure-epyc-7763",
+      "os_contains": [
+        "Linux",
+        "-azure"
+      ],
+      "cpu_contains": [
+        "EPYC 7763"
+      ],
+      "phase_ratio_overrides": [
+        {
+          "id": "parent-500-cold-parse-vs-render",
+          "baseline": 0.2188,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-render-vs-parse",
+          "baseline": 4.5888,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.1
+        },
+        {
+          "id": "parent-500-cold-graph-validate-vs-render",
+          "baseline": 0.0087,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.004
+        },
+        {
+          "id": "parent-500-cold-dependency-resolve-vs-render",
+          "baseline": 0.1398,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-fingerprint-vs-render",
+          "baseline": 0.2539,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-search-vs-render",
+          "baseline": 0.2482,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-link-audit-vs-render",
+          "baseline": 0.0384,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-inventory-vs-render",
+          "baseline": 0.021,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-checks-vs-render",
+          "baseline": 0.5406,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-touches-vs-render",
+          "baseline": 0.1015,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-proof-pack-vs-render",
+          "baseline": 0.2123,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-leaf-fingerprint-vs-cold-render",
+          "baseline": 0.3593,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cascade-fingerprint-vs-cold-render",
+          "baseline": 0.359,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cascade-render-vs-cold-render",
+          "baseline": 0.5288,
+          "max_multiplier": 1.35,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "parent-500-cascade-stage-commit-vs-cold-render",
+          "baseline": 0.0266,
+          "max_multiplier": 2.0,
+          "additive_floor": 0.02
+        },
+        {
+          "id": "parent-500-include-stage-commit-vs-cold-render",
+          "baseline": 1.3521,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "full-nav-100-leaf-render-vs-cold-render",
+          "baseline": 0.0242,
+          "max_multiplier": 1.6,
+          "additive_floor": 0.01
+        },
+        {
+          "id": "full-nav-100-cold-search-vs-render",
+          "baseline": 0.4074,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "full-nav-100-cold-link-audit-vs-render",
+          "baseline": 0.3044,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "full-nav-100-cold-checks-vs-render",
+          "baseline": 1.4895,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "full-nav-100-cold-proof-pack-vs-render",
+          "baseline": 0.2033,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "full-nav-100-include-stage-commit-vs-cold-render",
+          "baseline": 1.0481,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        }
+      ],
+      "scaling_overrides": [
+        {
+          "id": "parent-cold-render-50-to-500",
+          "baseline": 11.0741,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-cascade-render-50-to-500",
+          "baseline": 9.53,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-include-render-50-to-500",
+          "baseline": 10.9299,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        }
+      ]
+    },
+    {
+      "id": "linux-azure-epyc-9v74",
+      "os_contains": [
+        "Linux",
+        "-azure"
+      ],
+      "cpu_contains": [
+        "EPYC 9V74"
+      ],
+      "phase_ratio_overrides": [
+        {
+          "id": "parent-500-cold-parse-vs-render",
+          "baseline": 0.2488,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-render-vs-parse",
+          "baseline": 4.0281,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.1
+        },
+        {
+          "id": "parent-500-cold-graph-validate-vs-render",
+          "baseline": 0.0102,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.004
+        },
+        {
+          "id": "parent-500-cold-fingerprint-vs-render",
+          "baseline": 0.2702,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-search-vs-render",
+          "baseline": 0.271,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-checks-vs-render",
+          "baseline": 0.6616,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-touches-vs-render",
+          "baseline": 0.1106,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-proof-pack-vs-render",
+          "baseline": 0.2752,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cascade-render-vs-cold-render",
+          "baseline": 0.5726,
+          "max_multiplier": 1.35,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "parent-500-cascade-stage-commit-vs-cold-render",
+          "baseline": 0.0374,
+          "max_multiplier": 2.0,
+          "additive_floor": 0.02
+        },
+        {
+          "id": "parent-500-include-stage-commit-vs-cold-render",
+          "baseline": 2.5511,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        }
+      ],
+      "scaling_overrides": []
+    },
+    {
+      "id": "linux-azure-epyc-9v45",
+      "os_contains": [
+        "Linux",
+        "-azure"
+      ],
+      "cpu_contains": [
+        "EPYC 9V45"
+      ],
+      "phase_ratio_overrides": [
+        {
+          "id": "parent-500-cold-parse-vs-render",
+          "baseline": 0.243,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-render-vs-parse",
+          "baseline": 4.1884,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.1
+        },
+        {
+          "id": "parent-500-cold-graph-validate-vs-render",
+          "baseline": 0.0101,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.004
+        },
+        {
+          "id": "parent-500-cold-fingerprint-vs-render",
+          "baseline": 0.2451,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-search-vs-render",
+          "baseline": 0.2542,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-checks-vs-render",
+          "baseline": 0.622,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-touches-vs-render",
+          "baseline": 0.1073,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-proof-pack-vs-render",
+          "baseline": 0.2626,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cascade-render-vs-cold-render",
+          "baseline": 0.5337,
+          "max_multiplier": 1.35,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "parent-500-cascade-stage-commit-vs-cold-render",
+          "baseline": 0.0435,
+          "max_multiplier": 2.0,
+          "additive_floor": 0.02
+        },
+        {
+          "id": "parent-500-include-stage-commit-vs-cold-render",
+          "baseline": 2.7217,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        }
+      ],
+      "scaling_overrides": []
+    },
+    {
+      "id": "darwin-apple-m4",
+      "os_contains": [
+        "Darwin"
+      ],
+      "cpu_contains": [
+        "Apple M4"
+      ],
+      "phase_ratio_overrides": [
+        {
+          "id": "parent-500-cold-parse-vs-render",
+          "baseline": 0.3007,
+          "max_multiplier": 1.35,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-render-vs-parse",
+          "baseline": 3.47,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.1
+        },
+        {
+          "id": "parent-500-cold-graph-validate-vs-render",
+          "baseline": 0.0045,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.004
+        },
+        {
+          "id": "parent-500-cold-fingerprint-vs-render",
+          "baseline": 0.115,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-search-vs-render",
+          "baseline": 0.165,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-checks-vs-render",
+          "baseline": 0.52,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-touches-vs-render",
+          "baseline": 0.06,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cold-proof-pack-vs-render",
+          "baseline": 0.14,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "parent-500-cascade-render-vs-cold-render",
+          "baseline": 0.2726,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "parent-500-cascade-stage-commit-vs-cold-render",
+          "baseline": 0.0167,
+          "max_multiplier": 2.0,
+          "additive_floor": 0.02
+        },
+        {
+          "id": "parent-500-include-stage-commit-vs-cold-render",
+          "baseline": 1.2709,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "full-nav-100-cold-search-vs-render",
+          "baseline": 0.205,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "full-nav-100-cold-link-audit-vs-render",
+          "baseline": 0.14,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "full-nav-100-cold-checks-vs-render",
+          "baseline": 0.72,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.05
+        },
+        {
+          "id": "full-nav-100-cold-proof-pack-vs-render",
+          "baseline": 0.12,
+          "max_multiplier": 1.45,
+          "additive_floor": 0.015
+        },
+        {
+          "id": "full-nav-100-include-stage-commit-vs-cold-render",
+          "baseline": 0.7704,
+          "max_multiplier": 1.5,
+          "additive_floor": 0.05
+        }
+      ],
+      "scaling_overrides": [
+        {
+          "id": "parent-cold-render-50-to-500",
+          "baseline": 9.61,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-cascade-render-50-to-500",
+          "baseline": 9.1,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-include-render-50-to-500",
+          "baseline": 9.57,
+          "max_multiplier": 1.25,
+          "additive_floor": 0.5
+        },
+        {
+          "id": "parent-include-stage-commit-50-to-500",
+          "baseline": 9.84,
+          "max_multiplier": 1.5,
+          "additive_floor": 1.5
+        }
+      ]
+    }
+  ]
+}
