@@ -227,7 +227,9 @@ test "scale smoke: 200-page incremental edit is bounded and parallel-determinist
 
     try reviseSatellite(&work, "sequential");
     const revised = try compileSite(io, gpa, sequential_content, sequential_dist, sequential_layout, 1);
-    try std.testing.expectEqual(@as(usize, edited_cohort_count), revised.pages_written);
+    try std.testing.expectEqual(@as(usize, 2), revised.pages_written);
+    try std.testing.expectEqual(@as(usize, edited_cohort_count - 2), revised.pages_reused);
+    try std.testing.expectEqual(@as(usize, edited_cohort_count), revised.pages_rendered);
     const parent_after = try work.readFile(parent_path, gpa);
     defer gpa.free(parent_after);
     const changed_after = try work.readFile(changed_path, gpa);
@@ -254,7 +256,9 @@ test "scale smoke: 200-page incremental edit is bounded and parallel-determinist
     try std.testing.expectEqual(@as(usize, 0), parallel_unchanged.pages_written);
     try reviseSatellite(&work, "parallel");
     const parallel_revised = try compileSite(io, gpa, parallel_content, parallel_dist, parallel_layout, 4);
-    try std.testing.expectEqual(@as(usize, edited_cohort_count), parallel_revised.pages_written);
+    try std.testing.expectEqual(@as(usize, 2), parallel_revised.pages_written);
+    try std.testing.expectEqual(@as(usize, edited_cohort_count - 2), parallel_revised.pages_reused);
+    try std.testing.expectEqual(@as(usize, edited_cohort_count), parallel_revised.pages_rendered);
     const parallel_repeat = try compileSite(io, gpa, parallel_content, parallel_dist, parallel_layout, 4);
     try std.testing.expectEqual(@as(usize, 0), parallel_repeat.pages_written);
 

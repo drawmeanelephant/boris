@@ -467,11 +467,13 @@ pub fn checkCollisions(
 
 /// Copy inventoried content-local assets into `out_dir` (deterministic order).
 pub fn copyAssetsToOutput(io: Io, out_dir: Io.Dir, inv: *const SiteAssetInventory) !void {
+    var last_parent: []const u8 = "";
     for (inv.pages) |page| {
         for (page.entries) |e| {
             if (std.fs.path.dirname(e.output_rel)) |parent| {
-                if (parent.len > 0) {
+                if (parent.len > 0 and !std.mem.eql(u8, parent, last_parent)) {
                     try out_dir.createDirPath(io, parent);
+                    last_parent = parent;
                 }
             }
             try out_dir.writeFile(io, .{ .sub_path = e.output_rel, .data = e.bytes });

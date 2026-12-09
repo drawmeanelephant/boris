@@ -262,6 +262,8 @@ pub const experimental: bool = true;
 /// Counts and scratch-arena capacities observed during an HTML compile.
 pub const CompileStats = struct {
     pages_written: usize = 0,
+    pages_rendered: usize = 0,
+    pages_reused: usize = 0,
     pages_attempted: usize = 0,
     peak_whiteboard_capacity: usize = 0,
     last_reset_capacity: usize = 0,
@@ -359,6 +361,9 @@ pub const CompileOptions = struct {
     test_fail_after_sitemap_stage: bool = false,
     /// Test-only failure before the artifact inventory writer runs.
     test_fail_before_inventory_write: bool = false,
+    /// Test-only mid-commit failure injected immediately before publishing the
+    /// matching target-relative path during `publishStageTreeWithOptions`.
+    test_fail_commit_publish_path: ?[]const u8 = null,
     /// Test-only post-commit checker execution failure. Production callers
     /// leave both publication-check fault injections false.
     test_fail_publication_checks: bool = false,
@@ -575,6 +580,7 @@ pub fn compileHtmlToSink(
         defer gpa.free(html);
         try sink.emit(page.output_path, "text/html; charset=utf-8", html);
         stats.pages_written += 1;
+        stats.pages_rendered += 1;
         stats.pages_attempted += 1;
     }
     if (sources == .memory) {
@@ -930,6 +936,19 @@ pub const RenderOptions = struct {
     /// `renderPageSlots` borrows these bytes directly instead of rereading the
     /// page from disk or `options.sources`. Must outlive `doc_arena` usage.
     source_bytes: ?[]const u8 = null,
+    /// Internal: when true, `dist_dir` is a fresh private staging directory
+    /// discarded wholesale on error, so pages write directly without a
+    /// redundant intra-stage temp+rename.
+    direct_stage: bool = false,
+    /// Internal: verified on-disk live output `(size, raw_digest)` for this page
+    /// when it passed pre-expansion freshness checks. Allows skipping staging
+    /// when a cascade-dirtied page re-renders to byte-identical HTML.
+    verified_output: ?*const VerifiedPageOutput = null,
+};
+
+const PagePublishOutcome = enum {
+    staged,
+    reused_unchanged,
 };
 
 fn reportHtml4Failure(
@@ -1196,6 +1215,32 @@ pub fn renderAndPublishPage(
     page_index: usize,
     render_opts_in: RenderOptions,
 ) !void {
+    _ = try renderAndPublishPageOutcome(
+        io,
+        gpa,
+        content_dir,
+        dist_dir,
+        page,
+        layout,
+        doc_arena,
+        options,
+        page_index,
+        render_opts_in,
+    );
+}
+
+fn renderAndPublishPageOutcome(
+    io: Io,
+    gpa: std.mem.Allocator,
+    content_dir: Io.Dir,
+    dist_dir: Io.Dir,
+    page: *const DurablePage,
+    layout: assemble.Layout,
+    doc_arena: *std.heap.ArenaAllocator,
+    options: CompileOptions,
+    page_index: usize,
+    render_opts_in: RenderOptions,
+) !PagePublishOutcome {
     // The compiler-owned {{head}} slot always mirrors the configured Standard.site
     // verification, so every production render path agrees with the report.
     var render_opts = render_opts_in;
@@ -1222,9 +1267,18 @@ pub fn renderAndPublishPage(
         try checkHtml4Page(gpa, options, page, assembled, render_opts.selected_layout_path orelse options.layout_path);
     }
     const fail_publish = if (options.test_fail_publish_at) |idx| idx == page_index else false;
+    if (!fail_publish) {
+        if (render_opts.verified_output) |live| {
+            if (live.has_digest and try assemble.matchesLayoutDigest(layout, slots, live.size, &live.raw_digest)) {
+                return .reused_unchanged;
+            }
+        }
+    }
     try assemble.writePageWithSlotsOpts(io, dist_dir, page.output_path, layout, slots, .{
         .fail_before_publish = fail_publish,
+        .direct_stage = render_opts.direct_stage,
     });
+    return .staged;
 }
 
 pub const CacheEntry = compile_cache.CacheEntry;
@@ -1800,6 +1854,8 @@ pub fn compileHtmlSiteMulti(
 
         if (compileOneTarget(io, gpa, &db, plan, base_options, &shared, &site, &layout_cache)) |st| {
             total_stats.pages_written += st.pages_written;
+            total_stats.pages_rendered += st.pages_rendered;
+            total_stats.pages_reused += st.pages_reused;
             total_stats.pages_attempted += st.pages_attempted;
             if (st.peak_whiteboard_capacity > total_stats.peak_whiteboard_capacity) {
                 total_stats.peak_whiteboard_capacity = st.peak_whiteboard_capacity;
@@ -2021,6 +2077,9 @@ const ParallelContext = struct {
     source_bytes: []const []const u8,
     options: CompileOptions,
     is_dirty: []const bool,
+    verified_outputs: []const VerifiedPageOutput,
+    /// Per-page staged flag written exclusively by the worker owning `page_index`.
+    page_staged: []bool,
     site: ?*const FrozenSite,
     /// Immutable after workers start; concurrent read-only map access is safe.
     shared_node_map: ?*const wikilink.NodeMap = null,
@@ -2039,6 +2098,8 @@ const ParallelContext = struct {
 
     // Statistics (mutex-protected)
     pages_written: usize = 0,
+    staged_page_writes: u64 = 0,
+    unchanged_page_reuses: u64 = 0,
     peak_whiteboard_capacity: usize = 0,
 };
 
@@ -2068,7 +2129,7 @@ fn parallelWorker(ctx: *ParallelContext) void {
                 &inv.pages[page_index]
             else
                 null;
-            renderAndPublishPage(
+            const outcome = renderAndPublishPageOutcome(
                 ctx.io,
                 ctx.gpa,
                 ctx.content_dir,
@@ -2088,6 +2149,8 @@ fn parallelWorker(ctx: *ParallelContext) void {
                     .page_assets = page_assets,
                     .include_cache = ctx.include_cache,
                     .source_bytes = ctx.source_bytes[page_index],
+                    .direct_stage = true,
+                    .verified_output = &ctx.verified_outputs[page_index],
                 },
             ) catch |err| {
                 ctx.mutex.lockUncancelable(ctx.io);
@@ -2099,9 +2162,16 @@ fn parallelWorker(ctx: *ParallelContext) void {
                 break;
             };
 
+            ctx.page_staged[page_index] = (outcome == .staged);
             const cap = doc_arena.queryCapacity();
             ctx.mutex.lockUncancelable(ctx.io);
-            ctx.pages_written += 1;
+            switch (outcome) {
+                .staged => {
+                    ctx.pages_written += 1;
+                    ctx.staged_page_writes += 1;
+                },
+                .reused_unchanged => ctx.unchanged_page_reuses += 1,
+            }
             if (cap > ctx.peak_whiteboard_capacity) {
                 ctx.peak_whiteboard_capacity = cap;
             }
@@ -3570,10 +3640,13 @@ const default_max_retained_output_bytes: usize = 32 * 1024 * 1024;
 const VerifiedPageOutput = struct {
     has_digest: bool = false,
     size: u64 = 0,
+    raw_digest: [32]u8 = undefined,
     digest: [64]u8 = undefined,
-    /// Owned by coordinator `gpa`; null for dirty pages and pages spilled past
-    /// the retention cap. Freed immediately after `expandDirtySet` dirties a
-    /// page or as soon as the post-render overlay pass finishes consuming it.
+    /// Owned by coordinator `gpa`; null for pages that did not pass freshness
+    /// verification, pages spilled past the retention cap, or dirty pages
+    /// whose replacement bytes were staged during `renderPages`. Freed
+    /// immediately after `renderPages` stages a page or as soon as the
+    /// post-render overlay pass finishes consuming it.
     bytes: ?[]u8 = null,
 };
 
@@ -3756,20 +3829,45 @@ fn fingerprintPage(
     };
 }
 
+/// Check whether every existing progressive component of `parent_rel` under
+/// `dist_dir` is a real directory (never a symlink or non-directory). Used to
+/// ensure cached/reused live outputs never bypass H-03 symlink checks.
+fn isSafeExistingParentDir(io: Io, dist_dir: Io.Dir, parent_rel: []const u8) bool {
+    if (parent_rel.len == 0 or std.mem.eql(u8, parent_rel, ".")) return true;
+    var start: usize = 0;
+    while (start < parent_rel.len) {
+        if (parent_rel[start] == '/' or parent_rel[start] == '\\') {
+            start += 1;
+            continue;
+        }
+        const slash = std.mem.indexOfAnyPos(u8, parent_rel, start, "/\\") orelse parent_rel.len;
+        const progressive = parent_rel[0..slash];
+        if (progressive.len > 0 and !std.mem.eql(u8, progressive, ".") and !std.mem.eql(u8, progressive, "..")) {
+            const st = dist_dir.statFile(io, progressive, .{ .follow_symlinks = false }) catch return false;
+            if (st.kind != .directory) return false;
+        }
+        if (slash >= parent_rel.len) break;
+        start = slash + 1;
+    }
+    return true;
+}
+
 fn pageOutputIsFresh(
     io: Io,
     gpa: std.mem.Allocator,
-    dist_dir: Io.Dir,
+    dist_dir_opt: ?Io.Dir,
     page: DurablePage,
     options: CompileOptions,
     fingerprint: []const u8,
     selected_layout: []const u8,
     freshness_index: ?*const compile_cache.FreshnessIndex,
+    parent_safe_cache: *std.StringHashMapUnmanaged(bool),
     retained_bytes: *usize,
     retained_cap: usize,
     verified_out: *VerifiedPageOutput,
 ) bool {
     if (!options.incremental) return false;
+    const dist_dir = dist_dir_opt orelse return false;
     const index = freshness_index orelse return false;
 
     var it = index.matchChain(fingerprint, page.entity_id, page.output_path);
@@ -3781,7 +3879,8 @@ fn pageOutputIsFresh(
     var output_size: u64 = 0;
 
     var digest_checked = false;
-    var output_digest: ?[64]u8 = null;
+    var output_digest_raw: ?[32]u8 = null;
+    var output_digest_hex: ?[64]u8 = null;
     var output_bytes: ?[]u8 = null;
     defer if (output_bytes) |b| gpa.free(b);
 
@@ -3793,9 +3892,21 @@ fn pageOutputIsFresh(
 
         if (!open_checked) {
             open_checked = true;
-            if (dist_dir.openFile(io, page.output_path, .{})) |file| {
+            if (std.fs.path.dirname(page.output_path)) |parent| {
+                if (parent.len > 0) {
+                    const parent_ok = if (parent_safe_cache.get(parent)) |cached|
+                        cached
+                    else blk: {
+                        const ok = isSafeExistingParentDir(io, dist_dir, parent);
+                        parent_safe_cache.put(gpa, parent, ok) catch {};
+                        break :blk ok;
+                    };
+                    if (!parent_ok) return false;
+                }
+            }
+            if (dist_dir.openFile(io, page.output_path, .{ .follow_symlinks = false })) |file| {
                 if (file.stat(io)) |st| {
-                    if (st.size > 0) {
+                    if (st.kind == .file and st.size > 0) {
                         opened_file = file;
                         output_size = st.size;
                     } else {
@@ -3818,7 +3929,10 @@ fn pageOutputIsFresh(
             var reader = opened_file.?.reader(io, &.{});
             if (reader.interface.allocRemaining(gpa, .unlimited)) |out_bytes| {
                 if (options.timings) |t| t.bump(.output_reads, 1);
-                output_digest = cache.hexDigest(cache.hashBytes(out_bytes));
+                const raw = cache.hashBytes(out_bytes);
+                output_digest_raw = raw;
+                output_digest_hex = cache.hexDigest(raw);
+                output_size = out_bytes.len;
                 if (options.timings) |t| t.bump(.output_hashes, 1);
                 output_bytes = out_bytes;
             } else |_| {}
@@ -3826,12 +3940,13 @@ fn pageOutputIsFresh(
             opened_file = null;
         }
 
-        if (output_digest) |dig_hex| {
+        if (output_digest_hex) |dig_hex| {
             if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
                 const bytes = output_bytes.?;
                 verified_out.* = .{
                     .has_digest = true,
                     .size = bytes.len,
+                    .raw_digest = output_digest_raw.?,
                     .digest = dig_hex,
                     .bytes = null,
                 };
@@ -3862,7 +3977,7 @@ fn computeFingerprintsAndDirty(
     page_layout_bytes: []const []const u8,
     page_theme_material: []const []const u8,
     site: *const FrozenSite,
-    dist_dir: Io.Dir,
+    dist_dir: ?Io.Dir,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
 ) !FingerprintPlan {
     const fingerprints = try gpa.alloc([]const u8, db.len());
@@ -3917,6 +4032,9 @@ fn computeFingerprintsAndDirty(
             freshness_index = try compile_cache.FreshnessIndex.init(gpa, pm.value.entries);
         }
     }
+
+    var parent_safe_cache: std.StringHashMapUnmanaged(bool) = .empty;
+    defer parent_safe_cache.deinit(gpa);
 
     // Hash each distinct selected layout's bytes and theme material once per
     // target build; every page using that layout mixes the fixed-size digests.
@@ -3985,6 +4103,7 @@ fn computeFingerprintsAndDirty(
             fingerprints[page_idx],
             page_sel_paths[page_idx],
             if (freshness_index) |*idx| idx else null,
+            &parent_safe_cache,
             &retained_bytes,
             retained_cap,
             &verified_outputs[page_idx],
@@ -3999,19 +4118,15 @@ fn computeFingerprintsAndDirty(
     // Fingerprints identify changed page inputs; the shared frozen reverse
     // dependency story expands those seeds to parent/reference dependents.
     // This happens before workers and mutates only coordinator-owned state.
+    // Keep verified_outputs across renderPages so dependency-expanded pages
+    // whose assembled HTML matches their verified live bytes skip staging and
+    // feed the post-render overlay from already-verified bytes/digests; any
+    // page actually staged in renderPages clears its stale entry before the
+    // overlay pass runs.
     if (options.incremental) {
         if (options.timings) |t| t.start(.dependency_expand);
         defer if (options.timings) |t| t.stop(.dependency_expand);
         try expandDirtySet(gpa, is_dirty, db.items(), site.nodes, &shared.dep_index);
-        for (is_dirty, 0..) |dirty, i| {
-            if (dirty) {
-                if (verified_outputs[i].bytes) |b| {
-                    gpa.free(b);
-                    verified_outputs[i].bytes = null;
-                }
-                verified_outputs[i].has_digest = false;
-            }
-        }
     }
 
     return .{
@@ -4074,6 +4189,12 @@ fn validateDeferredFragmentsAndAssets(
     }
 }
 
+const RenderPagesResult = struct {
+    stats: CompileStats,
+    staged_page_writes: u64 = 0,
+    unchanged_page_reuses: u64 = 0,
+};
+
 fn renderPages(
     io: Io,
     gpa: std.mem.Allocator,
@@ -4085,14 +4206,20 @@ fn renderPages(
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
     is_dirty: []const bool,
+    verified_outputs: []const VerifiedPageOutput,
+    page_staged: []bool,
     site: *const FrozenSite,
     heading_index: *wikilink.HeadingIndex,
     theme_bundle: *theme_mod.ThemeBundle,
     content_assets: *content_asset.SiteAssetInventory,
     include_cache: ?*include_mod.IncludeCache,
-) !CompileStats {
+) !RenderPagesResult {
     std.debug.assert(source_bytes.len == db.len());
+    std.debug.assert(page_staged.len == db.len());
+    @memset(page_staged, false);
     var stats: CompileStats = .{};
+    var staged_page_writes: u64 = 0;
+    var unchanged_page_reuses: u64 = 0;
 
     if (options.timings) |t| t.start(.render);
     // Per-pass shared node maps (#726): workers/serial pages reuse them
@@ -4117,6 +4244,8 @@ fn renderPages(
             .source_bytes = source_bytes,
             .options = worker_options,
             .is_dirty = is_dirty,
+            .verified_outputs = verified_outputs,
+            .page_staged = page_staged,
             .site = site,
             .shared_node_map = if (shared_wiki_map) |*m| m else null,
             .shared_doclink_map = if (shared_doclink_map) |*m| m else null,
@@ -4158,13 +4287,21 @@ fn renderPages(
 
         stats.pages_attempted = db.len();
         stats.pages_written = ctx.pages_written;
+        stats.pages_reused = @intCast(ctx.unchanged_page_reuses);
+        stats.pages_rendered = stats.pages_written + stats.pages_reused;
+        staged_page_writes = ctx.staged_page_writes;
+        unchanged_page_reuses = ctx.unchanged_page_reuses;
         stats.peak_whiteboard_capacity = ctx.peak_whiteboard_capacity;
         stats.last_reset_capacity = 0;
 
         for (db.items(), 0..) |page, page_idx| {
             if (is_dirty[page_idx]) {
                 if (!options.quiet) {
-                    std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    if (page_staged[page_idx]) {
+                        std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    } else {
+                        std.debug.print("  unchanged {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    }
                 }
             } else {
                 if (!options.quiet) {
@@ -4185,7 +4322,7 @@ fn renderPages(
             stats.pages_attempted += 1;
 
             if (is_dirty[page_index]) {
-                try renderAndPublishPage(
+                const outcome = try renderAndPublishPageOutcome(
                     io,
                     gpa,
                     content_dir,
@@ -4205,11 +4342,27 @@ fn renderPages(
                         .page_assets = &content_assets.pages[page_index],
                         .include_cache = include_cache,
                         .source_bytes = source_bytes[page_index],
+                        .direct_stage = true,
+                        .verified_output = &verified_outputs[page_index],
                     },
                 );
-                stats.pages_written += 1;
-                if (!options.quiet) {
-                    std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                page_staged[page_index] = (outcome == .staged);
+                stats.pages_rendered += 1;
+                switch (outcome) {
+                    .staged => {
+                        stats.pages_written += 1;
+                        staged_page_writes += 1;
+                        if (!options.quiet) {
+                            std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                        }
+                    },
+                    .reused_unchanged => {
+                        stats.pages_reused += 1;
+                        unchanged_page_reuses += 1;
+                        if (!options.quiet) {
+                            std.debug.print("  unchanged {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                        }
+                    },
                 }
             } else {
                 if (!options.quiet) {
@@ -4221,9 +4374,17 @@ fn renderPages(
             if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
         }
     }
-    if (options.timings) |t| t.stop(.render);
+    if (options.timings) |t| {
+        t.bump(.staged_page_writes, staged_page_writes);
+        t.bump(.unchanged_page_reuses, unchanged_page_reuses);
+        t.stop(.render);
+    }
 
-    return stats;
+    return .{
+        .stats = stats,
+        .staged_page_writes = staged_page_writes,
+        .unchanged_page_reuses = unchanged_page_reuses,
+    };
 }
 
 fn writeIncrementalCaches(
@@ -4236,8 +4397,8 @@ fn writeIncrementalCaches(
     page_sel_paths: []const []const u8,
     verified_outputs: []const VerifiedPageOutput,
     heading_snapshot: *const HeadingHarvestSnapshot,
-) !void {
-    if (!options.incremental) return;
+) !u64 {
+    if (!options.incremental) return 0;
     if (options.test_fail_cache_publish) return error.TestInjectedCachePublishFailure;
 
     const cache_entries = try gpa.alloc(CacheEntry, db.len());
@@ -4269,6 +4430,7 @@ fn writeIncrementalCaches(
     try m_writer.flush();
 
     try atomic_manifest.replace(io);
+    if (options.timings) |t| t.bump(.stage_renames, 1);
 
     // Persist heading harvest for the next incremental run (#58).
     {
@@ -4282,27 +4444,31 @@ fn writeIncrementalCaches(
         try writeHeadingHarvestCache(gpa, &hh_writer.interface, heading_snapshot.entries);
         try hh_writer.flush();
         try atomic_hh.replace(io);
+        if (options.timings) |t| t.bump(.stage_renames, 1);
     }
+    return 2;
 }
 
 const SiteOverlay = struct {
     wke: ?standard_site_emit.WellKnownEmission = null,
     prior_emitted: bool = false,
+    staged_files: u64 = 0,
 
     fn deinit(self: *SiteOverlay, gpa: std.mem.Allocator) void {
         if (self.wke) |*w| w.deinit(gpa);
     }
 };
 
-/// Single coordinator-sequential post-render overlay pass (#1206).
+/// Single coordinator-sequential post-render overlay pass (#1206 + #1211).
 ///
-/// Each page's HTML bytes are visited once: clean cached pages within the
-/// retention cap reuse the verified bytes already read during freshness
-/// verification; dirty pages are read once from `stage_dir` and hashed once;
-/// spilled clean pages are read once from `dist_dir` while reusing their
-/// verified digest. Those bytes feed rendered-search extraction, output link
-/// auditing, incremental manifest digests, sitemap verification, and artifact
-/// inventory without repeated overlay scans.
+/// Each page's HTML bytes are visited once: unstaged pages (clean cached pages
+/// and dependency-expanded unchanged reuses) within the retention cap reuse the
+/// verified bytes already read during freshness verification; actually-staged
+/// pages are read once from `stage_dir` and hashed once; spilled unstaged pages
+/// are read once directly from `dist_dir` (never probing `stage_dir`) while
+/// reusing their verified digest. Those bytes feed rendered-search extraction,
+/// output link auditing, incremental manifest digests, sitemap verification,
+/// and artifact inventory without repeated overlay scans.
 ///
 /// Post-commit evidence (`publication_checks`, `publication_claims`,
 /// `publication_touches`, `publication_proof_pack`, and `evidence_state`)
@@ -4314,10 +4480,10 @@ fn runPostRenderOverlay(
     db: *const PageDb,
     options: CompileOptions,
     stage_dir: Io.Dir,
-    dist_dir: Io.Dir,
+    dist_dir_opt: ?Io.Dir,
     fingerprints: []const []const u8,
     page_sel_paths: []const []const u8,
-    is_dirty: []const bool,
+    page_staged: []const bool,
     verified_outputs: []VerifiedPageOutput,
     heading_snapshot: *const HeadingHarvestSnapshot,
     theme_bundle: *const theme_mod.ThemeBundle,
@@ -4329,12 +4495,16 @@ fn runPostRenderOverlay(
         return error.TestInjectedCachePublishFailure;
     }
 
+    const live_overlay_dir = dist_dir_opt orelse stage_dir;
+    var staged_files: u64 = 0;
+
     var feed_precomputed: ?artifact_inventory.Precomputed = null;
     if (options.feed) |feed| {
         const bytes = try renderTargetFeed(gpa, db, options);
         defer gpa.free(bytes);
         if (std.fs.path.dirname(feed.path)) |parent| try stage_dir.createDirPath(io, parent);
         try stage_dir.writeFile(io, .{ .sub_path = feed.path, .data = bytes });
+        staged_files += 1;
         feed_precomputed = .{
             .bytes = bytes.len,
             .sha256 = cache.hexDigest(cache.hashBytes(bytes)),
@@ -4393,10 +4563,10 @@ fn runPostRenderOverlay(
         defer if (owned_html) |b| gpa.free(b);
 
         if (verified_outputs[page_idx].bytes) |retained| {
-            std.debug.assert(!is_dirty[page_idx] and verified_outputs[page_idx].has_digest);
+            std.debug.assert(!page_staged[page_idx] and verified_outputs[page_idx].has_digest);
             owned_html = retained;
             verified_outputs[page_idx].bytes = null;
-        } else if (is_dirty[page_idx]) {
+        } else if (page_staged[page_idx]) {
             const bytes = readFileAlloc(io, stage_dir, page.output_path, gpa) catch |err| switch (err) {
                 error.FileNotFound => {
                     if (page.status != .draft) return error.FileNotFound;
@@ -4409,19 +4579,22 @@ fn runPostRenderOverlay(
             };
             owned_html = bytes;
             if (options.timings) |t| t.bump(.output_reads, 1);
-            const digest = cache.hexDigest(cache.hashBytes(bytes));
+            const raw = cache.hashBytes(bytes);
+            const digest = cache.hexDigest(raw);
             if (options.timings) |t| t.bump(.output_hashes, 1);
             verified_outputs[page_idx] = .{
                 .has_digest = true,
                 .size = bytes.len,
+                .raw_digest = raw,
                 .digest = digest,
                 .bytes = null,
             };
         } else {
-            // Clean cached page spilled past the retained-bytes cap: read
-            // directly from `dist_dir` (never probing `stage_dir`) and reuse
-            // its already-verified digest unless the length changed.
-            const bytes = readFileAlloc(io, dist_dir, page.output_path, gpa) catch |err| switch (err) {
+            // Unstaged page (clean cached or unchanged cascade reuse) spilled
+            // past the retained-bytes cap: read once directly from `dist_dir`
+            // (never probing `stage_dir`) and reuse its verified digest unless
+            // the length changed.
+            const bytes = readFileAlloc(io, live_overlay_dir, page.output_path, gpa) catch |err| switch (err) {
                 error.FileNotFound => {
                     if (page.status != .draft) return error.FileNotFound;
                     if (std.mem.endsWith(u8, page.output_path, ".html")) {
@@ -4434,11 +4607,13 @@ fn runPostRenderOverlay(
             owned_html = bytes;
             if (options.timings) |t| t.bump(.output_reads, 1);
             if (!verified_outputs[page_idx].has_digest or bytes.len != verified_outputs[page_idx].size) {
-                const digest = cache.hexDigest(cache.hashBytes(bytes));
+                const raw = cache.hashBytes(bytes);
+                const digest = cache.hexDigest(raw);
                 if (options.timings) |t| t.bump(.output_hashes, 1);
                 verified_outputs[page_idx] = .{
                     .has_digest = true,
                     .size = bytes.len,
+                    .raw_digest = raw,
                     .digest = digest,
                     .bytes = null,
                 };
@@ -4465,7 +4640,7 @@ fn runPostRenderOverlay(
         }
     }
 
-    try writeIncrementalCaches(
+    staged_files += try writeIncrementalCaches(
         io,
         gpa,
         db,
@@ -4481,7 +4656,11 @@ fn runPostRenderOverlay(
         if (options.timings) |t| t.start(.search);
         defer if (options.timings) |t| t.stop(.search);
         const written = try search_index.writeDocumentsHashed(io, stage_dir, search_docs.items);
-        if (options.timings) |t| t.bump(.output_hashes, 1);
+        if (options.timings) |t| {
+            t.bump(.output_hashes, 1);
+            t.bump(.stage_renames, 1);
+        }
+        staged_files += 1;
         break :blk .{
             .bytes = written.bytes,
             .sha256 = cache.hexDigest(written.digest),
@@ -4498,7 +4677,11 @@ fn runPostRenderOverlay(
             options.site_url.?,
             sitemap_page_paths.items,
         );
-        if (options.timings) |t| t.bump(.output_hashes, 1);
+        if (options.timings) |t| {
+            t.bump(.output_hashes, 1);
+            t.bump(.stage_renames, 1);
+        }
+        staged_files += 1;
         sitemap_precomputed = .{
             .bytes = written.bytes,
             .sha256 = cache.hexDigest(written.digest),
@@ -4507,20 +4690,28 @@ fn runPostRenderOverlay(
     }
     if (options.sitemap_path != null or prior_sitemap_marker_present) {
         try stageSitemapOwnership(io, stage_dir, options.sitemap_path);
+        if (options.timings) |t| t.bump(.stage_renames, 1);
+        staged_files += 1;
     }
 
     var wke: ?standard_site_emit.WellKnownEmission = null;
     errdefer if (wke) |*w| w.deinit(gpa);
     var prior_emitted = false;
     if (options.standard_site_verification) |ctx| {
-        prior_emitted = (try standard_site_emit.readPriorOwnershipCounted(
-            io,
-            gpa,
-            dist_dir,
-            if (options.timings) |t| t.counterPtr(.output_reads) else null,
-        )).emitted;
+        if (dist_dir_opt) |dist_dir| {
+            prior_emitted = (try standard_site_emit.readPriorOwnershipCounted(
+                io,
+                gpa,
+                dist_dir,
+                if (options.timings) |t| t.counterPtr(.output_reads) else null,
+            )).emitted;
+        }
         wke = try standard_site_emit.writeWellKnownOverlay(io, gpa, stage_dir, ctx.surfaces);
+        if (options.timings) |t| t.bump(.stage_renames, 1);
+        staged_files += 1;
         try standard_site_emit.stageOwnership(io, stage_dir, ctx.surfaces.well_known.emittable);
+        if (options.timings) |t| t.bump(.stage_renames, 1);
+        staged_files += 1;
     }
 
     {
@@ -4536,7 +4727,7 @@ fn runPostRenderOverlay(
         db,
         options,
         stage_dir,
-        dist_dir,
+        live_overlay_dir,
         verified_outputs,
         search_precomputed,
         sitemap_precomputed,
@@ -4545,8 +4736,9 @@ fn runPostRenderOverlay(
         content_assets,
         static_entries,
     );
+    staged_files += 1;
 
-    return .{ .wke = wke, .prior_emitted = prior_emitted };
+    return .{ .wke = wke, .prior_emitted = prior_emitted, .staged_files = staged_files };
 }
 
 fn writeInventoryOverlay(
@@ -4674,6 +4866,7 @@ fn writeInventoryOverlay(
             .output_hashes = t.counterPtr(.output_hashes),
         } else .{},
     );
+    if (options.timings) |t| t.bump(.stage_renames, 1);
 }
 
 fn commitStagedTree(
@@ -4685,8 +4878,12 @@ fn commitStagedTree(
     prior_sitemap_path: ?[]const u8,
     sitemap_path: ?[]const u8,
     dist_dir_rel: []const u8,
+    test_fail_commit_publish_path: ?[]const u8,
     recorder: ?*timings.Recorder,
 ) !void {
+    if (recorder) |t| t.start(.stage_commit);
+    defer if (recorder) |t| t.stop(.stage_commit);
+
     // Move an obsolete compiler-owned sitemap aside immediately before commit.
     // A failed commit restores it; a successful commit removes the backup with
     // checked I/O rather than leaving best-effort post-commit debris.
@@ -4715,16 +4912,28 @@ fn commitStagedTree(
 
     // Search, sitemap, and ownership metadata are members of the same staged
     // target commit as HTML.
-    compile_stage.publishStageTreeCounted(
+    var publish_stats: compile_stage.PublishStats = .{};
+    defer if (recorder) |t| {
+        t.bump(.committed_files, publish_stats.committed_files);
+        t.bump(.stage_renames, publish_stats.renames);
+    };
+    compile_stage.publishStageTreeWithOptions(
         io,
         gpa,
         stage_dir,
         dist_dir,
-        artifact_inventory.output_path,
-        if (recorder) |t| t.counterPtr(.committed_files) else null,
+        .{
+            .deferred_path = artifact_inventory.output_path,
+            .stats = &publish_stats,
+            .test_fail_before_publish_path = test_fail_commit_publish_path,
+        },
     ) catch |err| {
         if (sitemap_backed_up) {
             try cwd.rename(sitemap_backup_rel, dist_dir, prior_sitemap_path.?, io);
+            // Restore the ownership marker too in case `.boris-cache/sitemap-output-path`
+            // was already promoted before the failing payload, so a subsequent retry
+            // still sees and cleans up `prior_sitemap_path`.
+            stageSitemapOwnership(io, dist_dir, prior_sitemap_path) catch {};
         }
         return err;
     };
@@ -5027,48 +5236,81 @@ fn compilePagesInner(
 
     // Publication begins here. No code above this boundary creates, removes,
     // or mutates the selected target or sibling staging tree.
-    try cwd.createDirPath(io, options.dist_dir);
     // Re-check for symlink swap after validation (TOCTOU shrink — issue #11).
     try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, options.dist_dir);
-    var dist_dir = try cwd.openDir(io, options.dist_dir, .{ .iterate = true });
-    defer dist_dir.close(io);
+
+    const has_trailing_sep = options.dist_dir.len > 0 and
+        (options.dist_dir[options.dist_dir.len - 1] == '/' or options.dist_dir[options.dist_dir.len - 1] == '\\');
+    const dist_basename = std.fs.path.basename(options.dist_dir);
+    const can_use_fresh_target = !has_trailing_sep and
+        dist_basename.len > 0 and
+        !std.mem.eql(u8, dist_basename, ".") and
+        !std.mem.eql(u8, dist_basename, "..") and
+        options.test_fail_commit_publish_path == null;
+
+    var fresh_target = false;
+    if (can_use_fresh_target) {
+        if (cwd.statFile(io, options.dist_dir, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.TargetOutputSymlink;
+        } else |err| switch (err) {
+            error.FileNotFound => fresh_target = true,
+            else => return err,
+        }
+    }
+
+    var dist_dir_opt: ?Io.Dir = null;
+    defer if (dist_dir_opt) |d| d.close(io);
+    if (!fresh_target) {
+        try cwd.createDirPath(io, options.dist_dir);
+        try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, options.dist_dir);
+        dist_dir_opt = try cwd.openDir(io, options.dist_dir, .{ .iterate = true });
+    }
 
     const output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null;
-    var prior_sitemap = try readPriorSitemapOwnership(io, gpa, dist_dir, output_reads_counter);
+    var prior_sitemap: PriorSitemapOwnership = if (dist_dir_opt) |dist_dir|
+        try readPriorSitemapOwnership(io, gpa, dist_dir, output_reads_counter)
+    else
+        .{};
     defer prior_sitemap.deinit(gpa);
 
     // Best-effort: remove orphan createFileAtomic temps left by interrupted runs.
-    assemble.scrubStaleAtomicTemps(io, dist_dir, gpa);
+    if (dist_dir_opt) |dist_dir| {
+        assemble.scrubStaleAtomicTemps(io, dist_dir, gpa);
+    }
 
     // Sibling staging: render dirty pages here; commit only after full target success.
     const stage_rel = try stageRelForDist(gpa, options.dist_dir);
     defer gpa.free(stage_rel);
+    var stage_dir_moved = false;
     cwd.deleteTree(io, stage_rel) catch {};
     try cwd.createDirPath(io, stage_rel);
-    errdefer cwd.deleteTree(io, stage_rel) catch {};
+    errdefer if (!stage_dir_moved) cwd.deleteTree(io, stage_rel) catch {};
     try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, stage_rel);
+    if (fresh_target) {
+        // Re-check parents created by `createDirPath(stage_rel)` against symlink swaps.
+        try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, options.dist_dir);
+    }
 
-    var stage_dir = try cwd.openDir(io, stage_rel, .{ .iterate = true });
-    defer stage_dir.close(io);
+    var stage_dir_opt: ?Io.Dir = try cwd.openDir(io, stage_rel, .{ .iterate = true });
+    defer if (stage_dir_opt) |d| d.close(io);
+    const stage_dir = stage_dir_opt.?;
 
     // Assets are target-owned members of the same staging transaction.
+    var staged_file_count: u64 = 0;
     try theme_mod.copyAssetsToOutput(io, stage_dir, theme_bundle.assets);
+    staged_file_count += theme_bundle.assets.len;
     try content_asset.copyAssetsToOutput(io, stage_dir, &content_assets);
+    for (content_assets.pages) |page_assets| staged_file_count += page_assets.entries.len;
     if (static_entries.len > 0) {
         try static_files.copyToStage(io, cwd, stage_dir, options.static_dir.?, static_entries);
+        staged_file_count += static_entries.len;
     }
 
-    var cache_state = loadIncrementalCacheState(io, gpa, dist_dir, options.incremental, output_reads_counter);
+    var cache_state = if (dist_dir_opt) |dist_dir|
+        loadIncrementalCacheState(io, gpa, dist_dir, options.incremental, output_reads_counter)
+    else
+        IncrementalCacheState{};
     defer cache_state.deinit(gpa);
-
-    // Precreate output directories under staging
-    {
-        var paths: std.ArrayList([]const u8) = .empty;
-        defer paths.deinit(gpa);
-        try paths.ensureTotalCapacity(gpa, db.len());
-        for (db.items()) |p| try paths.append(gpa, p.output_path);
-        try assemble.precreateOutputDirs(io, stage_dir, gpa, paths.items);
-    }
 
     var fp_plan = try computeFingerprintsAndDirty(
         io,
@@ -5081,12 +5323,26 @@ fn compilePagesInner(
         page_layout_bytes,
         page_theme_material,
         site,
-        dist_dir,
+        dist_dir_opt,
         cache_state.parsed_manifest,
     );
     defer fp_plan.deinit(gpa);
     const fingerprints = fp_plan.fingerprints;
     const is_dirty = fp_plan.is_dirty;
+
+    // Precreate output directories under staging only for dirty pages that do
+    // not have a verified live output to reuse; cascade-dirtied pages whose
+    // assembled bytes end up changing create their parent dir on demand.
+    {
+        var dirty_paths: std.ArrayList([]const u8) = .empty;
+        defer dirty_paths.deinit(gpa);
+        for (db.items(), 0..) |p, i| {
+            if (is_dirty[i] and !fp_plan.verified_outputs[i].has_digest) {
+                try dirty_paths.append(gpa, p.output_path);
+            }
+        }
+        try assemble.precreateOutputDirs(io, stage_dir, gpa, dirty_paths.items);
+    }
 
     var heading_indexes = try runHeadingHarvest(
         io,
@@ -5129,7 +5385,10 @@ fn compilePagesInner(
         t.bump(.cached_page_skips, cached_count);
     }
 
-    const stats = try renderPages(
+    const page_staged = try gpa.alloc(bool, db.len());
+    defer gpa.free(page_staged);
+
+    const render_res = try renderPages(
         io,
         gpa,
         content_dir,
@@ -5140,12 +5399,31 @@ fn compilePagesInner(
         page_layouts,
         page_sel_paths,
         is_dirty,
+        fp_plan.verified_outputs,
+        page_staged,
         site,
         &heading_indexes.index,
         &theme_bundle,
         &content_assets,
         &include_cache,
     );
+    const stats = render_res.stats;
+    staged_file_count += render_res.staged_page_writes;
+
+    // Any dirty page that actually changed and staged replacement HTML must
+    // drop its pre-expansion verified live bytes/digest before the post-render
+    // overlay pass reads the newly staged bytes from `stage_dir`. Unchanged
+    // reused pages keep their verified bytes/digest so the overlay consumes
+    // them with zero extra reads or hashes.
+    for (page_staged, 0..) |staged, i| {
+        if (staged) {
+            if (fp_plan.verified_outputs[i].bytes) |b| {
+                gpa.free(b);
+                fp_plan.verified_outputs[i].bytes = null;
+            }
+            fp_plan.verified_outputs[i].has_digest = false;
+        }
+    }
 
     var site_overlay = try runPostRenderOverlay(
         io,
@@ -5153,10 +5431,10 @@ fn compilePagesInner(
         db,
         options,
         stage_dir,
-        dist_dir,
+        dist_dir_opt,
         fingerprints,
         page_sel_paths,
-        is_dirty,
+        page_staged,
         fp_plan.verified_outputs,
         &heading_indexes.snapshot,
         &theme_bundle,
@@ -5165,14 +5443,69 @@ fn compilePagesInner(
         prior_sitemap.marker_present,
     );
     defer site_overlay.deinit(gpa);
+    staged_file_count += site_overlay.staged_files;
 
     // Prior static-file and feed ownership is read from the committed inventory
     // once before the swap so stale files can be scrubbed after a successful
     // commit (#804). An unreadable inventory declares no prior ownership.
-    var prior_cleanup = try static_files.readPriorCleanupPathsCounted(io, gpa, dist_dir, options.target_name, output_reads_counter);
+    var prior_cleanup: static_files.PriorCleanupPaths = if (dist_dir_opt) |dist_dir|
+        try static_files.readPriorCleanupPathsCounted(io, gpa, dist_dir, options.target_name, output_reads_counter)
+    else
+        .{};
     defer prior_cleanup.deinit(gpa);
 
-    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir, options.timings);
+    var committed_via_fresh_dir = false;
+    if (fresh_target) {
+        if (options.timings) |t| t.start(.stage_commit);
+        var fresh_stats: compile_stage.PublishStats = .{};
+        const fresh_res = compile_stage.tryPublishFreshStageDir(
+            io,
+            gpa,
+            cwd,
+            stage_rel,
+            options.dist_dir,
+            &stage_dir_opt,
+            &fresh_stats,
+        ) catch |err| {
+            if (options.timings) |t| t.stop(.stage_commit);
+            return err;
+        };
+        if (fresh_res == .published) {
+            stage_dir_moved = true;
+            committed_via_fresh_dir = true;
+            if (options.timings) |t| {
+                t.bump(.committed_files, staged_file_count);
+                t.bump(.stage_renames, fresh_stats.renames);
+                t.stop(.stage_commit);
+            }
+            dist_dir_opt = try cwd.openDir(io, options.dist_dir, .{ .iterate = true });
+        } else {
+            if (options.timings) |t| t.stop(.stage_commit);
+            if (stage_dir_opt == null) {
+                stage_dir_opt = try cwd.openDir(io, stage_rel, .{ .iterate = true });
+            }
+            try cwd.createDirPath(io, options.dist_dir);
+            try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, options.dist_dir);
+            dist_dir_opt = try cwd.openDir(io, options.dist_dir, .{ .iterate = true });
+        }
+    }
+
+    const dist_dir = dist_dir_opt.?;
+    if (!committed_via_fresh_dir) {
+        try commitStagedTree(
+            io,
+            gpa,
+            cwd,
+            stage_dir_opt.?,
+            dist_dir,
+            prior_sitemap.path,
+            options.sitemap_path,
+            options.dist_dir,
+            options.test_fail_commit_publish_path,
+            options.timings,
+        );
+    }
+
     for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns.
         if (options.feed) |feed| if (std.mem.eql(u8, path, feed.path)) continue;
@@ -5209,10 +5542,16 @@ fn compilePagesInner(
         try publishStandardSiteReport(io, gpa, db, dist_dir, page_layouts, ctx, &site_overlay.wke.?, site_overlay.prior_emitted);
     }
 
-    try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries);
+    if (!committed_via_fresh_dir) {
+        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries);
 
-    // Drop staging tree (errdefer also cleans on earlier failure).
-    cwd.deleteTree(io, stage_rel) catch {};
+        // Drop staging tree (errdefer also cleans on earlier failure).
+        if (stage_dir_opt) |d| {
+            d.close(io);
+            stage_dir_opt = null;
+        }
+        cwd.deleteTree(io, stage_rel) catch {};
+    }
 
     try publishEvidenceReports(io, gpa, dist_dir, options);
 
@@ -5498,6 +5837,7 @@ test "freezeSiteFromPageDb rejects duplicate and case-colliding ids without muta
 test {
     _ = @import("html4_strict.zig");
     _ = @import("compile_cache.zig");
+    _ = @import("compile_stage.zig");
     _ = @import("compile_test_kit.zig");
     _ = @import("compile_site_core_test.zig");
     _ = @import("compile_failures_parallel_test.zig");

@@ -39,9 +39,10 @@ size (`>= 2`) for tool validation. `--profile` selects `parent` (default), `full
 `both`. `--runs` requires at least ten; `--warmup` requires at least one.
 
 Read `report.json` (schema version 2) for the environment, binary hash, corpus
-hashes per profile, raw samples (including `--timings` phase durations and
-`dirty_pages` / `cached_page_skips` / `output_reads` / `output_hashes` /
-`committed_files` counters), and median/minimum/maximum summaries. Warmup
+hashes per profile, raw samples (including `--timings` phase durations such as
+`stage_commit_ms` and `dirty_pages` / `cached_page_skips` / `output_reads` /
+`output_hashes` / `committed_files` / `staged_page_writes` /
+`unchanged_page_reuses` / `stage_renames` counters), and median/minimum/maximum summaries. Warmup
 samples remain in the report but are excluded from summaries. RSS is in bytes;
 all times are in milliseconds. `environment.json` records the environment before
 compilation. Watch logs live under each corpus's ignored `.boris-cache/`

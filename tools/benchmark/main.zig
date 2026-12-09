@@ -20,9 +20,13 @@ const Sample = struct {
     output_reads: ?u64 = null,
     output_hashes: ?u64 = null,
     committed_files: ?u64 = null,
+    staged_page_writes: ?u64 = null,
+    unchanged_page_reuses: ?u64 = null,
+    stage_renames: ?u64 = null,
     fingerprint_ms: ?f64 = null,
     dependency_expand_ms: ?f64 = null,
     render_ms: ?f64 = null,
+    stage_commit_ms: ?f64 = null,
 };
 const Summary = struct {
     profile: []const u8,
@@ -39,6 +43,7 @@ const TimingsPhases = struct {
     fingerprint: ?u64 = null,
     dependency_expand: ?u64 = null,
     render: ?u64 = null,
+    stage_commit: ?u64 = null,
 };
 const TimingsCounters = struct {
     dirty_pages: u64,
@@ -46,6 +51,9 @@ const TimingsCounters = struct {
     output_reads: u64,
     output_hashes: u64,
     committed_files: u64,
+    staged_page_writes: u64 = 0,
+    unchanged_page_reuses: u64 = 0,
+    stage_renames: u64 = 0,
 };
 const TimingsReport = struct {
     format: []const u8,
@@ -79,11 +87,15 @@ const all_metrics = [_][]const u8{
     "fingerprint_ms",
     "dependency_expand_ms",
     "render_ms",
+    "stage_commit_ms",
     "dirty_pages",
     "cached_page_skips",
     "output_reads",
     "output_hashes",
     "committed_files",
+    "staged_page_writes",
+    "unchanged_page_reuses",
+    "stage_renames",
 };
 const Runner = struct {
     a: std.mem.Allocator,
@@ -229,9 +241,13 @@ const Runner = struct {
             .output_reads = counters.output_reads,
             .output_hashes = counters.output_hashes,
             .committed_files = counters.committed_files,
+            .staged_page_writes = counters.staged_page_writes,
+            .unchanged_page_reuses = counters.unchanged_page_reuses,
+            .stage_renames = counters.stage_renames,
             .fingerprint_ms = if (phases.fingerprint) |ns| msU64(ns) else null,
             .dependency_expand_ms = if (phases.dependency_expand) |ns| msU64(ns) else null,
             .render_ms = if (phases.render) |ns| msU64(ns) else null,
+            .stage_commit_ms = if (phases.stage_commit) |ns| msU64(ns) else null,
         });
         try r.checkOutput(base, pages, profile_name);
     }
@@ -563,11 +579,15 @@ fn sampleMetric(s: Sample, metric: []const u8) ?f64 {
     if (std.mem.eql(u8, metric, "fingerprint_ms")) return s.fingerprint_ms;
     if (std.mem.eql(u8, metric, "dependency_expand_ms")) return s.dependency_expand_ms;
     if (std.mem.eql(u8, metric, "render_ms")) return s.render_ms;
+    if (std.mem.eql(u8, metric, "stage_commit_ms")) return s.stage_commit_ms;
     if (std.mem.eql(u8, metric, "dirty_pages")) return if (s.dirty_pages) |v| @floatFromInt(v) else null;
     if (std.mem.eql(u8, metric, "cached_page_skips")) return if (s.cached_page_skips) |v| @floatFromInt(v) else null;
     if (std.mem.eql(u8, metric, "output_reads")) return if (s.output_reads) |v| @floatFromInt(v) else null;
     if (std.mem.eql(u8, metric, "output_hashes")) return if (s.output_hashes) |v| @floatFromInt(v) else null;
     if (std.mem.eql(u8, metric, "committed_files")) return if (s.committed_files) |v| @floatFromInt(v) else null;
+    if (std.mem.eql(u8, metric, "staged_page_writes")) return if (s.staged_page_writes) |v| @floatFromInt(v) else null;
+    if (std.mem.eql(u8, metric, "unchanged_page_reuses")) return if (s.unchanged_page_reuses) |v| @floatFromInt(v) else null;
+    if (std.mem.eql(u8, metric, "stage_renames")) return if (s.stage_renames) |v| @floatFromInt(v) else null;
     return null;
 }
 fn success(term: std.process.Child.Term) bool {
@@ -675,12 +695,16 @@ test "timings verification enforces scenario dirty counts and dependency_expand 
     try std.testing.expectError(error.UnexpectedDirtyPageCount, verifyScenarioTimings("incremental-cascade", 50, leaf_parsed.value));
 
     const cascade_json =
-        \\{"format":"boris-timings","schemaVersion":"1","mode":"html","phases":{"fingerprint":100,"dependency_expand":80,"render":500},"counters":{"page_reads":150,"include_reads":1,"hash_bytes":1000,"link_resolutions":50,"fast_path_hits":49,"dirty_pages":50,"cached_page_skips":0,"output_reads":200,"output_hashes":100,"committed_files":54},"totalNs":1000}
+        \\{"format":"boris-timings","schemaVersion":"1","mode":"html","phases":{"fingerprint":100,"dependency_expand":80,"render":500,"stage_commit":42},"counters":{"page_reads":150,"include_reads":1,"hash_bytes":1000,"link_resolutions":50,"fast_path_hits":49,"dirty_pages":50,"cached_page_skips":0,"output_reads":200,"output_hashes":100,"committed_files":5,"staged_page_writes":1,"unchanged_page_reuses":49,"stage_renames":9},"totalNs":1000}
     ;
     const cascade_parsed = try parseTimings(gpa, cascade_json);
     defer cascade_parsed.deinit();
     try verifyScenarioTimings("incremental-cascade", 50, cascade_parsed.value);
     try verifyScenarioTimings("incremental-include", 50, cascade_parsed.value);
+    try std.testing.expectEqual(@as(?u64, 42), cascade_parsed.value.phases.stage_commit);
+    try std.testing.expectEqual(@as(u64, 1), cascade_parsed.value.counters.staged_page_writes);
+    try std.testing.expectEqual(@as(u64, 49), cascade_parsed.value.counters.unchanged_page_reuses);
+    try std.testing.expectEqual(@as(u64, 9), cascade_parsed.value.counters.stage_renames);
     try std.testing.expectError(error.UnexpectedDirtyPageCount, verifyScenarioTimings("incremental-leaf", 50, cascade_parsed.value));
 
     const missing_expand_json =

@@ -356,10 +356,12 @@ pub fn copyAssetsToOutput(
     out_dir: Io.Dir,
     assets: []const AssetEntry,
 ) !void {
+    var last_parent: []const u8 = "";
     for (assets) |a| {
         if (std.fs.path.dirname(a.rel_path)) |parent| {
-            if (parent.len > 0) {
+            if (parent.len > 0 and !std.mem.eql(u8, parent, last_parent)) {
                 try out_dir.createDirPath(io, parent);
+                last_parent = parent;
             }
         }
         try out_dir.writeFile(io, .{ .sub_path = a.rel_path, .data = a.bytes });

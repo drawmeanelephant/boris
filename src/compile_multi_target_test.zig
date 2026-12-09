@@ -1020,6 +1020,13 @@ test "--timings page_reads stays N across multi-target publish and validateHtmlS
     try std.testing.expectEqual(@as(usize, 6), stats.pages_written);
     try std.testing.expectEqual(@as(u64, 3), pub_rec.counters[@backingInt(timings.Counter.page_reads)]);
     try std.testing.expectEqual(@as(u64, 1), pub_rec.counters[@backingInt(timings.Counter.include_reads)]);
+    // Two fresh targets: 6 staged page writes (3 per target), 10 committed files (5 per target),
+    // and 6 stage renames (2 metadata replaces + 1 fresh-dir commit rename per target).
+    try std.testing.expectEqual(@as(u64, 6), pub_rec.counters[@backingInt(timings.Counter.staged_page_writes)]);
+    try std.testing.expectEqual(@as(u64, 0), pub_rec.counters[@backingInt(timings.Counter.unchanged_page_reuses)]);
+    try std.testing.expectEqual(@as(u64, 10), pub_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 6), pub_rec.counters[@backingInt(timings.Counter.stage_renames)]);
+    try std.testing.expect(pub_rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
 
     const val_targets = [_]target_mod.TargetSpec{
         .{ .name = "a", .output_dir = val_a, .layout_path = layout_a },
@@ -1033,6 +1040,10 @@ test "--timings page_reads stays N across multi-target publish and validateHtmlS
         .timings = &val_rec,
     });
     try std.testing.expectEqual(@as(u64, 3), val_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(u64, 0), val_rec.counters[@backingInt(timings.Counter.staged_page_writes)]);
+    try std.testing.expectEqual(@as(u64, 0), val_rec.counters[@backingInt(timings.Counter.unchanged_page_reuses)]);
+    try std.testing.expectEqual(@as(u64, 0), val_rec.counters[@backingInt(timings.Counter.stage_renames)]);
+    try std.testing.expect(!val_rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
     try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_a, .{}));
     try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_b, .{}));
 }
