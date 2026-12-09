@@ -26,8 +26,10 @@
 # Supersession defenses: before any POST the script revalidates the run
 # attempt, run state, same-repo branch head, and the absence of any newer CI
 # workflow run for the branch at the same head — the last of these catches
-# same-head replacement runs (close/reopen), which a branch-SHA comparison
-# cannot see. Because the runs list API has no documented stable ordering,
+# same-head replacement runs (close/reopen) and active re-runs of older
+# same-head runs — re-runs reuse the original run_number, so a numeric
+# comparison alone cannot see them — which a branch-SHA comparison cannot
+# see either. Because the runs list API has no documented stable ordering,
 # a multi-page result can never be a consistent snapshot, so that check
 # fetches one head_sha-narrowed page and declines whenever the result would
 # require pagination, is internally inconsistent, contains any unevaluable
@@ -102,13 +104,13 @@ fetch_run_json() {
     local src="${CI_RETRY_FIXTURE_DIR}/run.json"
     [[ -f "$src" ]] || die "fixture missing ${src}"
     cp "$src" "$out_file"
-    jq -e 'type == "object"' "$out_file" >/dev/null 2>&1 || die "fixture run.json malformed JSON"
+    jq -s -e 'length == 1 and (.[0] | type == "object")' "$out_file" >/dev/null 2>&1 || die "fixture run.json malformed JSON"
     return 0
   fi
   if ! gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" >"$out_file" 2>"$err_file"; then
     die "failed to fetch run metadata for ${REPOSITORY} run ${RUN_ID}: $(sanitize_inline "$(cat "$err_file")")"
   fi
-  if ! jq -e 'type == "object"' "$out_file" >/dev/null 2>"$err_file"; then
+  if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$out_file" >/dev/null 2>"$err_file"; then
     die "run metadata malformed JSON for ${REPOSITORY} run ${RUN_ID}: $(sanitize_inline "$(cat "$err_file")")"
   fi
 }
@@ -129,7 +131,7 @@ fetch_branch_sha() {
       fx_prefix="branch.final"
     fi
     if [[ -f "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" ]]; then
-      if ! jq -e 'type == "object"' "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" >/dev/null 2>"$out_err_file"; then
+      if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" >/dev/null 2>"$out_err_file"; then
         printf 'fixture %s malformed JSON\n' "${fx_prefix}.json" >>"$out_err_file"
         return 1
       fi
@@ -150,7 +152,7 @@ fetch_branch_sha() {
   encoded="$(jq -rn --arg b "$branch" '$b | @uri')"
   gh api "repos/${REPOSITORY}/branches/${encoded}" >"$resp_file" 2>"$out_err_file" && rc=0 || rc=$?
   if [[ $rc -eq 0 ]]; then
-    if ! jq -e 'type == "object"' "$resp_file" >/dev/null 2>>"$out_err_file"; then
+    if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$resp_file" >/dev/null 2>>"$out_err_file"; then
       printf 'branch response malformed JSON\n' >>"$out_err_file"
       return 1
     fi
@@ -178,9 +180,12 @@ fetch_attempt_jobs_json() {
       die "failed to fetch jobs for ${REPOSITORY} run ${RUN_ID} attempt ${RUN_ATTEMPT}: $(sanitize_inline "$(cat "$err_file")")"
     fi
   fi
-  if ! jq -s '{total_count: (.[0].total_count // ((.[0].jobs // []) | length)), jobs: ([.[].jobs[]])}' \
+  if ! jq -s -e '
+    if (length == 0) or ([.[] | select(type != "object" or ((.total_count | type) != "number") or ((.jobs | type) != "array"))] | length) > 0 then null
+    elif ([.[].jobs[] | select(type != "object")] | length) > 0 then null
+    else {total_count: .[0].total_count, jobs: ([.[].jobs[]])} end' \
     "$raw_file" >"$out_file" 2>"$err_file"; then
-    die "failed to parse jobs JSON: $(sanitize_inline "$(cat "$err_file")")"
+    die "jobs JSON malformed or schema-unexpected: $(sanitize_inline "$(cat "$err_file")")"
   fi
 }
 
@@ -218,8 +223,12 @@ fetch_check_run_annotations_json() {
     fi
   fi
 
-  if ! jq -s 'add // []' "$raw_file" >"$out_file" 2>"$err_file"; then
-    die "failed to parse annotations JSON for check-run ${check_run_id}: $(sanitize_inline "$(cat "$err_file")")"
+  if ! jq -s -e '
+    if (length == 0) or ([.[] | select(type != "array")] | length) > 0 then null
+    elif ([.[][] | select(type != "object")] | length) > 0 then null
+    else [.[].[]] end' \
+    "$raw_file" >"$out_file" 2>"$err_file"; then
+    die "annotations JSON malformed or schema-unexpected for check-run ${check_run_id}: $(sanitize_inline "$(cat "$err_file")")"
   fi
   return 0
 }
@@ -260,7 +269,7 @@ revalidate_before_post() {
     fi
   fi
 
-  if ! jq -e 'type == "object"' "$final_run" >/dev/null 2>"$final_err"; then
+  if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$final_run" >/dev/null 2>"$final_err"; then
     printf 'run metadata malformed before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$final_err")")"
     return 1
   fi
@@ -316,7 +325,7 @@ revalidate_before_post() {
       cp "${CI_RETRY_FIXTURE_DIR}/runs-list.json" "$runs_raw"
     else
       jq -n --argjson rn "$orig_run_number" --argjson wid "$orig_workflow_id" --argjson rid "$RUN_ID" \
-        '{total_count: 1, workflow_runs: [{id: $rid, run_number: $rn, workflow_id: $wid}]}' >"$runs_raw"
+        '{total_count: 1, workflow_runs: [{id: $rid, run_number: $rn, workflow_id: $wid, status: "completed"}]}' >"$runs_raw"
     fi
   else
     local enc_branch
@@ -337,20 +346,20 @@ revalidate_before_post() {
     def isint: type == "number" and . == floor;
     if (type != "object") or ((.total_count | isint) | not) or ((.workflow_runs | type) != "array") then null
     elif (.workflow_runs | length) != .total_count then null
-    elif ([.workflow_runs[] | select(type != "object" or ((.id | isint) | not) or ((.run_number | isint) | not))] | length) > 0 then null
+    elif ([.workflow_runs[] | select(type != "object" or ((.id | isint) | not) or ((.run_number | isint) | not) or ((.status | type) != "string"))] | length) > 0 then null
     elif (([.workflow_runs[].id] | unique | length) != (.workflow_runs | length))
       or (([.workflow_runs[].run_number] | unique | length) != (.workflow_runs | length)) then null
     elif ([.workflow_runs[] | select(.id == $rid)] | length) != 1 then null
-    else [.workflow_runs[] | select(.run_number > $rn)] | length end' \
+    else [.workflow_runs[] | select((.run_number > $rn) or ((.id != $rid) and (.status != "completed")))] | length end' \
     "$runs_raw" 2>"$runs_err")" || [[ ! "$newer_count" =~ ^[0-9]+$ ]]; then
     printf 'workflow run list malformed, schema-unexpected, or inconsistent before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$runs_err")")"
     return 1
   fi
   if [[ "$newer_count" -gt 0 ]]; then
-    newer_desc="$(jq -r --argjson rn "$orig_run_number" \
-      '[.workflow_runs[] | select((.run_number // 0) > $rn) | "run \(.id) (number \(.run_number), status \(.status // "unknown"))"] | join("; ")' \
+    newer_desc="$(jq -r --argjson rn "$orig_run_number" --argjson rid "$RUN_ID" \
+      '[.workflow_runs[] | select((.run_number > $rn) or ((.id != $rid) and (.status != "completed"))) | "run \(.id) (number \(.run_number), status \(.status // "unknown"))"] | join("; ")' \
       "$runs_raw")"
-    printf 'a newer CI run exists for this branch at the same head (%s); a replacement run is already in progress or done, declining' "$(sanitize_inline "$newer_desc")"
+    printf 'replacement CI work exists for this branch at the same head (%s); a newer or active run is already in progress or done, declining' "$(sanitize_inline "$newer_desc")"
     return 1
   fi
   return 0
