@@ -43,6 +43,7 @@ const Sample = struct {
     link_audit_ms: ?f64 = null,
     inventory_ms: ?f64 = null,
     stage_commit_ms: ?f64 = null,
+    evidence_state_ms: ?f64 = null,
     checks_ms: ?f64 = null,
     claims_ms: ?f64 = null,
     touches_ms: ?f64 = null,
@@ -72,6 +73,7 @@ const TimingsPhases = struct {
     link_audit: ?u64 = null,
     inventory: ?u64 = null,
     stage_commit: ?u64 = null,
+    evidence_state: ?u64 = null,
     checks: ?u64 = null,
     claims: ?u64 = null,
     touches: ?u64 = null,
@@ -162,6 +164,7 @@ const all_metrics = [_][]const u8{
     "link_audit_ms",
     "inventory_ms",
     "stage_commit_ms",
+    "evidence_state_ms",
     "checks_ms",
     "claims_ms",
     "touches_ms",
@@ -357,6 +360,7 @@ const Runner = struct {
             .link_audit_ms = optMsU64(phases.link_audit),
             .inventory_ms = optMsU64(phases.inventory),
             .stage_commit_ms = optMsU64(phases.stage_commit),
+            .evidence_state_ms = optMsU64(phases.evidence_state),
             .checks_ms = optMsU64(phases.checks),
             .claims_ms = optMsU64(phases.claims),
             .touches_ms = optMsU64(phases.touches),
@@ -765,6 +769,7 @@ fn sampleMetric(s: Sample, metric: []const u8) ?f64 {
     if (std.mem.eql(u8, metric, "link_audit_ms")) return s.link_audit_ms;
     if (std.mem.eql(u8, metric, "inventory_ms")) return s.inventory_ms;
     if (std.mem.eql(u8, metric, "stage_commit_ms")) return s.stage_commit_ms;
+    if (std.mem.eql(u8, metric, "evidence_state_ms")) return s.evidence_state_ms;
     if (std.mem.eql(u8, metric, "checks_ms")) return s.checks_ms;
     if (std.mem.eql(u8, metric, "claims_ms")) return s.claims_ms;
     if (std.mem.eql(u8, metric, "touches_ms")) return s.touches_ms;
@@ -1241,13 +1246,14 @@ test "timings verification enforces scenario dirty counts and dependency_expand 
     try std.testing.expectError(error.UnexpectedDirtyPageCount, verifyScenarioTimings("incremental-cascade", 50, leaf_parsed.value));
 
     const cascade_json =
-        \\{"format":"boris-timings","schemaVersion":"1","mode":"html","phases":{"fingerprint":100,"dependency_expand":80,"render":500,"stage_commit":42},"counters":{"page_reads":150,"include_reads":1,"hash_bytes":1000,"link_resolutions":50,"fast_path_hits":49,"dirty_pages":50,"cached_page_skips":0,"output_reads":200,"output_hashes":100,"committed_files":5,"staged_page_writes":1,"unchanged_page_reuses":49,"stage_renames":9},"totalNs":1000}
+        \\{"format":"boris-timings","schemaVersion":"1","mode":"html","phases":{"fingerprint":100,"dependency_expand":80,"render":500,"stage_commit":42,"evidence_state":17},"counters":{"page_reads":150,"include_reads":1,"hash_bytes":1000,"link_resolutions":50,"fast_path_hits":49,"dirty_pages":50,"cached_page_skips":0,"output_reads":200,"output_hashes":100,"committed_files":5,"staged_page_writes":1,"unchanged_page_reuses":49,"stage_renames":9},"totalNs":1000}
     ;
     const cascade_parsed = try parseTimings(gpa, cascade_json);
     defer cascade_parsed.deinit();
     try verifyScenarioTimings("incremental-cascade", 50, cascade_parsed.value);
     try verifyScenarioTimings("incremental-include", 50, cascade_parsed.value);
     try std.testing.expectEqual(@as(?u64, 42), cascade_parsed.value.phases.stage_commit);
+    try std.testing.expectEqual(@as(?u64, 17), cascade_parsed.value.phases.evidence_state);
     try std.testing.expectEqual(@as(u64, 1), cascade_parsed.value.counters.staged_page_writes);
     try std.testing.expectEqual(@as(u64, 49), cascade_parsed.value.counters.unchanged_page_reuses);
     try std.testing.expectEqual(@as(u64, 9), cascade_parsed.value.counters.stage_renames);

@@ -56,6 +56,7 @@ PHASE_KEYS = (
     "link_audit",
     "inventory",
     "stage_commit",
+    "evidence_state",
     "checks",
     "claims",
     "touches",

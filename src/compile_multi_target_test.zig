@@ -1027,6 +1027,7 @@ test "--timings page_reads stays N across multi-target publish and validateHtmlS
     try std.testing.expectEqual(@as(u64, 10), pub_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 6), pub_rec.counters[@backingInt(timings.Counter.stage_renames)]);
     try std.testing.expect(pub_rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
+    try std.testing.expect(pub_rec.ever_started[@backingInt(timings.Phase.evidence_state)]);
 
     const val_targets = [_]target_mod.TargetSpec{
         .{ .name = "a", .output_dir = val_a, .layout_path = layout_a },
@@ -1044,6 +1045,7 @@ test "--timings page_reads stays N across multi-target publish and validateHtmlS
     try std.testing.expectEqual(@as(u64, 0), val_rec.counters[@backingInt(timings.Counter.unchanged_page_reuses)]);
     try std.testing.expectEqual(@as(u64, 0), val_rec.counters[@backingInt(timings.Counter.stage_renames)]);
     try std.testing.expect(!val_rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
+    try std.testing.expect(!val_rec.ever_started[@backingInt(timings.Phase.evidence_state)]);
     try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_a, .{}));
     try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_b, .{}));
 }

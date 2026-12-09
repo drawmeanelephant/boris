@@ -1769,6 +1769,7 @@ test "--timings validate keeps dirty_pages and cached_page_skips at zero" {
         try std.testing.expectEqual(@as(u64, 0), recorder.counters[@backingInt(counter)]);
     }
     try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.stage_commit)]);
+    try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.evidence_state)]);
 }
 
 test "timings: single-target HTML phases do not overlap or absorb later work" {
@@ -1908,6 +1909,7 @@ test "timings: validate and failed HTML phases do not overlap or leak active tim
         .timings = &fail_rec,
     }));
     const fail_total = fail_rec.totalNs();
+    try std.testing.expect(fail_rec.ever_started[@backingInt(timings.Phase.evidence_state)]);
     try std.testing.expect(fail_rec.ever_started[@backingInt(timings.Phase.checks)]);
     try std.testing.expect(!fail_rec.ever_started[@backingInt(timings.Phase.claims)]);
     try std.testing.expectEqual(@as(u64, 0), fail_rec.overlap_count);

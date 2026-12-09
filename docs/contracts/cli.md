@@ -590,7 +590,8 @@ The report uses the versioned `boris-timings` schema:
     "fingerprint": 234567,
     "dependency_expand": 34567,
     "render": 654321,
-    "stage_commit": 45678
+    "stage_commit": 45678,
+    "evidence_state": 12345
   },
   "counters": {
     "page_reads": 4,
@@ -614,16 +615,24 @@ The report uses the versioned `boris-timings` schema:
 `phases` contains only phases that ran, in canonical order: `scan`, `parse`,
 `graph_validate`, `dependency_resolve`, `fingerprint`, `dependency_expand`,
 `render`, `heading_harvest`, `search`, `link_audit`, `inventory`,
-`stage_commit`, `checks`, `claims`, `touches`, `proof_pack`. IR, RAG, context,
-llms, and RSS modes stop at the compiler-core phases; the HTML publication
-phases are recorded on the HTML path. `dependency_expand` runs in every
-incremental HTML build to attribute reverse-dependency expansion (including
-builds where no pages are dirty); non-incremental and non-HTML builds omit it.
-`stage_commit` runs when HTML target publication commits its staged tree into
-the target output directory; validation-only, non-HTML, and pre-commit-failed
-builds omit it. Durations and `totalNs` are integer nanoseconds from the
-monotonic clock, so the shape and key order are deterministic even though wall
-times vary between runs.
+`stage_commit`, `evidence_state`, `checks`, `claims`, `touches`, `proof_pack`.
+IR, RAG, context, llms, and RSS modes stop at the compiler-core phases; the HTML
+publication phases are recorded on the HTML path. `dependency_expand` runs in
+every incremental HTML build to attribute reverse-dependency expansion
+(including builds where no pages are dirty); non-incremental and non-HTML builds
+omit it. `stage_commit` runs when HTML target publication commits its staged
+tree into the target output directory; validation-only, non-HTML, and
+pre-commit-failed builds omit it. `evidence_state` measures publication
+evidence-reuse state validation (before evidence derivation, unless
+`--refresh-evidence` is set) and post-derivation evidence-state recording (on
+incremental builds), not evidence derivation itself; it may aggregate those
+disjoint pre-derivation and post-derivation spans. Validation-only, non-HTML,
+pre-commit-failed, and non-incremental `--refresh-evidence` builds omit
+`evidence_state`. When publication-evidence reuse succeeds, `checks`, `claims`,
+`touches`, and `proof_pack` do not run and **must be absent** from `phases` —
+never emitted as zero-duration or synthetic entries. Durations and `totalNs` are
+integer nanoseconds from the monotonic clock, so the shape and key order are
+deterministic even though wall times vary between runs.
 
 `counters` always appears with every key in canonical order:
 
@@ -674,9 +683,10 @@ times vary between runs.
   reports).
 
 **Schema versioning decision (`schemaVersion: "1"`):** Adding
-`dependency_expand` between `fingerprint` and `render` and `stage_commit`
-between `inventory` and `checks` in `phases` (each emitted only when that phase
-runs, preserving the relative order of all existing phase keys) and appending
+`dependency_expand` between `fingerprint` and `render` and `stage_commit` and
+`evidence_state` between `inventory` and `checks` in `phases` (each emitted only
+when that phase runs, preserving the relative order of all existing phase keys)
+and appending
 `dirty_pages`, `cached_page_skips`, `output_reads`, `output_hashes`,
 `committed_files`, `staged_page_writes`, `unchanged_page_reuses`, and
 `stage_renames` after `fast_path_hits` in `counters` (preserving the exact
