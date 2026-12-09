@@ -28,9 +28,10 @@
 # workflow run for the branch at the same head — the last of these catches
 # same-head replacement runs (close/reopen), which a branch-SHA comparison
 # cannot see. Because the runs list API has no documented stable ordering,
-# that check paginates the complete head_sha-narrowed result set and
-# declines on any truncation, inconsistency, or schema drift rather than
-# inferring absence from one page.
+# a multi-page result can never be a consistent snapshot, so that check
+# fetches one head_sha-narrowed page and declines whenever the result would
+# require pagination, is internally inconsistent, contains any unevaluable
+# entry, omits the original run, or drifts from the expected schema.
 # Residual race, honestly documented: the revalidation narrows the window to
 # the sub-second gap between the final checks and the rerun request being
 # queued, but the check and the rerun cannot be atomic — a push or
@@ -101,10 +102,14 @@ fetch_run_json() {
     local src="${CI_RETRY_FIXTURE_DIR}/run.json"
     [[ -f "$src" ]] || die "fixture missing ${src}"
     cp "$src" "$out_file"
+    jq -e 'type == "object"' "$out_file" >/dev/null 2>&1 || die "fixture run.json malformed JSON"
     return 0
   fi
   if ! gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" >"$out_file" 2>"$err_file"; then
     die "failed to fetch run metadata for ${REPOSITORY} run ${RUN_ID}: $(sanitize_inline "$(cat "$err_file")")"
+  fi
+  if ! jq -e 'type == "object"' "$out_file" >/dev/null 2>"$err_file"; then
+    die "run metadata malformed JSON for ${REPOSITORY} run ${RUN_ID}: $(sanitize_inline "$(cat "$err_file")")"
   fi
 }
 
@@ -124,6 +129,10 @@ fetch_branch_sha() {
       fx_prefix="branch.final"
     fi
     if [[ -f "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" ]]; then
+      if ! jq -e 'type == "object"' "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" >/dev/null 2>"$out_err_file"; then
+        printf 'fixture %s malformed JSON\n' "${fx_prefix}.json" >>"$out_err_file"
+        return 1
+      fi
       jq -r '.commit.sha // ""' "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" >"$out_sha_file"
       [[ -s "$out_sha_file" ]] && return 0
       printf 'fixture %s missing .commit.sha\n' "${fx_prefix}.json" >"$out_err_file"
@@ -141,6 +150,10 @@ fetch_branch_sha() {
   encoded="$(jq -rn --arg b "$branch" '$b | @uri')"
   gh api "repos/${REPOSITORY}/branches/${encoded}" >"$resp_file" 2>"$out_err_file" && rc=0 || rc=$?
   if [[ $rc -eq 0 ]]; then
+    if ! jq -e 'type == "object"' "$resp_file" >/dev/null 2>>"$out_err_file"; then
+      printf 'branch response malformed JSON\n' >>"$out_err_file"
+      return 1
+    fi
     jq -r '.commit.sha // ""' "$resp_file" >"$out_sha_file"
     [[ -s "$out_sha_file" ]] && return 0
     printf 'branch response missing .commit.sha\n' >"$out_err_file"
@@ -247,6 +260,10 @@ revalidate_before_post() {
     fi
   fi
 
+  if ! jq -e 'type == "object"' "$final_run" >/dev/null 2>"$final_err"; then
+    printf 'run metadata malformed before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$final_err")")"
+    return 1
+  fi
   local final_attempt final_status final_conclusion
   final_attempt="$(jq -r '.run_attempt // ""' "$final_run")"
   final_status="$(jq -r '.status // ""' "$final_run")"
@@ -282,13 +299,15 @@ revalidate_before_post() {
   # Same-head replacement guard: a close/reopen (or any newer CI run for the
   # branch at the same head) starts a replacement run at an unchanged head
   # SHA, which the branch comparison above cannot see. The list endpoint has
-  # no documented stable ordering (cli/cli#6678), so absence of a newer run
-  # can only be established by fetching the complete filtered result set:
-  # narrow with head_sha + branch, paginate fully, validate the envelope
-  # strictly, and decline on any truncation, inconsistency, or schema drift
-  # rather than inferring absence from one page.
+  # no documented stable ordering (cli/cli#6678), so a multi-page result set
+  # can never be a consistent snapshot — a replacement created mid-pagination
+  # can shift offsets and hide. Because the query is narrowed by branch AND
+  # head_sha, a sound result is tiny; fetch a single page of 100 and decline
+  # whenever the narrowed result would require pagination, is internally
+  # inconsistent (count mismatch, duplicate ids/run numbers), contains any
+  # entry the safety predicate cannot evaluate (missing/typed-wrong integer
+  # run_number or id), or does not contain the original run exactly once.
   local runs_raw="${TMPDIR_WORK}/runs-final-raw.json"
-  local runs_file="${TMPDIR_WORK}/runs-final.json"
   local runs_err="${TMPDIR_WORK}/runs-final.err"
   if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
     if [[ -f "${CI_RETRY_FIXTURE_DIR}/runs-list.final.json" ]]; then
@@ -296,58 +315,44 @@ revalidate_before_post() {
     elif [[ -f "${CI_RETRY_FIXTURE_DIR}/runs-list.json" ]]; then
       cp "${CI_RETRY_FIXTURE_DIR}/runs-list.json" "$runs_raw"
     else
-      jq -n --argjson rn "$orig_run_number" --argjson wid "$orig_workflow_id" \
-        '{total_count: 1, workflow_runs: [{run_number: $rn, workflow_id: $wid}]}' >"$runs_raw"
+      jq -n --argjson rn "$orig_run_number" --argjson wid "$orig_workflow_id" --argjson rid "$RUN_ID" \
+        '{total_count: 1, workflow_runs: [{id: $rid, run_number: $rn, workflow_id: $wid}]}' >"$runs_raw"
     fi
   else
     local enc_branch
     enc_branch="$(jq -rn --arg b "$expected_branch" '$b | @uri')"
-    if ! gh api --paginate "repos/${REPOSITORY}/actions/workflows/${orig_workflow_id}/runs?branch=${enc_branch}&head_sha=${expected_sha}&per_page=100" \
+    if ! gh api "repos/${REPOSITORY}/actions/workflows/${orig_workflow_id}/runs?branch=${enc_branch}&head_sha=${expected_sha}&per_page=100" \
       >"$runs_raw" 2>"$runs_err"; then
       printf 'could not list workflow runs before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$runs_err")")"
       return 1
     fi
   fi
 
-  # Validate and merge possibly multi-page output. jq failure, trailing
-  # garbage, missing fields, or wrong types are all unresolvable.
-  if ! jq -s -e '
-    map(select(type != "object" or ((.total_count | type) != "number") or ((.workflow_runs | type) != "array"))) as $bad
-    | if (length == 0) or (($bad | length) > 0) then null
-      else {total_count: .[0].total_count, workflow_runs: ([.[].workflow_runs[]])} end' \
-    "$runs_raw" >"$runs_file" 2>"$runs_err"; then
-    printf 'workflow run list malformed or schema-unexpected before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$runs_err")")"
-    return 1
-  fi
-
-  local total_runs fetched_runs
-  total_runs="$(jq -r '.total_count' "$runs_file")"
-  fetched_runs="$(jq -r '.workflow_runs | length' "$runs_file")"
-  if [[ ! "$total_runs" =~ ^[0-9]+$ || ! "$fetched_runs" =~ ^[0-9]+$ ]]; then
-    printf 'workflow run list counts unparseable before POST; declining conservatively'
-    return 1
-  fi
-  if [[ "$fetched_runs" -lt "$total_runs" ]]; then
-    printf 'workflow run list truncated before POST (%s fetched of %s total); cannot establish absence of a newer run, declining' "$fetched_runs" "$total_runs"
-    return 1
-  fi
-
-  local newer_count
-  if ! newer_count="$(jq -r --argjson rn "$orig_run_number" \
-    '[.workflow_runs[] | select((.run_number // 0) > $rn)] | length' "$runs_file" 2>/dev/null)" \
-    || [[ ! "$newer_count" =~ ^[0-9]+$ ]]; then
-    printf 'could not evaluate workflow run list before POST; declining conservatively'
+  # Strict single-response validation: jq failure (including trailing
+  # garbage after an otherwise valid object), wrong envelope shape, any
+  # unevaluable entry, duplicate or missing original run, or a count that
+  # does not exactly match a complete unpaginated result all decline.
+  local newer_count newer_desc
+  if ! newer_count="$(jq -e -r --argjson rn "$orig_run_number" --argjson rid "$RUN_ID" '
+    def isint: type == "number" and . == floor;
+    if (type != "object") or ((.total_count | isint) | not) or ((.workflow_runs | type) != "array") then null
+    elif (.workflow_runs | length) != .total_count then null
+    elif ([.workflow_runs[] | select(type != "object" or ((.id | isint) | not) or ((.run_number | isint) | not))] | length) > 0 then null
+    elif (([.workflow_runs[].id] | unique | length) != (.workflow_runs | length))
+      or (([.workflow_runs[].run_number] | unique | length) != (.workflow_runs | length)) then null
+    elif ([.workflow_runs[] | select(.id == $rid)] | length) != 1 then null
+    else [.workflow_runs[] | select(.run_number > $rn)] | length end' \
+    "$runs_raw" 2>"$runs_err")" || [[ ! "$newer_count" =~ ^[0-9]+$ ]]; then
+    printf 'workflow run list malformed, schema-unexpected, or inconsistent before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$runs_err")")"
     return 1
   fi
   if [[ "$newer_count" -gt 0 ]]; then
-    local newer_desc
     newer_desc="$(jq -r --argjson rn "$orig_run_number" \
       '[.workflow_runs[] | select((.run_number // 0) > $rn) | "run \(.id) (number \(.run_number), status \(.status // "unknown"))"] | join("; ")' \
-      "$runs_file")"
+      "$runs_raw")"
     printf 'a newer CI run exists for this branch at the same head (%s); a replacement run is already in progress or done, declining' "$(sanitize_inline "$newer_desc")"
     return 1
   fi
-
   return 0
 }
 
