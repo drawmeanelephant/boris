@@ -620,8 +620,9 @@ are deterministic even though wall times vary between runs.
 
 `counters` always appears with every key in canonical order:
 
-- `page_reads`: page source file reads (load, shared state, render; heading
-  harvest reuses the in-memory shared source bytes).
+- `page_reads`: every page-source file read across compilation and fallback
+  paths; normal single-pass HTML, IR, RAG, context, and `llms.txt` runs reuse
+  the already-read page bytes and record one read per discovered page.
 - `include_reads`: transitive include file reads (each unique fragment counted
   once per build via memoization).
 - `hash_bytes`: payload bytes fed into page fingerprints.

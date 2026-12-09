@@ -63,7 +63,7 @@ pub const HeadingHarvestSnapshot = struct {
 pub fn collectFragmentTargetSet(
     gpa: std.mem.Allocator,
     pages: []const DurablePage,
-    source_bytes: [][]u8,
+    source_bytes: []const []const u8,
     include_bytes: [][][]u8,
     include_paths: [][][]u8,
 ) !std.StringHashMapUnmanaged(void) {
@@ -150,7 +150,7 @@ pub fn buildSiteHeadingIndex(
     content_dir: Io.Dir,
     pages: []const DurablePage,
     nodes: []const @import("graph.zig").Node,
-    source_bytes: [][]u8,
+    source_bytes: []const []const u8,
     include_bytes: [][][]u8,
     include_paths: [][][]u8,
     input_format: identity.InputFormat,

@@ -1428,6 +1428,164 @@ test "content-local assets: byte change does not re-render HTML" {
     try std.testing.expectEqualStrings("v2-bytes-changed", asset);
 }
 
+test "--timings page_reads stays N across cold, unchanged, true-leaf edit, and doclink target rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-inc-reads", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared include note.\n");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\# Home
+        \\
+        \\{{include includes/shared.md}}
+        \\See [[guide#details]].
+        \\
+    );
+    try writeTreeFile(io, work, "content/guide.md",
+        \\---
+        \\title: Guide
+        \\---
+        \\# Guide
+        \\
+        \\## Details
+        \\
+        \\Body v1.
+        \\
+    );
+    try writeTreeFile(io, work, "content/referrer.md",
+        \\---
+        \\title: Referrer
+        \\---
+        \\# Referrer
+        \\
+        \\Read the [Guide](guide.md#details) and {{include includes/shared.md}}
+        \\
+    );
+    try writeTreeFile(io, work, "content/leaf.md",
+        \\---
+        \\title: Leaf
+        \\---
+        \\# Leaf
+        \\
+        \\Leaf body v1.
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    // 1. Cold incremental build: 4 pages read once each, shared include once.
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 4), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.include_reads)]);
+    }
+
+    // 2. Unchanged incremental build: 0 pages written, still 4 reads (load/parse).
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 0), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 3. True-leaf edit: 1 page written, still 4 reads (no render reread).
+    try writeTreeFile(io, work, "content/leaf.md",
+        \\---
+        \\title: Leaf
+        \\---
+        \\# Leaf
+        \\
+        \\Leaf body v2.
+        \\
+    );
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 4. Doclink target id override moves output path: referrer must invalidate
+    // through scan-only doclink dependency edges and rewrite href.
+    try writeTreeFile(io, work, "content/guide.md",
+        \\---
+        \\id: guide-v2
+        \\title: Guide
+        \\---
+        \\# Guide
+        \\
+        \\## Details
+        \\
+        \\Body v2.
+        \\
+    );
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\# Home
+        \\
+        \\{{include includes/shared.md}}
+        \\See [[guide-v2#details]].
+        \\
+    );
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 3), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+        var dist_dir = try cwd.openDir(io, dist, .{});
+        defer dist_dir.close(io);
+        const ref_html = try readAllFile(io, dist_dir, "referrer.html", gpa);
+        defer gpa.free(ref_html);
+        try std.testing.expect(std.mem.indexOf(u8, ref_html, "href=\"guide-v2.html#details\"") != null);
+    }
+}
+
 test "incremental: prior v4 cache format forces exactly one cold rebuild then reuses" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2025,7 +2183,7 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     try std.testing.expectEqual(@as(u64, 6), mig_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 20), mig_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 11), mig_rec.counters[@backingInt(timings.Counter.output_hashes)]);
-    try std.testing.expectEqual(@as(u64, 6), mig_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(u64, 2), mig_rec.counters[@backingInt(timings.Counter.page_reads)]);
 
     const migrated_man = try readFileAlloc(io, cwd, manifest_path, gpa);
     defer gpa.free(migrated_man);
@@ -2050,7 +2208,7 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     try std.testing.expectEqual(@as(u64, 4), warm_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 22), warm_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 13), warm_rec.counters[@backingInt(timings.Counter.output_hashes)]);
-    try std.testing.expectEqual(@as(u64, 4), warm_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(u64, 2), warm_rec.counters[@backingInt(timings.Counter.page_reads)]);
     try std.testing.expect(warm_rec.counters[@backingInt(timings.Counter.fast_path_hits)] >= 3);
 
     // Deferred fragment validation failure aborts before render: dirty_pages,
