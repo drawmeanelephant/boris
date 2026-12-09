@@ -465,20 +465,28 @@ pub fn computePageFingerprintThemeInputCounted(
 /// visited in order, and within a node `id` is registered before `sourcePath`,
 /// so the first node matching a key still wins.
 pub const NodeLookup = struct {
-    map: std.StringHashMapUnmanaged([]const u8) = .empty,
+    nodes: []const graph_mod.Node = &.{},
+    map: std.StringHashMapUnmanaged(usize) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, nodes: []const graph_mod.Node) !NodeLookup {
-        var self: NodeLookup = .{ .allocator = allocator };
+        var self: NodeLookup = .{
+            .nodes = nodes,
+            .allocator = allocator,
+        };
         errdefer self.deinit();
-        try self.map.ensureTotalCapacity(allocator, @intCast(nodes.len * 2));
-        for (nodes) |node| {
-            // Keys are borrowed from `nodes`; the lookup must not outlive them.
-            if (!self.map.contains(node.id)) {
-                self.map.putAssumeCapacity(node.id, node.id);
-            }
-            if (!self.map.contains(node.source_path)) {
-                self.map.putAssumeCapacity(node.source_path, node.id);
+        if (nodes.len > 0) {
+            const doubled = std.math.mul(usize, nodes.len, 2) catch return error.OutOfMemory;
+            const cap = std.math.cast(u32, doubled) orelse return error.OutOfMemory;
+            try self.map.ensureTotalCapacity(allocator, cap);
+            for (nodes, 0..) |node, idx| {
+                // Keys are borrowed from `nodes`; the lookup must not outlive them.
+                if (!self.map.contains(node.id)) {
+                    self.map.putAssumeCapacity(node.id, idx);
+                }
+                if (!self.map.contains(node.source_path)) {
+                    self.map.putAssumeCapacity(node.source_path, idx);
+                }
             }
         }
         return self;
@@ -488,11 +496,98 @@ pub const NodeLookup = struct {
         self.map.deinit(self.allocator);
     }
 
-    /// Owning node id when `key` names a page by entity id or source path.
-    pub fn pageId(self: *const NodeLookup, key: []const u8) ?[]const u8 {
+    /// Index into `nodes` when `key` names a page by entity id or source path.
+    pub fn nodeIndex(self: *const NodeLookup, key: []const u8) ?usize {
         return self.map.get(key);
     }
+
+    /// Owning node id when `key` names a page by entity id or source path.
+    pub fn pageId(self: *const NodeLookup, key: []const u8) ?[]const u8 {
+        const idx = self.map.get(key) orelse return null;
+        return self.nodes[idx].id;
+    }
 };
+
+fn markAffectedNodesImpl(
+    allocator: std.mem.Allocator,
+    seeds: []const []const u8,
+    lookup: *const NodeLookup,
+    dep_index: *const dependency.DependencyIndex,
+    affected_nodes: []bool,
+    node_visits: ?*usize,
+) !void {
+    std.debug.assert(affected_nodes.len == lookup.nodes.len);
+    if (seeds.len == 0) return;
+
+    const visited_nodes = try allocator.alloc(bool, lookup.nodes.len);
+    defer allocator.free(visited_nodes);
+    @memset(visited_nodes, false);
+
+    var visited_non_pages: std.StringHashMapUnmanaged(void) = .empty;
+    defer visited_non_pages.deinit(allocator);
+
+    var stack: std.ArrayList([]const u8) = .empty;
+    defer stack.deinit(allocator);
+    try stack.ensureTotalCapacity(allocator, seeds.len);
+    for (seeds) |seed| {
+        stack.appendAssumeCapacity(seed);
+    }
+
+    while (stack.items.len > 0) {
+        const curr = stack.pop().?;
+
+        if (lookup.nodeIndex(curr)) |node_idx| {
+            if (visited_nodes[node_idx]) continue;
+            visited_nodes[node_idx] = true;
+            affected_nodes[node_idx] = true;
+            if (node_visits) |v| v.* += 1;
+
+            const node = lookup.nodes[node_idx];
+            // Continue reverse walk so page→page (parent/reference) edges propagate.
+            if (dep_index.reverse.get(node.id)) |dep_list| {
+                try stack.ensureUnusedCapacity(allocator, dep_list.items.len);
+                for (dep_list.items) |dep| {
+                    stack.appendAssumeCapacity(dep.path);
+                }
+            }
+            // Also walk reverse keyed by source path when deps used path form.
+            if (!std.mem.eql(u8, node.id, node.source_path)) {
+                if (dep_index.reverse.get(node.source_path)) |dep_list| {
+                    try stack.ensureUnusedCapacity(allocator, dep_list.items.len);
+                    for (dep_list.items) |dep| {
+                        stack.appendAssumeCapacity(dep.path);
+                    }
+                }
+            }
+        } else {
+            const gop = try visited_non_pages.getOrPut(allocator, curr);
+            if (gop.found_existing) continue;
+            if (dep_index.reverse.get(curr)) |dep_list| {
+                try stack.ensureUnusedCapacity(allocator, dep_list.items.len);
+                for (dep_list.items) |dep| {
+                    stack.appendAssumeCapacity(dep.path);
+                }
+            }
+        }
+    }
+}
+
+/// Mark every node in `lookup.nodes` reachable via reverse dependencies from
+/// any seed in `seeds` (page entity id, page source path, include path, or
+/// layout path), using one shared walk without allocating/copying/sorting ids.
+///
+/// `affected_nodes` must have length `lookup.nodes.len`. Existing `true`
+/// entries are preserved; each reachable page node is visited at most once and
+/// walks reverse edges keyed by both `node.id` and `node.source_path`.
+pub fn markAffectedNodesIndexed(
+    allocator: std.mem.Allocator,
+    seeds: []const []const u8,
+    lookup: *const NodeLookup,
+    dep_index: *const dependency.DependencyIndex,
+    affected_nodes: []bool,
+) !void {
+    return markAffectedNodesImpl(allocator, seeds, lookup, dep_index, affected_nodes, null);
+}
 
 pub fn getAffectedPages(
     allocator: std.mem.Allocator,
@@ -513,49 +608,15 @@ pub fn getAffectedPagesIndexed(
     lookup: *const NodeLookup,
     dep_index: *const dependency.DependencyIndex,
 ) ![]const []const u8 {
-    var affected_ids: std.StringHashMapUnmanaged(void) = .empty;
-    defer affected_ids.deinit(allocator);
+    const affected = try allocator.alloc(bool, lookup.nodes.len);
+    defer allocator.free(affected);
+    @memset(affected, false);
 
-    var visited: std.StringHashMapUnmanaged(void) = .empty;
-    defer visited.deinit(allocator);
+    try markAffectedNodesIndexed(allocator, &.{changed_path}, lookup, dep_index, affected);
 
-    var stack: std.ArrayList([]const u8) = .empty;
-    defer stack.deinit(allocator);
-
-    try stack.append(allocator, changed_path);
-
-    while (stack.items.len > 0) {
-        const curr = stack.pop().?;
-        if (visited.contains(curr)) continue;
-        try visited.put(allocator, curr, {});
-
-        const resolved = lookup.pageId(curr);
-        const is_page = resolved != null;
-        const page_id: []const u8 = resolved orelse "";
-
-        if (is_page) {
-            try affected_ids.put(allocator, page_id, {});
-            // Continue reverse walk so page→page (parent/reference) edges propagate.
-            if (dep_index.reverse.get(page_id)) |dep_list| {
-                for (dep_list.items) |dep| {
-                    try stack.append(allocator, dep.path);
-                }
-            }
-            // Also walk reverse keyed by source path when deps used path form.
-            if (!std.mem.eql(u8, page_id, curr)) {
-                if (dep_index.reverse.get(curr)) |dep_list| {
-                    for (dep_list.items) |dep| {
-                        try stack.append(allocator, dep.path);
-                    }
-                }
-            }
-        } else {
-            if (dep_index.reverse.get(curr)) |dep_list| {
-                for (dep_list.items) |dep| {
-                    try stack.append(allocator, dep.path);
-                }
-            }
-        }
+    var count: usize = 0;
+    for (affected) |is_hit| {
+        if (is_hit) count += 1;
     }
 
     var list: std.ArrayList([]const u8) = .empty;
@@ -563,10 +624,11 @@ pub fn getAffectedPagesIndexed(
         for (list.items) |item| allocator.free(item);
         list.deinit(allocator);
     }
+    try list.ensureTotalCapacity(allocator, count);
 
-    var it = affected_ids.iterator();
-    while (it.next()) |entry| {
-        try list.append(allocator, try allocator.dupe(u8, entry.key_ptr.*));
+    for (affected, 0..) |is_hit, idx| {
+        if (!is_hit) continue;
+        list.appendAssumeCapacity(try allocator.dupe(u8, lookup.nodes[idx].id));
     }
 
     std.mem.sort([]const u8, list.items, {}, struct {
@@ -574,6 +636,19 @@ pub fn getAffectedPagesIndexed(
             return std.mem.order(u8, a, b) == .lt;
         }
     }.less);
+
+    if (list.items.len > 1) {
+        var write: usize = 1;
+        for (list.items[1..]) |item| {
+            if (std.mem.eql(u8, list.items[write - 1], item)) {
+                allocator.free(item);
+            } else {
+                list.items[write] = item;
+                write += 1;
+            }
+        }
+        list.items.len = write;
+    }
 
     return try list.toOwnedSlice(allocator);
 }
@@ -857,4 +932,137 @@ test "Output ordering is stable" {
     try std.testing.expectEqualStrings("a", affected[0]);
     try std.testing.expectEqualStrings("m", affected[1]);
     try std.testing.expectEqualStrings("z", affected[2]);
+}
+
+test "markAffectedNodesIndexed handles mixed id/source-path chains and preserves pre-marked nodes" {
+    const gpa = std.testing.allocator;
+
+    const nodes = [_]graph_mod.Node{
+        .{ .index = 0, .id = "alpha", .source_path = "content/alpha.md" },
+        .{ .index = 1, .id = "beta", .source_path = "content/beta.md" },
+        .{ .index = 2, .id = "gamma", .source_path = "content/gamma.md" },
+        .{ .index = 3, .id = "delta", .source_path = "content/delta.md" },
+        .{ .index = 4, .id = "isolated", .source_path = "content/isolated.md" },
+    };
+
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+
+    // beta references alpha by entity id; gamma depends on beta by source path;
+    // delta includes a shared fragment that references gamma by entity id.
+    try dep_index.addDependency("beta", "alpha", .reference);
+    try dep_index.addDependency("gamma", "content/beta.md", .include);
+    try dep_index.addDependency("includes/snip.md", "gamma", .reference);
+    try dep_index.addDependency("delta", "includes/snip.md", .include);
+
+    var lookup = try NodeLookup.init(gpa, &nodes);
+    defer lookup.deinit();
+
+    // Direct marking preserves pre-existing true entries (isolated) and expands
+    // even when the seed node is already true in affected_nodes.
+    var affected = [_]bool{ true, false, false, false, true };
+    var visits: usize = 0;
+    try markAffectedNodesImpl(gpa, &.{"content/alpha.md"}, &lookup, &dep_index, &affected, &visits);
+    try std.testing.expectEqualSlices(bool, &[_]bool{ true, true, true, true, true }, &affected);
+    try std.testing.expectEqual(@as(usize, 4), visits);
+
+    // getAffectedPages matches the same transitive closure across mixed key forms.
+    const ids = try getAffectedPagesIndexed(gpa, "content/alpha.md", &lookup, &dep_index);
+    defer {
+        for (ids) |id| gpa.free(id);
+        gpa.free(ids);
+    }
+    try std.testing.expectEqual(@as(usize, 4), ids.len);
+    try std.testing.expectEqualStrings("alpha", ids[0]);
+    try std.testing.expectEqualStrings("beta", ids[1]);
+    try std.testing.expectEqualStrings("delta", ids[2]);
+    try std.testing.expectEqualStrings("gamma", ids[3]);
+
+    // Seeding a node via both its entity id and source path visits it once.
+    var dual_affected = [_]bool{ false, false, false, false, false };
+    var dual_visits: usize = 0;
+    try markAffectedNodesImpl(gpa, &.{ "delta", "content/delta.md" }, &lookup, &dep_index, &dual_affected, &dual_visits);
+    try std.testing.expectEqualSlices(bool, &[_]bool{ false, false, false, true, false }, &dual_affected);
+    try std.testing.expectEqual(@as(usize, 1), dual_visits);
+}
+
+test "markAffectedNodesIndexed visits every ring node at most once across single and multi-seed walks" {
+    const gpa = std.testing.allocator;
+    const n: usize = 64;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const nodes = try a.alloc(graph_mod.Node, n);
+    const all_seeds = try a.alloc([]const u8, n);
+    for (0..n) |i| {
+        const id = try std.fmt.allocPrint(a, "page-{d}", .{i});
+        const src = try std.fmt.allocPrint(a, "page-{d}.md", .{i});
+        nodes[i] = .{ .index = @intCast(i), .id = id, .source_path = src };
+        all_seeds[i] = src;
+    }
+
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+
+    // Benchmark-style topology: 0..(n-2) ring plus parent/ref edges to page-0,
+    // and page-(n-1) as an unreferenced leaf child of page-0.
+    const ring_len = n - 1;
+    for (0..n) |i| {
+        if (i > 0) try dep_index.addDependency(nodes[i].id, nodes[0].id, .parent);
+        const next_idx = if (i == n - 1) 0 else (i + 1) % ring_len;
+        try dep_index.addDependency(nodes[i].id, nodes[next_idx].id, .reference);
+        try dep_index.addDependency(nodes[i].id, nodes[0].id, .reference);
+    }
+
+    var lookup = try NodeLookup.init(gpa, nodes);
+    defer lookup.deinit();
+
+    // Single cascade seed walks every node exactly once.
+    const single_affected = try gpa.alloc(bool, n);
+    defer gpa.free(single_affected);
+    @memset(single_affected, false);
+    var single_visits: usize = 0;
+    try markAffectedNodesImpl(gpa, &.{nodes[n - 2].source_path}, &lookup, &dep_index, single_affected, &single_visits);
+    for (single_affected) |hit| try std.testing.expect(hit);
+    try std.testing.expectEqual(n, single_visits);
+
+    // Passing every node as a seed shares one visited set: still exactly n visits.
+    const multi_affected = try gpa.alloc(bool, n);
+    defer gpa.free(multi_affected);
+    @memset(multi_affected, false);
+    var multi_visits: usize = 0;
+    try markAffectedNodesImpl(gpa, all_seeds, &lookup, &dep_index, multi_affected, &multi_visits);
+    for (multi_affected) |hit| try std.testing.expect(hit);
+    try std.testing.expectEqual(n, multi_visits);
+
+    // Unreferenced leaf visits only itself.
+    const leaf_affected = try gpa.alloc(bool, n);
+    defer gpa.free(leaf_affected);
+    @memset(leaf_affected, false);
+    var leaf_visits: usize = 0;
+    try markAffectedNodesImpl(gpa, &.{nodes[n - 1].source_path}, &lookup, &dep_index, leaf_affected, &leaf_visits);
+    for (leaf_affected, 0..) |hit, i| try std.testing.expectEqual(i == n - 1, hit);
+    try std.testing.expectEqual(@as(usize, 1), leaf_visits);
+}
+
+test "getAffectedPages deduplicates synthetic duplicate node ids" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{
+        .{ .index = 0, .id = "dup", .source_path = "a.md" },
+        .{ .index = 1, .id = "dup", .source_path = "b.md" },
+    };
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+    try dep_index.addDependency("a.md", "shared.md", .include);
+    try dep_index.addDependency("b.md", "shared.md", .include);
+
+    const affected = try getAffectedPages(gpa, "shared.md", &nodes, &dep_index);
+    defer {
+        for (affected) |item| gpa.free(item);
+        gpa.free(affected);
+    }
+    try std.testing.expectEqual(@as(usize, 1), affected.len);
+    try std.testing.expectEqualStrings("dup", affected[0]);
 }
