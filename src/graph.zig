@@ -108,6 +108,27 @@ fn buildIdIndex(list_gpa: std.mem.Allocator, nodes: []const Node) !std.StringHas
     return map;
 }
 
+const AsciiFoldContext = struct {
+    pub fn hash(_: @This(), key: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        var buf: [256]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < key.len) {
+            const chunk = @min(buf.len, key.len - offset);
+            for (key[offset .. offset + chunk], 0..) |c, i| {
+                buf[i] = std.ascii.toLower(c);
+            }
+            hasher.update(buf[0..chunk]);
+            offset += chunk;
+        }
+        return hasher.final();
+    }
+
+    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
 /// Detect duplicate ids among provisional nodes (by id string).
 ///
 /// - Byte-exact duplicates → `EDUPLICATEID` (later occurrence, source_path order).
@@ -133,32 +154,38 @@ pub fn diagnoseDuplicateIds(
         }
     }.less);
 
-    // O(n) exact-id first-wins via hashmap; case collisions still need a scan of
-    // prior ids in source_path order (bounded; case-fold compare is cheap vs n² eql).
+    // O(n) exact-id and ASCII-fold first-wins indexes. Byte-equal pairs hit
+    // `first_by_id` first, so any `first_by_fold` hit reached when
+    // `earlier_exact == null` matches `identity.pathsDifferOnlyInCase`.
     var first_by_id: std.StringHashMapUnmanaged(usize) = .empty;
     defer first_by_id.deinit(list_gpa);
     try first_by_id.ensureTotalCapacity(list_gpa, @intCast(nodes.len));
 
-    for (order.items, 0..) |ni, pos| {
+    var first_by_fold: std.HashMapUnmanaged(
+        []const u8,
+        usize,
+        AsciiFoldContext,
+        std.hash_map.default_max_load_percentage,
+    ) = .empty;
+    defer first_by_fold.deinit(list_gpa);
+    try first_by_fold.ensureTotalCapacity(list_gpa, @intCast(nodes.len));
+
+    for (order.items) |ni| {
         const n = nodes[ni];
         var earlier_exact: ?usize = null;
         var earlier_case: ?usize = null;
 
-        const gop = try first_by_id.getOrPut(list_gpa, n.id);
+        const gop = first_by_id.getOrPutAssumeCapacity(n.id);
         if (gop.found_existing) {
             earlier_exact = gop.value_ptr.*;
         } else {
             gop.value_ptr.* = ni;
-        }
-
-        if (earlier_exact == null) {
-            var j: usize = 0;
-            while (j < pos) : (j += 1) {
-                const oj = order.items[j];
-                if (identity.pathsDifferOnlyInCase(nodes[oj].id, n.id)) {
-                    earlier_case = oj;
-                    break;
-                }
+            const fgop = first_by_fold.getOrPutAssumeCapacity(n.id);
+            if (fgop.found_existing) {
+                earlier_case = fgop.value_ptr.*;
+                std.debug.assert(identity.pathsDifferOnlyInCase(nodes[fgop.value_ptr.*].id, n.id));
+            } else {
+                fgop.value_ptr.* = ni;
             }
         }
         if (earlier_exact) |ei| {
@@ -519,10 +546,17 @@ pub fn freeNav(list_gpa: std.mem.Allocator, nav: []NavEntry) void {
     for (nav) |e| {
         list_gpa.free(e.breadcrumb);
         list_gpa.free(e.children);
-        list_gpa.free(e.siblings);
+        if (e.siblings.len > 0) list_gpa.free(e.siblings);
     }
     list_gpa.free(nav);
 }
+
+pub const BuildNavOptions = struct {
+    /// Populate per-node `siblings` arrays (required for IR `graph.json`).
+    /// HTML compilation never reads `siblings`, so setting this to `false`
+    /// avoids O(k^2) sibling allocations under wide parent fanout.
+    include_siblings: bool = true,
+};
 
 /// Build per-page navigation from an already-frozen node list.
 ///
@@ -538,6 +572,14 @@ pub fn freeNav(list_gpa: std.mem.Allocator, nav: []NavEntry) void {
 ///
 /// Caller owns the returned slice; free with `freeNav`.
 pub fn buildNav(list_gpa: std.mem.Allocator, nodes: []const Node) ![]NavEntry {
+    return buildNavWithOptions(list_gpa, nodes, .{});
+}
+
+pub fn buildNavWithOptions(
+    list_gpa: std.mem.Allocator,
+    nodes: []const Node,
+    options: BuildNavOptions,
+) ![]NavEntry {
     // Reverse adjacency: children_of[parent_index] in id order.
     // Nodes are already id-sorted, so appending while scanning 0..n-1 yields
     // id-sorted child lists without a separate sort.
@@ -561,7 +603,7 @@ pub fn buildNav(list_gpa: std.mem.Allocator, nodes: []const Node) ![]NavEntry {
         while (j < built) : (j += 1) {
             list_gpa.free(nav[j].breadcrumb);
             list_gpa.free(nav[j].children);
-            list_gpa.free(nav[j].siblings);
+            if (nav[j].siblings.len > 0) list_gpa.free(nav[j].siblings);
         }
         list_gpa.free(nav);
     }
@@ -574,11 +616,14 @@ pub fn buildNav(list_gpa: std.mem.Allocator, nodes: []const Node) ![]NavEntry {
             list_gpa.free(breadcrumb);
             return err;
         };
-        const siblings = buildSiblings(list_gpa, child_lists, n) catch |err| {
-            list_gpa.free(breadcrumb);
-            list_gpa.free(children);
-            return err;
-        };
+        const siblings: []const u32 = if (options.include_siblings)
+            buildSiblings(list_gpa, child_lists, n) catch |err| {
+                list_gpa.free(breadcrumb);
+                list_gpa.free(children);
+                return err;
+            }
+        else
+            &.{};
 
         nav[i] = .{
             .index = n.index,
@@ -1064,6 +1109,116 @@ test "diagnoseDuplicateIds byte-exact still EDUPLICATEID" {
     try std.testing.expect(diags.items[0].code == .EDUPLICATEID);
 }
 
+test "diagnoseDuplicateIds first-wins across mixed case and exact dups" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const retain = arena.allocator();
+    var nodes = [_]Node{
+        .{ .id = "GUIDES/INTRO", .source_path = "e.md" },
+        .{ .id = "Guides/Intro", .source_path = "d.md" },
+        .{ .id = "guides/intro", .source_path = "c.md" },
+        .{ .id = "GUIDES/INTRO", .source_path = "b.md" },
+        .{ .id = "Guides/Intro", .source_path = "a.md" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 4), diags.items.len);
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+    try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"GUIDES/INTRO\" (b.md) and \"Guides/Intro\" (a.md)",
+        diags.items[0].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[1].code);
+    try std.testing.expectEqualStrings("c.md", diags.items[1].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"guides/intro\" (c.md) and \"Guides/Intro\" (a.md)",
+        diags.items[1].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[2].code);
+    try std.testing.expectEqualStrings("d.md", diags.items[2].source_path);
+    try std.testing.expectEqualStrings(
+        "duplicate id \"Guides/Intro\" (also a.md)",
+        diags.items[2].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[3].code);
+    try std.testing.expectEqualStrings("e.md", diags.items[3].source_path);
+    try std.testing.expectEqualStrings(
+        "duplicate id \"GUIDES/INTRO\" (also b.md)",
+        diags.items[3].message,
+    );
+}
+
+test "diagnoseDuplicateIds Unicode and ASCII-only case-fold behavior" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const retain = arena.allocator();
+    var nodes = [_]Node{
+        .{ .id = "naïve/ångström", .source_path = "h.md" },
+        .{ .id = "naïve/Ångström", .source_path = "g.md" },
+        .{ .id = "GUIDES/日本語", .source_path = "f.md" },
+        .{ .id = "guides/日本語", .source_path = "e.md" },
+        .{ .id = "café", .source_path = "d.md" },
+        .{ .id = "cafÉ", .source_path = "c.md" },
+        .{ .id = "CAFé", .source_path = "b.md" },
+        .{ .id = "café", .source_path = "a.md" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 3), diags.items.len);
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+    try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"CAFé\" (b.md) and \"café\" (a.md)",
+        diags.items[0].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[1].code);
+    try std.testing.expectEqualStrings("d.md", diags.items[1].source_path);
+    try std.testing.expectEqualStrings(
+        "duplicate id \"café\" (also a.md)",
+        diags.items[1].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[2].code);
+    try std.testing.expectEqualStrings("f.md", diags.items[2].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"GUIDES/日本語\" (f.md) and \"guides/日本語\" (e.md)",
+        diags.items[2].message,
+    );
+}
+
+test "diagnoseDuplicateIds folds ids longer than one hash chunk" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const retain = arena.allocator();
+
+    var lower_id: [300]u8 = @splat('a');
+    var upper_id: [300]u8 = @splat('a');
+    upper_id[299] = 'A';
+
+    var nodes = [_]Node{
+        .{ .id = &lower_id, .source_path = "first.md" },
+        .{ .id = &upper_id, .source_path = "second.md" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+    try std.testing.expectEqualStrings("second.md", diags.items[0].source_path);
+}
+
 test "buildNav preserves four-level breadcrumbs and direct relationships" {
     const gpa = std.testing.allocator;
     // Two trunks; t has two direct children, and s-b owns a two-level
@@ -1151,4 +1306,102 @@ test "buildNav empty graph" {
     const nav = try buildNav(gpa, &.{});
     defer freeNav(gpa, nav);
     try std.testing.expectEqual(@as(usize, 0), nav.len);
+}
+
+test "buildNavWithOptions skips sibling allocations while preserving breadcrumbs and children" {
+    const gpa = std.testing.allocator;
+
+    const CountingAllocator = struct {
+        backing: std.mem.Allocator,
+        total_bytes: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.total_bytes += len;
+            return res;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+            return true;
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+            return res;
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Wide star: 1 Trunk with 200 direct Satellites.
+    const satellite_count = 200;
+    const total = satellite_count + 1;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const strings = arena.allocator();
+
+    const nodes = try gpa.alloc(Node, total);
+    defer gpa.free(nodes);
+    nodes[0] = .{ .id = "root", .source_path = "root.md" };
+    for (0..satellite_count) |i| {
+        const id = try std.fmt.allocPrint(strings, "sat-{d:0>3}", .{i});
+        const src = try std.fmt.allocPrint(strings, "sat-{d:0>3}.md", .{i});
+        nodes[i + 1] = .{ .id = id, .source_path = src, .parent = "root" };
+    }
+
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try validate(gpa, strings, nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diag.countErrors(diags.items));
+    const g = try freeze(gpa, nodes, null);
+    defer gpa.free(g.edges);
+
+    var full_counter = CountingAllocator{ .backing = gpa };
+    const full_nav = try buildNav(full_counter.allocator(), g.nodes);
+    defer freeNav(full_counter.allocator(), full_nav);
+
+    var html_counter = CountingAllocator{ .backing = gpa };
+    const html_nav = try buildNavWithOptions(html_counter.allocator(), g.nodes, .{ .include_siblings = false });
+    defer freeNav(html_counter.allocator(), html_nav);
+
+    try std.testing.expectEqual(full_nav.len, html_nav.len);
+    for (full_nav, html_nav) |f, h| {
+        try std.testing.expectEqual(f.index, h.index);
+        try std.testing.expectEqualStrings(f.id, h.id);
+        try std.testing.expectEqualSlices(u32, f.breadcrumb, h.breadcrumb);
+        try std.testing.expectEqualSlices(u32, f.children, h.children);
+        try std.testing.expectEqual(@as(usize, 0), h.siblings.len);
+        if (std.mem.eql(u8, f.id, "root")) {
+            try std.testing.expectEqual(@as(usize, 0), f.siblings.len);
+            try std.testing.expectEqual(@as(usize, satellite_count), f.children.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, satellite_count - 1), f.siblings.len);
+        }
+    }
+
+    // Skipping sibling arrays avoids the O(k^2) sibling allocations (~160 KiB
+    // for 200 satellites vs ~10 KiB linear).
+    const sibling_payload_bytes = satellite_count * (satellite_count - 1) * @sizeOf(u32);
+    try std.testing.expect(full_counter.total_bytes >= html_counter.total_bytes + sibling_payload_bytes);
 }

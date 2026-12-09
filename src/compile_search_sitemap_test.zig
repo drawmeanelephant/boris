@@ -419,6 +419,273 @@ test "{{nav depth=N}} caps the rendered forest while every page still builds (#7
     try std.testing.expect(bd_nav.len < fd_nav.len);
 }
 
+test "{{nav scope=section}} bounds nav to owning trunk, composes with depth, respects drafts/html4_strict, and stays deterministic" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    const html4_strict = @import("html4_strict.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/nav-section", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/section.html", "<html><body>NAV<{{nav scope=section}}>ENDNAV{{content}}</body></html>");
+    try writeTreeFile(io, work, "layouts/section-depth-a.html", "<html><body>NAV<{{nav scope=section depth=2}}>ENDNAV{{content}}</body></html>");
+    try writeTreeFile(io, work, "layouts/section-depth-b.html", "<html><body>NAV<{{nav depth=2 scope=section}}>ENDNAV{{content}}</body></html>");
+    try writeTreeFile(io, work, "layouts/full.html", "<html><body>NAV<{{nav}}>ENDNAV{{content}}</body></html>");
+    try writeTreeFile(io, work, "layouts/strict-section.html",
+        \\<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+        \\<html lang="en"><head><title>{{title}}</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"></head><body>{{nav scope=section}}<div class="page">{{content}}</div></body></html>
+        \\
+    );
+
+    try writeTreeFile(io, work, "content/sec-a.md", "---\ntitle: Section A\n---\n# Section A\n");
+    try writeTreeFile(io, work, "content/sec-a/child.md", "---\ntitle: A Child\nparent: sec-a\n---\n# A Child\n");
+    try writeTreeFile(io, work, "content/sec-a/child/grand.md", "---\ntitle: A Grand\nparent: sec-a/child\n---\n# A Grand\n");
+    try writeTreeFile(io, work, "content/sec-b.md", "---\ntitle: Section B\n---\n# Section B\n");
+    try writeTreeFile(io, work, "content/sec-b/leaf.md", "---\ntitle: B Leaf\nparent: sec-b\n---\n# B Leaf\n");
+    try writeTreeFile(io, work, "content/sec-draft.md", "---\ntitle: Draft Root\nstatus: draft\n---\n# Draft Root\n");
+    try writeTreeFile(io, work, "content/sec-draft/pub-kid.md", "---\ntitle: Published Under Draft\nparent: sec-draft\n---\n# Published Under Draft\n");
+
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const sec_layout = try std.fmt.allocPrint(gpa, "{s}/layouts/section.html", .{work});
+    defer gpa.free(sec_layout);
+    const sd_a_layout = try std.fmt.allocPrint(gpa, "{s}/layouts/section-depth-a.html", .{work});
+    defer gpa.free(sd_a_layout);
+    const sd_b_layout = try std.fmt.allocPrint(gpa, "{s}/layouts/section-depth-b.html", .{work});
+    defer gpa.free(sd_b_layout);
+    const full_layout = try std.fmt.allocPrint(gpa, "{s}/layouts/full.html", .{work});
+    defer gpa.free(full_layout);
+    const strict_layout = try std.fmt.allocPrint(gpa, "{s}/layouts/strict-section.html", .{work});
+    defer gpa.free(strict_layout);
+
+    const sec_dist = try std.fmt.allocPrint(gpa, "{s}/sec", .{work});
+    defer gpa.free(sec_dist);
+    const sec_jobs_dist = try std.fmt.allocPrint(gpa, "{s}/sec-jobs", .{work});
+    defer gpa.free(sec_jobs_dist);
+    const sd_a_dist = try std.fmt.allocPrint(gpa, "{s}/sd-a", .{work});
+    defer gpa.free(sd_a_dist);
+    const sd_b_dist = try std.fmt.allocPrint(gpa, "{s}/sd-b", .{work});
+    defer gpa.free(sd_b_dist);
+    const full_dist = try std.fmt.allocPrint(gpa, "{s}/full", .{work});
+    defer gpa.free(full_dist);
+    const strict_dist = try std.fmt.allocPrint(gpa, "{s}/strict", .{work});
+    defer gpa.free(strict_dist);
+
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = sec_dist, .layout_path = sec_layout, .quiet = true, .jobs = 1, .incremental = true });
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = sec_jobs_dist, .layout_path = sec_layout, .quiet = true, .jobs = 2 });
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = sd_a_dist, .layout_path = sd_a_layout, .quiet = true });
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = sd_b_dist, .layout_path = sd_b_layout, .quiet = true });
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = full_dist, .layout_path = full_layout, .quiet = true });
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = strict_dist, .layout_path = strict_layout, .output_profile = .html4_strict, .quiet = true });
+
+    const all_pages = [_][]const u8{
+        "sec-a.html",
+        "sec-a/child.html",
+        "sec-a/child/grand.html",
+        "sec-b.html",
+        "sec-b/leaf.html",
+        "sec-draft.html",
+        "sec-draft/pub-kid.html",
+    };
+
+    // Argument order (scope=section depth=2 vs depth=2 scope=section) and
+    // parallel (--jobs 2 vs --jobs 1) must be byte-identical across every page.
+    for (all_pages) |rel| {
+        const p1 = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sec_dist, rel });
+        defer gpa.free(p1);
+        const b1 = try readFileAlloc(io, cwd, p1, gpa);
+        defer gpa.free(b1);
+
+        const pj = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sec_jobs_dist, rel });
+        defer gpa.free(pj);
+        const bj = try readFileAlloc(io, cwd, pj, gpa);
+        defer gpa.free(bj);
+        try std.testing.expectEqualStrings(b1, bj);
+
+        const pa = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sd_a_dist, rel });
+        defer gpa.free(pa);
+        const ba = try readFileAlloc(io, cwd, pa, gpa);
+        defer gpa.free(ba);
+
+        const pb = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sd_b_dist, rel });
+        defer gpa.free(pb);
+        const bb = try readFileAlloc(io, cwd, pb, gpa);
+        defer gpa.free(bb);
+        try std.testing.expectEqualStrings(ba, bb);
+
+        const ps = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ strict_dist, rel });
+        defer gpa.free(ps);
+        const bs = try readFileAlloc(io, cwd, ps, gpa);
+        defer gpa.free(bs);
+        try std.testing.expect((try html4_strict.check(gpa, bs)) == null);
+        try std.testing.expect(std.mem.indexOf(u8, bs, "<nav") == null);
+    }
+
+    // Section A grandchild sees only Section A (no Section B, no Draft Root)
+    // and is strictly smaller than plain {{nav}}.
+    const grand_sec_path = try std.fmt.allocPrint(gpa, "{s}/sec-a/child/grand.html", .{sec_dist});
+    defer gpa.free(grand_sec_path);
+    const grand_sec = try readFileAlloc(io, cwd, grand_sec_path, gpa);
+    defer gpa.free(grand_sec);
+    const grand_sec_nav = navSegmentForDepthTest(grand_sec);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sec_nav, ">Section A</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sec_nav, ">A Child</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sec_nav, ">A Grand</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sec_nav, "Section B") == null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sec_nav, "Draft Root") == null);
+
+    const grand_full_path = try std.fmt.allocPrint(gpa, "{s}/sec-a/child/grand.html", .{full_dist});
+    defer gpa.free(grand_full_path);
+    const grand_full = try readFileAlloc(io, cwd, grand_full_path, gpa);
+    defer gpa.free(grand_full);
+    const grand_full_nav = navSegmentForDepthTest(grand_full);
+    try std.testing.expect(std.mem.indexOf(u8, grand_full_nav, ">Section B</a>") != null);
+    try std.testing.expect(grand_sec_nav.len < grand_full_nav.len);
+
+    // Composed depth=2 caps Section A at trunk + direct child.
+    const grand_sd_path = try std.fmt.allocPrint(gpa, "{s}/sec-a/child/grand.html", .{sd_a_dist});
+    defer gpa.free(grand_sd_path);
+    const grand_sd = try readFileAlloc(io, cwd, grand_sd_path, gpa);
+    defer gpa.free(grand_sd);
+    const grand_sd_nav = navSegmentForDepthTest(grand_sd);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sd_nav, ">Section A</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sd_nav, ">A Child</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sd_nav, "A Grand") == null);
+    try std.testing.expect(std.mem.indexOf(u8, grand_sd_nav, "Section B") == null);
+
+    // Draft root and published child under draft root emit empty nav wrapper
+    // without re-rooting; Strict emits <div class="site-nav">\n</div> (no empty <ul>).
+    for ([_][]const u8{ "sec-draft.html", "sec-draft/pub-kid.html" }) |rel| {
+        const dp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sec_dist, rel });
+        defer gpa.free(dp);
+        const db = try readFileAlloc(io, cwd, dp, gpa);
+        defer gpa.free(db);
+        try std.testing.expectEqualStrings(
+            "<nav class=\"site-nav\" aria-label=\"Site\">\n<ul>\n</ul>\n</nav>",
+            navSegmentForDepthTest(db),
+        );
+
+        const sp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ strict_dist, rel });
+        defer gpa.free(sp);
+        const sb = try readFileAlloc(io, cwd, sp, gpa);
+        defer gpa.free(sb);
+        try std.testing.expect(std.mem.indexOf(u8, sb, "<div class=\"site-nav\">\n</div>") != null);
+    }
+
+    // Incremental rebuild after editing a title matches a clean rebuild byte-for-byte.
+    try writeTreeFile(io, work, "content/sec-a/child.md", "---\ntitle: A Child Renamed\nparent: sec-a\n---\n# A Child Renamed\n");
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = sec_dist, .layout_path = sec_layout, .quiet = true, .incremental = true });
+    const clean_after = try std.fmt.allocPrint(gpa, "{s}/sec-clean-after", .{work});
+    defer gpa.free(clean_after);
+    _ = try compileHtmlSite(io, gpa, .{ .content_root = content, .dist_dir = clean_after, .layout_path = sec_layout, .quiet = true });
+    for (all_pages) |rel| {
+        const pi = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sec_dist, rel });
+        defer gpa.free(pi);
+        const bi = try readFileAlloc(io, cwd, pi, gpa);
+        defer gpa.free(bi);
+        const pc = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ clean_after, rel });
+        defer gpa.free(pc);
+        const bc = try readFileAlloc(io, cwd, pc, gpa);
+        defer gpa.free(bc);
+        try std.testing.expectEqualStrings(bc, bi);
+    }
+}
+
+test "malformed {{nav ...}} scope and composition arguments emit ELAYOUTNAVDEPTH" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/nav-invalid", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "content/index.md", "# Home\n");
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    for ([_][]const u8{
+        "<html><body>{{nav scope=site}}{{content}}</body></html>",
+        "<html><body>{{nav scope=section scope=section}}{{content}}</body></html>",
+        "<html><body>{{nav depth=2 scope=section extra}}{{content}}</body></html>",
+    }) |bad_layout| {
+        try writeTreeFile(io, work, "layouts/bad.html", bad_layout);
+        const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/bad.html", .{work});
+        defer gpa.free(layout_path);
+        var collector = diag.Collector.init(gpa, io);
+        defer collector.deinit();
+        const err_res = compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .quiet = true,
+            .diagnostics = &collector,
+        });
+        try std.testing.expectError(error.LayoutInvalidNavMarker, err_res);
+        try std.testing.expectEqual(@as(usize, 1), collector.list.items.len);
+        try std.testing.expectEqual(diag.Code.ELAYOUTNAVDEPTH, collector.list.items[0].code);
+        try std.testing.expect(std.mem.indexOf(u8, collector.list.items[0].remediation, "scope=section") != null);
+    }
+}
+
+test "HTML freezeSiteFromPageDb skips NavEntry.siblings while IR graph.json preserves siblings" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/html-vs-ir-siblings", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n# Home\n");
+    try writeTreeFile(io, work, "content/a.md", "---\ntitle: A\nparent: index\n---\n# A\n");
+    try writeTreeFile(io, work, "content/b.md", "---\ntitle: B\nparent: index\n---\n# B\n");
+    try writeTreeFile(io, work, "content/c.md", "---\ntitle: C\nparent: index\n---\n# C\n");
+
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+
+    // HTML path: freezeSiteFromPageDb leaves NavEntry.siblings unallocated/empty.
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    var db = PageDb.init(gpa, retain_arena.allocator());
+    defer db.deinit();
+    try compile.loadAndPromote(io, gpa, &db, content);
+    var site = try compile.freezeSiteFromPageDb(gpa, &db, true, true, null, null);
+    defer site.deinit();
+    try std.testing.expectEqual(@as(usize, 4), site.nav.len);
+    for (site.nav) |entry| {
+        try std.testing.expectEqual(@as(usize, 0), entry.siblings.len);
+    }
+
+    // IR path: graph.json still populates siblings for every satellite.
+    var ir = try pipeline.compile(io, gpa, .{ .content_root = content, .quiet = true });
+    defer ir.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diag.countErrors(ir.diagnostics.items));
+    const graph_bytes = try pipeline.renderGraph(gpa, &ir);
+    defer gpa.free(graph_bytes);
+    var parsed_graph = try std.json.parseFromSlice(std.json.Value, gpa, graph_bytes, .{});
+    defer parsed_graph.deinit();
+    const ir_nav = parsed_graph.value.object.get("nav").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), ir_nav.len);
+    for (ir_nav) |entry| {
+        const id = entry.object.get("id").?.string;
+        const sibs = entry.object.get("siblings").?.array.items;
+        if (std.mem.eql(u8, id, "index")) {
+            try std.testing.expectEqual(@as(usize, 0), sibs.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, 2), sibs.len);
+        }
+    }
+}
+
 test "HTML sitemap uses the staged live overlay and is deterministic across clean incremental and parallel builds" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

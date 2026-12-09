@@ -5,9 +5,18 @@
 //! caller-provided allocator (typically the document Whiteboard).
 
 const std = @import("std");
+const assemble = @import("assemble.zig");
 const graph_mod = @import("graph.zig");
 const identity = @import("identity.zig");
 const diag = @import("diag.zig");
+
+pub const NavScope = assemble.NavScope;
+
+pub const RenderNavOptions = struct {
+    max_depth: ?u32 = null,
+    scope: NavScope = .site,
+    strict: bool = false,
+};
 
 /// Append HTML-escaped text (`& < > "`).
 pub fn appendEscaped(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
@@ -138,14 +147,16 @@ fn appendNavNode(
     try buf.appendSlice(allocator, "</li>\n");
 }
 
-/// Full site forest for `{{nav}}`, recursively rendering the frozen hierarchy.
+/// Site or section navigation for `{{nav}}`, recursively rendering the frozen
+/// hierarchy.
 ///
-/// Draft-rooted subtrees are pruned; the empty wrapper still emits when every
-/// trunk is drafted.
+/// Draft-rooted subtrees are pruned; the empty wrapper still emits when no
+/// advertised trunk survives in the active scope.
 ///
 /// `max_depth` bounds the rendered levels (level 1 = root Trunks): `null`
-/// renders the unbounded whole forest (plain `{{nav}}`); `N ≥ 1` stops once
-/// `N` levels are emitted. Ordering is unchanged either way.
+/// renders all levels within the active scope; `N ≥ 1` stops once `N` levels
+/// are emitted. `scope = .section` renders only the owning root Trunk
+/// (`nav[current_index].breadcrumb[0]`) and its non-draft subtree.
 pub fn renderNav(
     allocator: std.mem.Allocator,
     nodes: []const graph_mod.Node,
@@ -154,7 +165,9 @@ pub fn renderNav(
     current_output_path: []const u8,
     max_depth: ?u32,
 ) ![]u8 {
-    return renderNavProfile(allocator, nodes, nav, current_index, current_output_path, max_depth, false);
+    return renderNavWithOptions(allocator, nodes, nav, current_index, current_output_path, .{
+        .max_depth = max_depth,
+    });
 }
 
 pub fn renderNavProfile(
@@ -166,24 +179,53 @@ pub fn renderNavProfile(
     max_depth: ?u32,
     strict: bool,
 ) ![]u8 {
+    return renderNavWithOptions(allocator, nodes, nav, current_index, current_output_path, .{
+        .max_depth = max_depth,
+        .strict = strict,
+    });
+}
+
+pub fn renderNavWithOptions(
+    allocator: std.mem.Allocator,
+    nodes: []const graph_mod.Node,
+    nav: []const graph_mod.NavEntry,
+    current_index: u32,
+    current_output_path: []const u8,
+    options: RenderNavOptions,
+) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     var hrefs: HrefBuffers = .{};
     defer hrefs.deinit(allocator);
 
-    try buf.appendSlice(allocator, if (strict) "<div class=\"site-nav\">\n" else "<nav class=\"site-nav\" aria-label=\"Site\">\n<ul>\n");
+    try buf.appendSlice(allocator, if (options.strict) "<div class=\"site-nav\">\n" else "<nav class=\"site-nav\" aria-label=\"Site\">\n<ul>\n");
     var any_trunk = false;
 
-    for (nodes, 0..) |node, i| {
-        if (node.parent != null) continue; // trunks only (id order among frozen nodes)
-        if (isDraft(node)) continue; // draft trunks are not advertised (#738)
-        if (strict and !any_trunk) try buf.appendSlice(allocator, "<ul>\n");
-        any_trunk = true;
-        try appendNavNode(allocator, &buf, &hrefs, nodes, nav, @intCast(i), current_index, current_output_path, true, 1, max_depth, strict);
+    switch (options.scope) {
+        .site => {
+            for (nodes, 0..) |node, i| {
+                if (node.parent != null) continue; // trunks only (id order among frozen nodes)
+                if (isDraft(node)) continue; // draft trunks are not advertised (#738)
+                if (options.strict and !any_trunk) try buf.appendSlice(allocator, "<ul>\n");
+                any_trunk = true;
+                try appendNavNode(allocator, &buf, &hrefs, nodes, nav, @intCast(i), current_index, current_output_path, true, 1, options.max_depth, options.strict);
+            }
+        },
+        .section => {
+            if (nav[current_index].breadcrumb.len > 0) {
+                const root_index = nav[current_index].breadcrumb[0];
+                const root = nodes[root_index];
+                if (!isDraft(root)) {
+                    if (options.strict) try buf.appendSlice(allocator, "<ul>\n");
+                    any_trunk = true;
+                    try appendNavNode(allocator, &buf, &hrefs, nodes, nav, root_index, current_index, current_output_path, true, 1, options.max_depth, options.strict);
+                }
+            }
+        },
     }
 
-    if (!strict or any_trunk) try buf.appendSlice(allocator, "</ul>\n");
-    try buf.appendSlice(allocator, if (strict) "</div>" else "</nav>");
+    if (!options.strict or any_trunk) try buf.appendSlice(allocator, "</ul>\n");
+    try buf.appendSlice(allocator, if (options.strict) "</div>" else "</nav>");
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -665,4 +707,168 @@ test "navigation buffers preserve full escaped nested href bytes across recursio
         "<nav class=\"breadcrumb\" aria-label=\"Breadcrumb\">\n<ol>\n<li><a href=\"../root.html\">Root &amp; &lt;start&gt;</a></li>\n<li aria-current=\"page\">Child</li>\n</ol>\n</nav>",
         crumb,
     );
+}
+
+test "renderNavWithOptions section scope bounds output to owning root trunk and composes with depth and strict" {
+    const gpa = std.testing.allocator;
+    var nodes = [_]graph_mod.Node{
+        .{ .id = "sec-a", .source_path = "sec-a.md", .title = "Section A" },
+        .{ .id = "sec-a/child", .source_path = "sec-a/child.md", .title = "A Child", .parent = "sec-a" },
+        .{ .id = "sec-a/child/grand", .source_path = "sec-a/child/grand.md", .title = "A Grand", .parent = "sec-a/child" },
+        .{ .id = "sec-a/draft-sub", .source_path = "sec-a/draft-sub.md", .title = "A Draft", .parent = "sec-a", .status = "draft" },
+        .{ .id = "sec-a/draft-sub/hidden", .source_path = "sec-a/draft-sub/hidden.md", .title = "A Hidden Grand", .parent = "sec-a/draft-sub" },
+        .{ .id = "sec-b", .source_path = "sec-b.md", .title = "Section B" },
+        .{ .id = "sec-b/only", .source_path = "sec-b/only.md", .title = "B Only", .parent = "sec-b" },
+        .{ .id = "sec-draft", .source_path = "sec-draft.md", .title = "Draft Root", .status = "draft" },
+        .{ .id = "sec-draft/pub-kid", .source_path = "sec-draft/pub-kid.md", .title = "Published Under Draft", .parent = "sec-draft" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try graph_mod.validate(gpa, gpa, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diag.countErrors(diags.items));
+    const g = try graph_mod.freeze(gpa, &nodes, null);
+    defer gpa.free(g.edges);
+    const nav = try graph_mod.buildNavWithOptions(gpa, g.nodes, .{ .include_siblings = false });
+    defer graph_mod.freeNav(gpa, nav);
+
+    const find = struct {
+        fn idx(ns: []const graph_mod.Node, id: []const u8) u32 {
+            for (ns, 0..) |n, i| {
+                if (std.mem.eql(u8, n.id, id)) return @intCast(i);
+            }
+            unreachable;
+        }
+    }.idx;
+
+    const a_grand = find(g.nodes, "sec-a/child/grand");
+    const a_hidden = find(g.nodes, "sec-a/draft-sub/hidden");
+    const b_only = find(g.nodes, "sec-b/only");
+    const draft_root = find(g.nodes, "sec-draft");
+    const draft_pub_kid = find(g.nodes, "sec-draft/pub-kid");
+
+    // Section A grandchild sees only Section A's non-draft subtree with exact classes,
+    // aria-current, is-ancestor, and page-relative hrefs.
+    const sec_a = try renderNavWithOptions(gpa, g.nodes, nav, a_grand, "sec-a/child/grand.html", .{ .scope = .section });
+    defer gpa.free(sec_a);
+    try std.testing.expectEqualStrings(
+        "<nav class=\"site-nav\" aria-label=\"Site\">\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__trunk is-ancestor\"><a href=\"../../sec-a.html\">Section A</a>\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__satellite is-ancestor\"><a href=\"../child.html\">A Child</a>\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__satellite is-current\"><a href=\"grand.html\" aria-current=\"page\">A Grand</a></li>\n" ++
+            "</ul>\n" ++
+            "</li>\n" ++
+            "</ul>\n" ++
+            "</li>\n" ++
+            "</ul>\n" ++
+            "</nav>",
+        sec_a,
+    );
+
+    // Composed scope=section + depth=2 caps Section A at trunk + direct children.
+    const sec_a_d2 = try renderNavWithOptions(gpa, g.nodes, nav, a_grand, "sec-a/child/grand.html", .{
+        .scope = .section,
+        .max_depth = 2,
+    });
+    defer gpa.free(sec_a_d2);
+    try std.testing.expectEqualStrings(
+        "<nav class=\"site-nav\" aria-label=\"Site\">\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__trunk is-ancestor\"><a href=\"../../sec-a.html\">Section A</a>\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__satellite is-ancestor\"><a href=\"../child.html\">A Child</a></li>\n" ++
+            "</ul>\n" ++
+            "</li>\n" ++
+            "</ul>\n" ++
+            "</nav>",
+        sec_a_d2,
+    );
+
+    // depth=1 with scope=section renders only the owning root Trunk.
+    const sec_a_d1 = try renderNavWithOptions(gpa, g.nodes, nav, a_grand, "sec-a/child/grand.html", .{
+        .scope = .section,
+        .max_depth = 1,
+    });
+    defer gpa.free(sec_a_d1);
+    try std.testing.expectEqualStrings(
+        "<nav class=\"site-nav\" aria-label=\"Site\">\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__trunk is-ancestor\"><a href=\"../../sec-a.html\">Section A</a></li>\n" ++
+            "</ul>\n" ++
+            "</nav>",
+        sec_a_d1,
+    );
+
+    // Published grandchild under a drafted intermediate node still renders the
+    // owning published Trunk (marked is-ancestor) and live siblings while pruning
+    // the drafted intermediate subtree.
+    const from_hidden = try renderNavWithOptions(gpa, g.nodes, nav, a_hidden, "sec-a/draft-sub/hidden.html", .{ .scope = .section });
+    defer gpa.free(from_hidden);
+    try std.testing.expect(std.mem.indexOf(u8, from_hidden, "site-nav__trunk is-ancestor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, from_hidden, ">A Child</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, from_hidden, "A Draft") == null);
+    try std.testing.expect(std.mem.indexOf(u8, from_hidden, "A Hidden Grand") == null);
+    try std.testing.expect(std.mem.indexOf(u8, from_hidden, "Section B") == null);
+
+    // Section B strict HTML 4.01 omits nav/aria and keeps div.site-nav + ul.
+    const sec_b_strict = try renderNavWithOptions(gpa, g.nodes, nav, b_only, "sec-b/only.html", .{
+        .scope = .section,
+        .strict = true,
+    });
+    defer gpa.free(sec_b_strict);
+    try std.testing.expectEqualStrings(
+        "<div class=\"site-nav\">\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__trunk is-ancestor\"><a href=\"../sec-b.html\">Section B</a>\n" ++
+            "<ul>\n" ++
+            "<li class=\"site-nav__satellite is-current\"><a href=\"only.html\">B Only</a></li>\n" ++
+            "</ul>\n" ++
+            "</li>\n" ++
+            "</ul>\n" ++
+            "</div>",
+        sec_b_strict,
+    );
+
+    // Draft root Trunk (and published Satellite under it): pruned without
+    // re-rooting; HTML5 emits empty wrapper, HTML4 Strict omits empty <ul>.
+    for ([_]struct { idx: u32, path: []const u8 }{
+        .{ .idx = draft_root, .path = "sec-draft.html" },
+        .{ .idx = draft_pub_kid, .path = "sec-draft/pub-kid.html" },
+    }) |case| {
+        const html5 = try renderNavWithOptions(gpa, g.nodes, nav, case.idx, case.path, .{ .scope = .section });
+        defer gpa.free(html5);
+        try std.testing.expectEqualStrings("<nav class=\"site-nav\" aria-label=\"Site\">\n<ul>\n</ul>\n</nav>", html5);
+
+        const strict = try renderNavWithOptions(gpa, g.nodes, nav, case.idx, case.path, .{ .scope = .section, .strict = true });
+        defer gpa.free(strict);
+        try std.testing.expectEqualStrings("<div class=\"site-nav\">\n</div>", strict);
+    }
+}
+
+test "single-trunk site renders byte-identical nav under site and section scopes" {
+    const gpa = std.testing.allocator;
+    var nodes = [_]graph_mod.Node{
+        .{ .id = "index", .source_path = "index.md", .title = "Home" },
+        .{ .id = "a", .source_path = "a.md", .title = "A", .parent = "index" },
+        .{ .id = "a/b", .source_path = "a/b.md", .title = "B", .parent = "a" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try graph_mod.validate(gpa, gpa, &nodes, &diags);
+    const g = try graph_mod.freeze(gpa, &nodes, null);
+    defer gpa.free(g.edges);
+    const nav = try graph_mod.buildNavWithOptions(gpa, g.nodes, .{ .include_siblings = false });
+    defer graph_mod.freeNav(gpa, nav);
+
+    for ([_]?u32{ null, 1, 2 }) |depth| {
+        for ([_]bool{ false, true }) |strict| {
+            const site_html = try renderNavWithOptions(gpa, g.nodes, nav, 0, "a.html", .{ .max_depth = depth, .scope = .site, .strict = strict });
+            defer gpa.free(site_html);
+            const sec_html = try renderNavWithOptions(gpa, g.nodes, nav, 0, "a.html", .{ .max_depth = depth, .scope = .section, .strict = strict });
+            defer gpa.free(sec_html);
+            try std.testing.expectEqualStrings(site_html, sec_html);
+        }
+    }
 }

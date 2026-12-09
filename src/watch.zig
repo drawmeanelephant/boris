@@ -1379,6 +1379,7 @@ pub const WatchCoordinator = struct {
             })) {
                 outcome.ok = true;
             } else |err| {
+                if (self.recorder) |r| r.stopAll();
                 outcome.err = err;
             }
             outcome.duration_ms = elapsedMs(self.io, start);
@@ -1408,6 +1409,7 @@ pub const WatchCoordinator = struct {
                 outcome.ok = true;
                 outcome.stats = stats;
             } else |err| {
+                if (self.recorder) |r| r.stopAll();
                 outcome.err = err;
             }
         } else {
@@ -1433,6 +1435,7 @@ pub const WatchCoordinator = struct {
                 outcome.ok = true;
                 outcome.stats = stats;
             } else |err| {
+                if (self.recorder) |r| r.stopAll();
                 outcome.err = err;
             }
         }
@@ -2111,6 +2114,23 @@ test "watch rebuild records timings phases and counters (#877)" {
     // Without the recorder threading this stays an all-zero report (#877).
     try std.testing.expect(recorder.ever_started[@backingInt(timings.Phase.render)]);
     try std.testing.expect(recorder.counters[@backingInt(timings.Counter.page_reads)] > 0);
+    try std.testing.expectEqual(@as(u64, 0), recorder.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(recorder.sumPhaseNs() <= recorder.totalNs());
+
+    // A failed rebuild must close its active phase before the next rebuild
+    // starts, so recovery never records a cross-cycle phase overlap.
+    try writeWatchTreeFile(io, work, "content/index.md", "---\nunknown_key: bad\n---\n\nBroken.\n");
+    try coord.triggerRebuild();
+    try std.testing.expectEqual(@as(u64, 0), recorder.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+
+    try writeWatchTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\nRecovered.\n");
+    try coord.triggerRebuild();
+    const total_ns = recorder.totalNs();
+    try std.testing.expectEqual(@as(u64, 0), recorder.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(recorder.sumPhaseNs() <= total_ns);
 }
 
 test "processEvents ignores output and staging paths" {

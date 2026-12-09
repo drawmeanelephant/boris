@@ -1,0 +1,9 @@
+{
+  "schemaVersion": "boris-testdata-profile/1",
+  "name": "section-nav-v1",
+  "description": "README-shaped pages whose theme scopes navigation to the current root Trunk section ({{nav scope=section}}), keeping per-page anchors bounded by section size as the corpus grows",
+  "style": "readme",
+  "includeAssets": true,
+  "barbs": [],
+  "nav": "section"
+}

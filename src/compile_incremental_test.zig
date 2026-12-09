@@ -2753,3 +2753,123 @@ test "unified output overlay: byte-identical outputs/reports and exact counters 
     try std.testing.expectEqual(@as(u64, 15), cas_par_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try expectTreesEqual(io, gpa, dist_ref, dist_inc_par);
 }
+
+test "timings: incremental HTML dependency_expand stays strictly scoped without overlap" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-scope-inc", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v1.\n");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n\nNext: [[page-1]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Ring One\nparent: page-0\n---\n\n# Ring One\n\nNext: [[page-2]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf seed\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    // 1. Incremental seed build: dependency_expand runs and stays disjoint.
+    var seed_rec = timings.Recorder.init(io);
+    const seed_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &seed_rec,
+    });
+    const seed_total = seed_rec.totalNs();
+    try std.testing.expectEqual(@as(usize, 4), seed_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 4), seed_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), seed_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try kit.expectPhaseSumScope(&seed_rec, seed_total, &kit.incremental_html_phases, &.{});
+
+    // 2. Unchanged incremental build: dependency_expand still attributed with zero overlap.
+    var unchanged_rec = timings.Recorder.init(io);
+    const unchanged_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &unchanged_rec,
+    });
+    const unchanged_total = unchanged_rec.totalNs();
+    try std.testing.expectEqual(@as(usize, 0), unchanged_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), unchanged_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try kit.expectPhaseSumScope(&unchanged_rec, unchanged_total, &kit.incremental_html_phases, &.{});
+
+    // 3. Repeated true-leaf edits: load-invariant overlap/sum check per run,
+    //    plus contention-robust per-phase minima verifying graph_validate,
+    //    dependency_resolve, and dependency_expand do not absorb later phases.
+    const runs = 5;
+    var min_g: u64 = std.math.maxInt(u64);
+    var min_d: u64 = std.math.maxInt(u64);
+    var min_expand: u64 = std.math.maxInt(u64);
+    var min_render_side: u64 = std.math.maxInt(u64);
+    var min_post_expand: u64 = std.math.maxInt(u64);
+
+    for (0..runs) |i| {
+        const leaf_body = try std.fmt.allocPrint(
+            gpa,
+            "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{{{include includes/shared.md}}}}\n\nLeaf revision {d}\n",
+            .{i + 1},
+        );
+        defer gpa.free(leaf_body);
+        try writeTreeFile(io, work, "content/leaf.md", leaf_body);
+
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &rec,
+        });
+        const total_ns = rec.totalNs();
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 3), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+
+        try kit.expectPhaseSumScope(&rec, total_ns, &kit.incremental_html_phases, &.{});
+
+        min_g = @min(min_g, rec.phaseNs(.graph_validate));
+        min_d = @min(min_d, rec.phaseNs(.dependency_resolve));
+        min_expand = @min(min_expand, rec.phaseNs(.dependency_expand));
+        min_render_side = @min(min_render_side, kit.htmlRenderSideNs(&rec));
+        min_post_expand = @min(min_post_expand, kit.htmlPostExpandNs(&rec));
+    }
+
+    try kit.expectPhasePairwiseMinima(min_g, min_d, min_render_side);
+    try std.testing.expect(min_post_expand > 0);
+    try std.testing.expect(min_expand < min_post_expand);
+
+    // 4. Cascade edit: all 4 pages dirty via dependency_expand, still strictly disjoint.
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n\nCascade revision\n");
+    var cascade_rec = timings.Recorder.init(io);
+    const cascade_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &cascade_rec,
+    });
+    const cascade_total = cascade_rec.totalNs();
+    try std.testing.expectEqual(@as(usize, 4), cascade_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 4), cascade_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), cascade_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try kit.expectPhaseSumScope(&cascade_rec, cascade_total, &kit.incremental_html_phases, &.{});
+}
