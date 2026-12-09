@@ -963,6 +963,7 @@ pub fn updateBaselineFromReport(
 const RatioComputeError = error{
     OutOfMemory,
     DuplicateIteration,
+    UnmatchedIteration,
     InsufficientSamples,
     InvalidNumerator,
     NonPositiveDenominator,
@@ -1006,7 +1007,7 @@ fn collectIterMetrics(
         for (out.items) |prev| {
             if (prev.iteration == s.iteration) return error.DuplicateIteration;
         }
-        const val = sampleTimingMetric(s, metric) orelse continue;
+        const val = sampleTimingMetric(s, metric) orelse return error.InsufficientSamples;
         try out.append(a, .{ .iteration = s.iteration, .value = val });
     }
     return out.toOwnedSlice(a);
@@ -1019,6 +1020,8 @@ fn computePairedRatios(
     min_runs: usize,
     statistic: []const u8,
 ) RatioComputeError!PhaseRatioStats {
+    if (num_items.len == 0 or den_items.len == 0) return error.InsufficientSamples;
+    if (num_items.len != den_items.len) return error.UnmatchedIteration;
     var ratios: std.ArrayList(f64) = .empty;
     for (num_items) |num| {
         var found_den: ?f64 = null;
@@ -1028,7 +1031,7 @@ fn computePairedRatios(
                 break;
             }
         }
-        const den_val = found_den orelse continue;
+        const den_val = found_den orelse return error.UnmatchedIteration;
         if (!std.math.isFinite(num.value) or num.value < 0.0) return error.InvalidNumerator;
         if (!std.math.isFinite(den_val) or den_val <= 0.0) return error.NonPositiveDenominator;
         try ratios.append(a, num.value / den_val);
@@ -1107,6 +1110,7 @@ fn formatRatioComputeError(a: std.mem.Allocator, err: RatioComputeError, comptim
     const target = try std.fmt.allocPrint(a, target_fmt, args);
     return switch (err) {
         error.DuplicateIteration => std.fmt.allocPrint(a, "duplicate non-warmup iteration for {s}", .{target}),
+        error.UnmatchedIteration => std.fmt.allocPrint(a, "unmatched non-warmup iteration set for {s}", .{target}),
         error.InsufficientSamples => std.fmt.allocPrint(a, "insufficient raw non-warmup samples for {s}", .{target}),
         error.InvalidNumerator => std.fmt.allocPrint(a, "invalid negative or non-finite numerator sample for {s}", .{target}),
         error.NonPositiveDenominator => std.fmt.allocPrint(a, "non-positive or non-finite denominator sample for {s}", .{target}),
@@ -1122,7 +1126,7 @@ fn mapRatioComputeError(err: RatioComputeError) error{
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InsufficientSamples => error.UnderSampledReport,
-        error.DuplicateIteration, error.InvalidNumerator, error.NonPositiveDenominator => error.InvalidMeasuredValue,
+        error.DuplicateIteration, error.UnmatchedIteration, error.InvalidNumerator, error.NonPositiveDenominator => error.InvalidMeasuredValue,
     };
 }
 
@@ -1844,12 +1848,119 @@ test "phase ratios pair by iteration index when numerator and denominator minima
         const samples = try a.dupe(ReportSample, report.samples);
         for (samples) |*s| {
             if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf")) {
-                s.iteration += 1; // 3..12 vs cold 2..11 -> only 9 matching pairs < 10
+                s.iteration += 1; // 3..12 vs cold 2..11 -> unmatched iteration set
             }
         }
         report.samples = samples;
         const verdict = try evaluateGate(a, parsed.value, report, .{});
         try std.testing.expect(!verdict.ok);
+        var failed_leaf = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-leaf-render-vs-cold-render") and !ch.ok) {
+                failed_leaf = true;
+                try std.testing.expect(std.mem.indexOf(u8, ch.detail, "unmatched non-warmup iteration set") != null);
+            }
+        }
+        try std.testing.expect(failed_leaf);
+    }
+
+    // Case D: extra unmatched numerator iteration (iter 12) must fail closed, not be silently skipped.
+    {
+        var report = try makePassingReport(a);
+        var samples: std.ArrayList(ReportSample) = .empty;
+        try samples.appendSlice(a, report.samples);
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = 12,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 40.0,
+            .fingerprint_ms = 18.0,
+            .dependency_expand_ms = 0.05,
+            .render_ms = 0.4,
+        });
+        report.samples = try samples.toOwnedSlice(a);
+        const verdict = try evaluateGate(a, parsed.value, report, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_leaf = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-leaf-render-vs-cold-render") and !ch.ok) {
+                failed_leaf = true;
+                try std.testing.expect(std.mem.indexOf(u8, ch.detail, "unmatched non-warmup iteration set") != null);
+            }
+        }
+        try std.testing.expect(failed_leaf);
+        try std.testing.expectError(error.InvalidMeasuredValue, updateBaselineFromReport(a, parsed.value, report, .{ .reason = "reject unmatched numerator" }));
+    }
+
+    // Case E: extra unmatched denominator iteration (iter 12) must fail closed on the denominator side too.
+    {
+        var report = try makePassingReport(a);
+        var samples: std.ArrayList(ReportSample) = .empty;
+        try samples.appendSlice(a, report.samples);
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = 12,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 100.0,
+            .parse_ms = 12.0,
+            .render_ms = 72.0,
+            .proof_pack_ms = 5.0,
+        });
+        report.samples = try samples.toOwnedSlice(a);
+        const verdict = try evaluateGate(a, parsed.value, report, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_leaf = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-leaf-render-vs-cold-render") and !ch.ok) {
+                failed_leaf = true;
+                try std.testing.expect(std.mem.indexOf(u8, ch.detail, "unmatched non-warmup iteration set") != null);
+            }
+        }
+        try std.testing.expect(failed_leaf);
+    }
+
+    // Case F: equal-length (n=11 >= 10) mismatched extra iterations (num iter 12 vs den iter 13) must fail closed.
+    {
+        var report = try makePassingReport(a);
+        var samples: std.ArrayList(ReportSample) = .empty;
+        try samples.appendSlice(a, report.samples);
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = 12,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 40.0,
+            .fingerprint_ms = 18.0,
+            .dependency_expand_ms = 0.05,
+            .render_ms = 0.4,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = 13,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 100.0,
+            .parse_ms = 12.0,
+            .render_ms = 72.0,
+            .proof_pack_ms = 5.0,
+        });
+        report.samples = try samples.toOwnedSlice(a);
+        const verdict = try evaluateGate(a, parsed.value, report, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_leaf = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-leaf-render-vs-cold-render") and !ch.ok) {
+                failed_leaf = true;
+                try std.testing.expect(std.mem.indexOf(u8, ch.detail, "unmatched non-warmup iteration set") != null);
+            }
+        }
+        try std.testing.expect(failed_leaf);
     }
 }
 
@@ -2199,7 +2310,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .graph_validate_ms = 0.03,
             .dependency_resolve_ms = 0.45,
             .fingerprint_ms = 1.23,
-            .dependency_expand_ms = 0.50,
+            .dependency_expand_ms = 0.013,
             .render_ms = 3.08,
             .heading_harvest_ms = 0.005,
             .search_ms = 1.13,
@@ -2216,14 +2327,14 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-include",
-            .wall_ms = 24.0,
-            .timings_total_ms = 23.0,
+            .wall_ms = 14.0,
+            .timings_total_ms = 13.0,
             .scan_ms = 0.20,
             .parse_ms = 0.73,
             .graph_validate_ms = 0.03,
             .dependency_resolve_ms = 0.45,
             .fingerprint_ms = 1.23,
-            .dependency_expand_ms = 0.50,
+            .dependency_expand_ms = 0.00011,
             .render_ms = 3.09,
             .heading_harvest_ms = 0.005,
             .search_ms = 1.13,
@@ -2270,7 +2381,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .graph_validate_ms = 0.25,
             .dependency_resolve_ms = 4.57,
             .fingerprint_ms = 12.47,
-            .dependency_expand_ms = 0.081,
+            .dependency_expand_ms = 0.038,
             .render_ms = 0.371,
             .heading_harvest_ms = 0.005,
             .search_ms = 10.43,
@@ -2287,14 +2398,14 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-cascade",
-            .wall_ms = 212.0,
-            .timings_total_ms = 208.0,
+            .wall_ms = 152.0,
+            .timings_total_ms = 148.0,
             .scan_ms = 1.21,
             .parse_ms = 7.09,
             .graph_validate_ms = 0.25,
             .dependency_resolve_ms = 4.57,
             .fingerprint_ms = 12.50,
-            .dependency_expand_ms = 5.60,
+            .dependency_expand_ms = 0.146, // post-#1236 (~0.0038 vs render)
             .render_ms = 38.65,
             .heading_harvest_ms = 0.005,
             .search_ms = 10.43,
@@ -2311,14 +2422,14 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-include",
-            .wall_ms = 252.0,
-            .timings_total_ms = 248.1,
+            .wall_ms = 125.0,
+            .timings_total_ms = 120.7,
             .scan_ms = 1.21,
             .parse_ms = 7.09,
             .graph_validate_ms = 0.25,
             .dependency_resolve_ms = 4.57,
             .fingerprint_ms = 12.50,
-            .dependency_expand_ms = 48.21,
+            .dependency_expand_ms = 0.00032, // post-#1236 all-dirty short-circuit (~0.0000083 vs render)
             .render_ms = 38.78,
             .heading_harvest_ms = 0.005,
             .search_ms = 10.43,
@@ -2402,7 +2513,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
     };
 }
 
-test "checked-in CI baseline parses and rejects realistic regressions (pre-opt graph_validate, 2x leaf-total, 30x scaling)" {
+test "checked-in CI baseline parses and rejects realistic regressions (graph_validate, #1236 dependency_expand, #1206 output_reads, 2x leaf-total, 30x scaling)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2475,5 +2586,71 @@ test "checked-in CI baseline parses and rejects realistic regressions (pre-opt g
             if (std.mem.eql(u8, ch.id, "parent-cold-render-50-to-500") and !ch.ok) failed_scale = true;
         }
         try std.testing.expect(failed_scale);
+    }
+
+    // 4. Pre-#1236 (#1207) dependency_expand regression (cascade 0.1449 and include 1.2512
+    // scaled by current cold.render_ms, with internally consistent timings_total_ms) must FAIL.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade")) {
+                const old_de = s.dependency_expand_ms.?;
+                const new_de = 38.53 * 0.1449;
+                s.dependency_expand_ms = new_de;
+                s.timings_total_ms = s.timings_total_ms.? + (new_de - old_de);
+            } else if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const old_de = s.dependency_expand_ms.?;
+                const new_de = 38.53 * 1.2512;
+                s.dependency_expand_ms = new_de;
+                s.timings_total_ms = s.timings_total_ms.? + (new_de - old_de);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_cascade = false;
+        var failed_include = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cascade-dependency-expand-vs-cold-render") and !ch.ok) failed_cascade = true;
+            if (std.mem.eql(u8, ch.id, "parent-500-include-dependency-expand-vs-cold-render") and !ch.ok) failed_include = true;
+        }
+        try std.testing.expect(failed_cascade);
+        try std.testing.expect(failed_include);
+    }
+
+    // 5. Pre-#1237 (#1206) output_reads / output_hashes counter regression must FAIL.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const sums = try a.dupe(ReportSummary, reg.summaries);
+        for (sums) |*s| {
+            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "output_reads")) {
+                s.max = 2015;
+                s.median = 2015;
+                s.min = 2015;
+            } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf") and std.mem.eql(u8, s.metric, "output_reads")) {
+                s.max = 3026;
+                s.median = 3026;
+                s.min = 3026;
+            } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf") and std.mem.eql(u8, s.metric, "output_hashes")) {
+                s.max = 2019;
+                s.median = 2019;
+                s.min = 2019;
+            }
+        }
+        reg.summaries = sums;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_cold_reads = false;
+        var failed_leaf_reads = false;
+        var failed_leaf_hashes = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-output_reads") and !ch.ok) failed_cold_reads = true;
+            if (std.mem.eql(u8, ch.id, "parent-500-incremental-leaf-output_reads") and !ch.ok) failed_leaf_reads = true;
+            if (std.mem.eql(u8, ch.id, "parent-500-incremental-leaf-output_hashes") and !ch.ok) failed_leaf_hashes = true;
+        }
+        try std.testing.expect(failed_cold_reads);
+        try std.testing.expect(failed_leaf_reads);
+        try std.testing.expect(failed_leaf_hashes);
     }
 }

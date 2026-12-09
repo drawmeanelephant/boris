@@ -3,10 +3,10 @@
   "schema_version": 2,
   "name": "ci-gate-v2",
   "provenance": {
-    "updated_at_utc": "2026-12-09T02:24:30Z",
-    "commit": "5712c3bb32f4d860de860f7178e42675b92ed309",
+    "updated_at_utc": "2026-12-09T03:00:43Z",
+    "commit": "017ad19dab5058d3369d65a0fe4fa065f689e0f8",
     "boris_version": "boris/2026.12.0",
-    "binary_sha256": "39bab48a776711ad2ef8ca720149ec0333497232a9f6d9d4ed32ebf39d9bb39f",
+    "binary_sha256": "e77030c85d4a4ca43721019e195d09503f4fe7b33fb8e9a59111383846d1ed09",
     "zig_version": "0.17.1",
     "optimization": "ReleaseFast",
     "jobs": 1,
@@ -20,12 +20,17 @@
         "logical_cpus": 4
       },
       {
+        "os": "Linux ip-10-0-133-36 7.0.0-1018-aws #19-Ubuntu SMP PREEMPT Tue Nov 10 20:30:58 UTC 2026 x86_64 GNU/Linux",
+        "cpu": "Intel(R) Xeon(R) 6975P-C",
+        "logical_cpus": 4
+      },
+      {
         "os": "Darwin drawmeanelephant.local 27.3.0 Darwin Kernel Version 27.3.0: Sat Nov 14 16:56:10 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T8132 arm64",
         "cpu": "Apple M4",
         "logical_cpus": 10
       }
     ],
-    "update_reason": "Calibrate schema v2 cross-host baseline from ubuntu-latest run 48202780360 + clean integrated main (5712c3bb32f4 after #1225/#1226/#1229/#1234); tighten graph_validate to post-optimization integrated measurement (0.0025)",
+    "update_reason": "Tighten post-#1236 (#1207) dependency_expand phase ratios and post-#1237 (#1206) deterministic output_reads/output_hashes counters from integrated main (017ad19dab50) + ubuntu-latest AWS run 48213289188; remove sub-microsecond parent-include-dependency-expand-50-to-500 scaling check (108-125 ns 50p denominator); re-anchor cold-fingerprint-vs-render and cold-touches-vs-render to AWS observation with tighter multipliers (1.30x/1.35x) to cover observed Azure-vs-AWS runner-composition shift (+40.5%/+54.1%)",
     "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh`, then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report .zig-cache/benchmark-gate/report.json --baseline tools/benchmark/baselines/ci-gate-v2.json --reason \"<why>\"`. Loosening any check is refused by default: pass `--only-tighten` after an optimization win, `--keep-slower` when consciously merging across host classes, or `--allow-loosen` only for a deliberate re-anchor. Never loosen a baseline to mask an unexplained regression."
   },
   "host_assumptions": {
@@ -36,7 +41,7 @@
     "min_warmup": 2,
     "zig_version_policy": "Require matching Zig major.minor series (0.17.x); allow patch-level drift between CI (0.17.0) and local developer hosts (0.17.1) while recording both versions in gate-result.json and failing closed on minor/major changes.",
     "watch_excluded_reason": "watch-edit is excluded from the first CI regression gate because boris watch uses a 500 ms idle poll and 100 ms debounce (~5x wall-time phase jitter) and does not emit --timings phase attribution; watch correctness and lifecycle remain gated in zig build test, and boris-benchmark still runs watch-edit by default when --skip-watch is not passed.",
-    "wall_time_policy": "No absolute host wall-time assertions. Regression detection combines exact/upper-bound deterministic counters and emitted HTML bytes (zero host noise), per-iteration paired dimensionless phase ratios (`pairing: per_iteration`, median over n >= 10 non-warmup iterations computed per iteration first for genuine noise cancellation), and cross-corpus 10x scaling ratios (`pairing: unpaired_summary`, median(500p)/median(50p) over n >= 10 non-warmup samples because 50p and 500p run sequentially rather than interleaved)."
+    "wall_time_policy": "No absolute host wall-time assertions. Regression detection combines exact/upper-bound deterministic counters and emitted HTML bytes (zero host noise), per-iteration paired dimensionless phase ratios (`pairing: per_iteration`, median over n >= 10 non-warmup iterations so each ratio compares matched samples from the same loop iteration rather than unpaired cross-iteration medians, with limits calibrated to measured per-runner and cross-runner dispersion), and cross-corpus 10x scaling ratios (`pairing: unpaired_summary`, median(500p)/median(50p) over n >= 10 non-warmup samples for substantive phases because 50p and 500p run sequentially rather than interleaved)."
   },
   "corpora": [
     {
@@ -199,7 +204,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 2015,
+      "baseline": 1013,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -298,7 +303,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 3026,
+      "baseline": 1024,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -309,7 +314,7 @@
       "metric": "output_hashes",
       "unit": "count",
       "comparator": "max",
-      "baseline": 2019,
+      "baseline": 1020,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -375,7 +380,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 3026,
+      "baseline": 1523,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -386,7 +391,7 @@
       "metric": "output_hashes",
       "unit": "count",
       "comparator": "max",
-      "baseline": 2019,
+      "baseline": 1519,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -452,7 +457,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 2527,
+      "baseline": 1024,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -463,7 +468,7 @@
       "metric": "output_hashes",
       "unit": "count",
       "comparator": "max",
-      "baseline": 1520,
+      "baseline": 1020,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -540,7 +545,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 415,
+      "baseline": 213,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -617,7 +622,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 626,
+      "baseline": 224,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -628,7 +633,7 @@
       "metric": "output_hashes",
       "unit": "count",
       "comparator": "max",
-      "baseline": 419,
+      "baseline": 220,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -731,8 +736,8 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1938,
-      "max_multiplier": 1.45,
+      "baseline": 0.2722,
+      "max_multiplier": 1.3,
       "additive_floor": 0.015
     },
     {
@@ -821,8 +826,8 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0794,
-      "max_multiplier": 1.5,
+      "baseline": 0.1223,
+      "max_multiplier": 1.35,
       "additive_floor": 0.015
     },
     {
@@ -866,7 +871,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0021,
+      "baseline": 0.0016,
       "max_multiplier": 2,
       "additive_floor": 0.005
     },
@@ -911,9 +916,9 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1449,
-      "max_multiplier": 1.5,
-      "additive_floor": 0.015
+      "baseline": 0.0038,
+      "max_multiplier": 2,
+      "additive_floor": 0.01
     },
     {
       "id": "parent-500-cascade-fingerprint-vs-cold-render",
@@ -941,9 +946,9 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 1.2512,
-      "max_multiplier": 1.4,
-      "additive_floor": 0.02
+      "baseline": 0.0001,
+      "max_multiplier": 2,
+      "additive_floor": 0.005
     },
     {
       "id": "full-nav-100-leaf-render-vs-cold-render",
@@ -1205,20 +1210,6 @@
       "additive_floor": 2
     },
     {
-      "id": "parent-include-dependency-expand-50-to-500",
-      "profile": "parent",
-      "small_pages": 50,
-      "large_pages": 500,
-      "scenario": "incremental-include",
-      "metric": "dependency_expand_ms",
-      "pairing": "unpaired_summary",
-      "statistic": "median",
-      "unit": "ratio",
-      "baseline": 96.8011,
-      "max_multiplier": 1.5,
-      "additive_floor": 5
-    },
-    {
       "id": "parent-include-render-50-to-500",
       "profile": "parent",
       "small_pages": 50,
@@ -1242,7 +1233,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.7988,
+      "baseline": 9.2892,
       "max_multiplier": 1.6,
       "additive_floor": 2
     }
