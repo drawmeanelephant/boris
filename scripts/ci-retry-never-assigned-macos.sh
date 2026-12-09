@@ -23,14 +23,19 @@
 #                              classification and POST.
 #   CI_RETRY_FIXTURE_POST_LOG  File path to record POST endpoint in fixture mode
 #
-# Residual race, honestly documented: the pre-POST revalidation narrows the
-# supersession window from minutes (annotation fetching) to the sub-second
-# gap between revalidation and the rerun request being queued, but the check
-# and the rerun cannot be atomic. In the worst remaining case a stale partial
-# rerun shares the per-ref CI concurrency group with a fresh current-head run
-# and may cancel in-progress lanes. That outcome never converts non-execution
-# into green: the fresh run's casualty surfaces as infrastructure evidence
-# and is itself retriable, and no product failure is ever retried away.
+# Supersession defenses: before any POST the script revalidates the run
+# attempt, run state, same-repo branch head, and the absence of any newer CI
+# workflow run for the branch — the last of these catches same-head
+# replacement runs (close/reopen), which a branch-SHA comparison cannot see.
+# Residual race, honestly documented: the revalidation narrows the window to
+# the sub-second gap between the final checks and the rerun request being
+# queued, but the check and the rerun cannot be atomic — a push or
+# close/reopen landing inside that gap is undetectable. In that worst case a
+# stale partial rerun shares the per-ref CI concurrency group with the
+# replacement run and may cancel in-progress lanes. That outcome never
+# converts non-execution into green: the fresh run's casualty surfaces as
+# infrastructure evidence and is itself retriable, and no product failure is
+# ever retried away.
 #
 # Compatible with both macOS /bin/bash (3.2) and Linux bash (5.x).
 # Exit codes: 0 = evaluated (retried, dry-run eligible, or declined);
@@ -221,7 +226,7 @@ request_partial_rerun() {
 # during classification. Prints the failure reason on stdout and returns 1
 # when revalidation fails; returns 0 only when nothing moved.
 revalidate_before_post() {
-  local expected_branch="$1" expected_sha="$2"
+  local expected_branch="$1" expected_sha="$2" orig_run_number="$3" orig_workflow_id="$4"
   local final_run="${TMPDIR_WORK}/run-final.json"
   local final_err="${TMPDIR_WORK}/run-final.err"
 
@@ -270,6 +275,42 @@ revalidate_before_post() {
     return 1
   fi
 
+  # Same-head replacement guard: a close/reopen (or any newer CI run for the
+  # branch) starts a replacement run at an unchanged head SHA, which the
+  # branch comparison above cannot see. Decline when a newer run exists or
+  # the check is unresolvable.
+  local runs_file="${TMPDIR_WORK}/runs-final.json"
+  local runs_err="${TMPDIR_WORK}/runs-final.err"
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    if [[ -f "${CI_RETRY_FIXTURE_DIR}/runs-list.final.json" ]]; then
+      cp "${CI_RETRY_FIXTURE_DIR}/runs-list.final.json" "$runs_file"
+    elif [[ -f "${CI_RETRY_FIXTURE_DIR}/runs-list.json" ]]; then
+      cp "${CI_RETRY_FIXTURE_DIR}/runs-list.json" "$runs_file"
+    else
+      jq -n --argjson rn "$orig_run_number" --argjson wid "$orig_workflow_id"         '{total_count: 1, workflow_runs: [{run_number: $rn, workflow_id: $wid}]}' >"$runs_file"
+    fi
+  else
+    local enc_branch
+    enc_branch="$(jq -rn --arg b "$expected_branch" '$b | @uri')"
+    if ! gh api "repos/${REPOSITORY}/actions/workflows/${orig_workflow_id}/runs?branch=${enc_branch}&per_page=20"       >"$runs_file" 2>"$runs_err"; then
+      printf 'could not list workflow runs before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$runs_err")")"
+      return 1
+    fi
+  fi
+
+  local newer_count
+  newer_count="$(jq -r --argjson rn "$orig_run_number"     '[.workflow_runs[]? | select((.run_number // 0) > $rn)] | length' "$runs_file" 2>/dev/null)"
+  if [[ ! "$newer_count" =~ ^[0-9]+$ ]]; then
+    printf 'could not parse workflow run list before POST; declining conservatively'
+    return 1
+  fi
+  if [[ "$newer_count" -gt 0 ]]; then
+    local newer_desc
+    newer_desc="$(jq -r --argjson rn "$orig_run_number"       '[.workflow_runs[]? | select((.run_number // 0) > $rn) | "run \(.id) (number \(.run_number), status \(.status // "unknown"))"] | join("; ")'       "$runs_file")"
+    printf 'a newer CI run exists for this branch (%s); a replacement run is already in progress or done, declining' "$(sanitize_inline "$newer_desc")"
+    return 1
+  fi
+
   return 0
 }
 
@@ -301,18 +342,22 @@ main() {
   # Step 1: Fetch run metadata.
   fetch_run_json "$run_file" "$err_file"
 
-  local run_name run_status run_conclusion current_attempt run_event head_branch head_sha head_repo base_repo
+  local run_name run_status run_conclusion current_attempt run_event head_branch head_sha head_repo base_repo run_number workflow_id
   run_name="$(jq -r '.name // ""' "$run_file")"
   run_status="$(jq -r '.status // ""' "$run_file")"
   run_conclusion="$(jq -r '.conclusion // ""' "$run_file")"
   current_attempt="$(jq -r '.run_attempt // ""' "$run_file")"
   run_event="$(jq -r '.event // ""' "$run_file")"
+  run_number="$(jq -r '.run_number // ""' "$run_file")"
+  workflow_id="$(jq -r '.workflow_id // ""' "$run_file")"
   head_branch="$(jq -r '.head_branch // ""' "$run_file")"
   head_sha="$(jq -r '.head_sha // ""' "$run_file")"
   head_repo="$(jq -r '.head_repository.full_name // ""' "$run_file")"
   base_repo="$(jq -r '.repository.full_name // ""' "$run_file")"
 
   [[ "$current_attempt" =~ ^[0-9]+$ ]] || die "run metadata missing numeric .run_attempt (got '${current_attempt}')"
+  [[ "$run_number" =~ ^[0-9]+$ ]] || die "run metadata missing numeric .run_number (got '${run_number}')"
+  [[ "$workflow_id" =~ ^[0-9]+$ ]] || die "run metadata missing numeric .workflow_id (got '${workflow_id}')"
 
   # Step 2: Confirm supplied attempt is the current attempt and run state qualifies.
   if [[ "$current_attempt" != "$RUN_ATTEMPT" ]]; then
@@ -453,7 +498,7 @@ main() {
   if [[ "$leaf_eligible" == "true" ]] && [[ ${#guard_blocks[@]} -eq 0 ]]; then
     if [[ "$APPLY_MODE" == "true" ]]; then
       local revalidate_reason
-      if revalidate_reason="$(revalidate_before_post "$head_branch" "$head_sha")"; then
+      if revalidate_reason="$(revalidate_before_post "$head_branch" "$head_sha" "$run_number" "$workflow_id")"; then
         request_partial_rerun
         decision="APPLIED: requested partial rerun via POST ${rerun_endpoint} after pre-POST revalidation"
       else
