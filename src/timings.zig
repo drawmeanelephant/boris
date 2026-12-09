@@ -88,30 +88,100 @@ pub const Counter = enum {
 const PhaseCount = @typeInfo(Phase).@"enum".field_names.len;
 const CounterCount = @typeInfo(Counter).@"enum".field_names.len;
 
+comptime {
+    std.debug.assert(PhaseCount <= 32);
+}
+
+pub const Overlap = struct {
+    outer: Phase,
+    inner: Phase,
+};
+
+pub const Clock = struct {
+    ctx: *anyopaque,
+    now_fn: *const fn (ctx: *anyopaque) Io.Timestamp,
+
+    pub fn now(self: Clock) Io.Timestamp {
+        return self.now_fn(self.ctx);
+    }
+};
+
+pub const FakeClock = struct {
+    now_ns: i96 = 0,
+
+    pub fn advance(self: *FakeClock, delta_ns: u64) void {
+        self.now_ns += delta_ns;
+    }
+
+    pub fn timestamp(self: *const FakeClock) Io.Timestamp {
+        return .{ .nanoseconds = self.now_ns };
+    }
+
+    pub fn clock(self: *FakeClock) Clock {
+        return .{ .ctx = self, .now_fn = readNow };
+    }
+
+    fn readNow(ctx: *anyopaque) Io.Timestamp {
+        const self: *const FakeClock = @ptrCast(@alignCast(ctx));
+        return self.timestamp();
+    }
+};
+
 pub const Recorder = struct {
     /// I/O handle used to read the monotonic clock. Plain value copy; the
     /// recorder never performs file or stream I/O.
     io: Io,
+    /// Optional monotonic clock override for deterministic tests. Production
+    /// callers leave this null and read `Io.Timestamp.now(io, .awake)`.
+    clock_override: ?Clock = null,
     /// Accumulated nanoseconds per phase.
     phase_ns: [PhaseCount]u64 = @splat(0),
     /// Monotonic start timestamp per phase (null when not currently running).
     active: [PhaseCount]?Io.Timestamp = @splat(null),
+    /// Bitset mirroring non-null entries in `active` for O(1) overlap checks.
+    active_mask: u32 = 0,
     /// True once a phase has been started; only these appear in the report.
     ever_started: [PhaseCount]bool = @splat(false),
+    /// Number of times `start` activated a phase while another distinct phase
+    /// was still active. Internal observation only (not emitted in JSON).
+    overlap_count: u64 = 0,
+    /// First observed concurrent-phase pair, if `overlap_count > 0`.
+    first_overlap: ?Overlap = null,
     counters: [CounterCount]u64 = @splat(0),
     /// Monotonic start of the recorded run (report `totalNs` baseline).
     run_start: Io.Timestamp = Io.Timestamp.zero,
 
+    fn now(self: *const Recorder) Io.Timestamp {
+        if (self.clock_override) |clk| return clk.now();
+        return Io.Timestamp.now(self.io, .awake);
+    }
+
     pub fn init(io: Io) Recorder {
         var recorder: Recorder = .{ .io = io };
-        recorder.run_start = Io.Timestamp.now(io, .awake);
+        recorder.run_start = recorder.now();
+        return recorder;
+    }
+
+    pub fn initWithClock(io: Io, clock: Clock) Recorder {
+        var recorder: Recorder = .{ .io = io, .clock_override = clock };
+        recorder.run_start = recorder.now();
         return recorder;
     }
 
     pub fn start(self: *Recorder, phase: Phase) void {
         const idx = @backingInt(phase);
         if (self.active[idx] == null) {
-            self.active[idx] = Io.Timestamp.now(self.io, .awake);
+            if (self.active_mask != 0) {
+                self.overlap_count += 1;
+                if (self.first_overlap == null) {
+                    self.first_overlap = .{
+                        .outer = @fromBackingInt(@intCast(@ctz(self.active_mask))),
+                        .inner = phase,
+                    };
+                }
+            }
+            self.active[idx] = self.now();
+            self.active_mask |= @as(u32, 1) << @intCast(idx);
             self.ever_started[idx] = true;
         }
     }
@@ -119,11 +189,12 @@ pub const Recorder = struct {
     pub fn stop(self: *Recorder, phase: Phase) void {
         const idx = @backingInt(phase);
         const started = self.active[idx] orelse return;
-        const elapsed = Io.Timestamp.durationTo(started, Io.Timestamp.now(self.io, .awake));
+        const elapsed = Io.Timestamp.durationTo(started, self.now());
         if (elapsed.nanoseconds > 0) {
             self.phase_ns[idx] += @intCast(elapsed.nanoseconds);
         }
         self.active[idx] = null;
+        self.active_mask &= ~(@as(u32, 1) << @intCast(idx));
     }
 
     /// Stop every still-active phase so an error path that returns mid-phase
@@ -142,8 +213,34 @@ pub const Recorder = struct {
         return &self.counters[@backingInt(counter)];
     }
 
+    pub fn phaseNs(self: *const Recorder, phase: Phase) u64 {
+        return self.phase_ns[@backingInt(phase)];
+    }
+
+    pub fn sumPhaseNs(self: *const Recorder) u64 {
+        var total: u64 = 0;
+        for (self.phase_ns) |ns| total += ns;
+        return total;
+    }
+
+    pub fn activePhaseCount(self: *const Recorder) usize {
+        return @popCount(self.active_mask);
+    }
+
+    pub fn hasOverlap(self: *const Recorder) bool {
+        return self.overlap_count > 0;
+    }
+
+    pub fn startedPhaseCount(self: *const Recorder) usize {
+        var count: usize = 0;
+        for (self.ever_started) |started| {
+            if (started) count += 1;
+        }
+        return count;
+    }
+
     pub fn totalNs(self: *const Recorder) u64 {
-        const elapsed = Io.Timestamp.durationTo(self.run_start, Io.Timestamp.now(self.io, .awake));
+        const elapsed = Io.Timestamp.durationTo(self.run_start, self.now());
         if (elapsed.nanoseconds <= 0) return 0;
         return @intCast(elapsed.nanoseconds);
     }
@@ -216,52 +313,287 @@ fn appendU64(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u64) !void {
 
 // --- tests ------------------------------------------------------------------
 
-/// Real sleep so two back-to-back monotonic clock reads (macOS ticks are
-/// ~41ns) cannot land on the same tick and legitimately record 0 elapsed.
-fn sleepOneMs() !void {
-    const d = std.Io.Clock.Duration{
-        .raw = std.Io.Duration.fromMilliseconds(1),
-        .clock = .real,
-    };
-    _ = try d.sleep(std.testing.io);
-}
-
 test "recorder accumulates elapsed time and counters" {
-    var recorder = Recorder.init(std.testing.io);
+    var clk: FakeClock = .{};
+    var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
     recorder.start(.scan);
-    try sleepOneMs();
+    clk.advance(1_250);
     recorder.stop(.scan);
     recorder.bump(.page_reads, 3);
     recorder.bump(.page_reads, 2);
-    try std.testing.expect(recorder.phase_ns[@backingInt(Phase.scan)] > 0);
+    try std.testing.expectEqual(@as(u64, 1_250), recorder.phaseNs(.scan));
     try std.testing.expectEqual(@as(u64, 5), recorder.counters[@backingInt(Counter.page_reads)]);
-    try std.testing.expect(recorder.totalNs() > 0);
+    try std.testing.expectEqual(@as(u64, 1_250), recorder.totalNs());
+    try std.testing.expect(!recorder.hasOverlap());
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
 }
 
 test "double start is idempotent and stop without start is a no-op" {
-    var recorder = Recorder.init(std.testing.io);
+    var clk: FakeClock = .{};
+    var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
     recorder.stop(.parse); // no-op
     recorder.start(.parse);
-    recorder.start(.parse);
-    try sleepOneMs();
+    clk.advance(400);
+    recorder.start(.parse); // idempotent on the same phase; not a cross-phase overlap
+    clk.advance(600);
     recorder.stop(.parse);
     recorder.stop(.parse); // no-op
-    try std.testing.expect(recorder.phase_ns[@backingInt(Phase.parse)] > 0);
+    try std.testing.expectEqual(@as(u64, 1_000), recorder.phaseNs(.parse));
+    try std.testing.expect(!recorder.hasOverlap());
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
 }
 
 test "counterPtr points into the recorder" {
-    var recorder = Recorder.init(std.testing.io);
+    var clk: FakeClock = .{};
+    var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
     recorder.counterPtr(.link_resolutions).* += 7;
     try std.testing.expectEqual(@as(u64, 7), recorder.counters[@backingInt(Counter.link_resolutions)]);
 }
 
 test "stopAll closes phases left active by an error path" {
-    var recorder = Recorder.init(std.testing.io);
+    var clk: FakeClock = .{};
+    var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
     recorder.start(.render);
-    try sleepOneMs();
+    try std.testing.expectEqual(@as(usize, 1), recorder.activePhaseCount());
+    clk.advance(2_500);
     recorder.stopAll();
-    try std.testing.expect(recorder.phase_ns[@backingInt(Phase.render)] > 0);
+    try std.testing.expectEqual(@as(u64, 2_500), recorder.phaseNs(.render));
     try std.testing.expect(recorder.active[@backingInt(Phase.render)] == null);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(!recorder.hasOverlap());
+    try std.testing.expect(recorder.sumPhaseNs() <= recorder.totalNs());
+}
+
+test "real monotonic clock satisfies disjoint phase sum bound without sleeps" {
+    var recorder = Recorder.init(std.testing.io);
+    recorder.start(.scan);
+    recorder.stop(.scan);
+    recorder.start(.parse);
+    recorder.stop(.parse);
+    const total = recorder.totalNs();
+    try std.testing.expect(recorder.ever_started[@backingInt(Phase.scan)]);
+    try std.testing.expect(recorder.ever_started[@backingInt(Phase.parse)]);
+    try std.testing.expect(!recorder.hasOverlap());
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(recorder.sumPhaseNs() <= total);
+}
+
+test "disjoint phases remain load-invariant under simulated scheduler contention" {
+    var clk: FakeClock = .{};
+    var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
+
+    const steps = [_]struct { phase: Phase, work_ns: u64, gap_ns: u64 }{
+        .{ .phase = .scan, .work_ns = 200, .gap_ns = 15_000_000 },
+        .{ .phase = .parse, .work_ns = 50_000_000, .gap_ns = 100 },
+        .{ .phase = .graph_validate, .work_ns = 100_000_000, .gap_ns = 500 },
+        .{ .phase = .dependency_resolve, .work_ns = 250, .gap_ns = 100 },
+        .{ .phase = .fingerprint, .work_ns = 400, .gap_ns = 50 },
+        .{ .phase = .dependency_expand, .work_ns = 75_000_000, .gap_ns = 50 },
+        .{ .phase = .heading_harvest, .work_ns = 300, .gap_ns = 50 },
+        .{ .phase = .fingerprint, .work_ns = 150, .gap_ns = 50 },
+        .{ .phase = .render, .work_ns = 1_000, .gap_ns = 20_000_000 },
+        .{ .phase = .search, .work_ns = 500, .gap_ns = 50 },
+        .{ .phase = .link_audit, .work_ns = 600, .gap_ns = 50 },
+        .{ .phase = .inventory, .work_ns = 400, .gap_ns = 50 },
+        .{ .phase = .checks, .work_ns = 300, .gap_ns = 50 },
+        .{ .phase = .claims, .work_ns = 250, .gap_ns = 50 },
+        .{ .phase = .touches, .work_ns = 200, .gap_ns = 50 },
+        .{ .phase = .proof_pack, .work_ns = 350, .gap_ns = 0 },
+    };
+    for (steps) |step| {
+        recorder.start(step.phase);
+        clk.advance(step.work_ns);
+        recorder.stop(step.phase);
+        clk.advance(step.gap_ns);
+    }
+
+    const total = recorder.totalNs();
+    try std.testing.expectEqual(@as(usize, PhaseCount), recorder.startedPhaseCount());
+    try std.testing.expect(!recorder.hasOverlap());
+    try std.testing.expect(recorder.first_overlap == null);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(recorder.sumPhaseNs() <= total);
+    try std.testing.expectEqual(@as(u64, 550), recorder.phaseNs(.fingerprint));
+    try std.testing.expectEqual(@as(u64, 75_000_000), recorder.phaseNs(.dependency_expand));
+}
+
+fn simulateFunctionScopedGraphValidateBug(recorder: *Recorder, clk: *FakeClock) void {
+    // Deliberate regression shape: function-scoped defer leaves graph_validate
+    // active across all subsequent phases in the same function.
+    recorder.start(.graph_validate);
+    defer recorder.stop(.graph_validate);
+    clk.advance(100);
+
+    recorder.start(.dependency_resolve);
+    clk.advance(200);
+    recorder.stop(.dependency_resolve);
+
+    recorder.start(.fingerprint);
+    clk.advance(300);
+    recorder.stop(.fingerprint);
+
+    recorder.start(.dependency_expand);
+    clk.advance(150);
+    recorder.stop(.dependency_expand);
+
+    recorder.start(.render);
+    clk.advance(1_000);
+    recorder.stop(.render);
+}
+
+test "function-scoped overlapping defer timer fails loudly on overlap and sum bound" {
+    var clk: FakeClock = .{};
+    var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
+    simulateFunctionScopedGraphValidateBug(&recorder, &clk);
+    const total = recorder.totalNs();
+
+    try std.testing.expect(recorder.hasOverlap());
+    try std.testing.expectEqual(@as(u64, 4), recorder.overlap_count);
+    try std.testing.expectEqual(
+        Overlap{ .outer = .graph_validate, .inner = .dependency_resolve },
+        recorder.first_overlap.?,
+    );
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expectEqual(@as(u64, 1_750), total);
+    try std.testing.expectEqual(@as(u64, 3_400), recorder.sumPhaseNs());
+    try std.testing.expect(recorder.sumPhaseNs() > total);
+}
+
+fn simulateFingerprintLeakAcrossDependencyExpand(recorder: *Recorder, clk: *FakeClock) void {
+    recorder.start(.fingerprint);
+    defer recorder.stop(.fingerprint);
+    clk.advance(250);
+
+    recorder.start(.dependency_expand);
+    clk.advance(120);
+    recorder.stop(.dependency_expand);
+}
+
+fn simulateDependencyExpandLeakAcrossRender(recorder: *Recorder, clk: *FakeClock) void {
+    recorder.start(.fingerprint);
+    clk.advance(250);
+    recorder.stop(.fingerprint);
+
+    recorder.start(.dependency_expand);
+    defer recorder.stop(.dependency_expand);
+    clk.advance(120);
+
+    recorder.start(.render);
+    clk.advance(900);
+    recorder.stop(.render);
+}
+
+test "overlapping dependency_expand timer fails loudly without hiding attribution" {
+    {
+        var clk: FakeClock = .{};
+        var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
+        simulateFingerprintLeakAcrossDependencyExpand(&recorder, &clk);
+        const total = recorder.totalNs();
+        try std.testing.expect(recorder.hasOverlap());
+        try std.testing.expectEqual(
+            Overlap{ .outer = .fingerprint, .inner = .dependency_expand },
+            recorder.first_overlap.?,
+        );
+        try std.testing.expect(recorder.sumPhaseNs() > total);
+        try std.testing.expectEqual(@as(u64, 120), recorder.phaseNs(.dependency_expand));
+    }
+    {
+        var clk: FakeClock = .{};
+        var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
+        simulateDependencyExpandLeakAcrossRender(&recorder, &clk);
+        const total = recorder.totalNs();
+        try std.testing.expect(recorder.hasOverlap());
+        try std.testing.expectEqual(
+            Overlap{ .outer = .dependency_expand, .inner = .render },
+            recorder.first_overlap.?,
+        );
+        try std.testing.expect(recorder.sumPhaseNs() > total);
+        try std.testing.expectEqual(@as(u64, 1_020), recorder.phaseNs(.dependency_expand));
+    }
+}
+
+test "repeated-run minima separate scheduler spikes from deterministic overlap" {
+    const spike_ns: u64 = 10_000_000;
+    const runs = 5;
+
+    // Contended disjoint runs: individual runs hit large scheduler spikes on
+    // tiny phases (flipping single-run pairwise checks), while per-phase minima
+    // recover the uncontended hierarchy and every run stays load-invariant.
+    var min_g: u64 = std.math.maxInt(u64);
+    var min_d: u64 = std.math.maxInt(u64);
+    var min_expand: u64 = std.math.maxInt(u64);
+    var min_render_side: u64 = std.math.maxInt(u64);
+    var min_post_expand: u64 = std.math.maxInt(u64);
+    var saw_single_run_flip = false;
+
+    for (0..runs) |run_idx| {
+        var clk: FakeClock = .{};
+        var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
+
+        recorder.start(.graph_validate);
+        clk.advance(50 + if (run_idx == 0) spike_ns else 0);
+        recorder.stop(.graph_validate);
+
+        recorder.start(.dependency_resolve);
+        clk.advance(80 + if (run_idx == 2) spike_ns else 0);
+        recorder.stop(.dependency_resolve);
+
+        recorder.start(.fingerprint);
+        clk.advance(400);
+        recorder.stop(.fingerprint);
+
+        recorder.start(.dependency_expand);
+        clk.advance(60 + if (run_idx == 3) spike_ns else 0);
+        recorder.stop(.dependency_expand);
+
+        recorder.start(.render);
+        clk.advance(2_000 + if (run_idx == 1) spike_ns else 0);
+        recorder.stop(.render);
+
+        const total = recorder.totalNs();
+        try std.testing.expect(!recorder.hasOverlap());
+        try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+        try std.testing.expect(recorder.sumPhaseNs() <= total);
+
+        const g = recorder.phaseNs(.graph_validate);
+        const d = recorder.phaseNs(.dependency_resolve);
+        const expand = recorder.phaseNs(.dependency_expand);
+        const post_expand = recorder.phaseNs(.render);
+        const render_side = recorder.phaseNs(.fingerprint) + expand + post_expand;
+
+        if (g >= render_side) saw_single_run_flip = true;
+
+        min_g = @min(min_g, g);
+        min_d = @min(min_d, d);
+        min_expand = @min(min_expand, expand);
+        min_render_side = @min(min_render_side, render_side);
+        min_post_expand = @min(min_post_expand, post_expand);
+    }
+
+    try std.testing.expect(saw_single_run_flip);
+    try std.testing.expect(min_g < min_render_side);
+    try std.testing.expect(min_d < min_render_side);
+    try std.testing.expect(min_expand < min_post_expand);
+
+    // Deterministic function-scoped overlap: inflates graph_validate on every
+    // run, so minima cannot mask it and both overlap and sum bounds also fire.
+    var bug_min_g: u64 = std.math.maxInt(u64);
+    var bug_min_render_side: u64 = std.math.maxInt(u64);
+    for (0..runs) |_| {
+        var clk: FakeClock = .{};
+        var recorder = Recorder.initWithClock(std.testing.io, clk.clock());
+        simulateFunctionScopedGraphValidateBug(&recorder, &clk);
+        const total = recorder.totalNs();
+        try std.testing.expect(recorder.hasOverlap());
+        try std.testing.expect(recorder.sumPhaseNs() > total);
+
+        const render_side = recorder.phaseNs(.fingerprint) +
+            recorder.phaseNs(.dependency_expand) +
+            recorder.phaseNs(.render);
+        bug_min_g = @min(bug_min_g, recorder.phaseNs(.graph_validate));
+        bug_min_render_side = @min(bug_min_render_side, render_side);
+    }
+    try std.testing.expect(bug_min_g >= bug_min_render_side);
 }
 
 test "renderJson reports only started phases in canonical order" {

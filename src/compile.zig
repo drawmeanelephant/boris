@@ -1268,6 +1268,7 @@ pub fn compileHtmlSite(
     gpa: std.mem.Allocator,
     options: CompileOptions,
 ) !CompileStats {
+    errdefer if (options.timings) |t| t.stopAll();
     const cwd = Io.Dir.cwd();
 
     validateSitemapConfig(gpa, options) catch |err| {
@@ -1727,6 +1728,7 @@ pub fn compileHtmlSiteMulti(
     targets: []const target_mod.TargetSpec,
     base_options: CompileOptions,
 ) !CompileStats {
+    errdefer if (base_options.timings) |t| t.stopAll();
     if (base_options.sitemap_path != null and targets.len > 1) {
         reportTargetConfigFailure(&base_options, targets, targets.len, error.AmbiguousSitemapTargets);
         return error.AmbiguousSitemapTargets;
@@ -2646,62 +2648,70 @@ fn validatePrepublicationTarget(
     var doc_arena = std.heap.ArenaAllocator.init(gpa);
     defer doc_arena.deinit();
 
-    if (options.timings) |t| t.start(.render);
-    for (db.items(), 0..) |*page, page_index| {
-        defer {
-            _ = doc_arena.reset(.free_all);
-            stats.last_reset_capacity = doc_arena.queryCapacity();
+    {
+        if (options.timings) |t| t.start(.render);
+        defer if (options.timings) |t| t.stop(.render);
+        for (db.items(), 0..) |*page, page_index| {
+            defer {
+                _ = doc_arena.reset(.free_all);
+                stats.last_reset_capacity = doc_arena.queryCapacity();
+            }
+
+            const slots = try renderPageSlots(
+                io,
+                gpa,
+                content_dir,
+                page,
+                page_layouts[page_index],
+                &doc_arena,
+                options,
+                page_index,
+                .{
+                    .site = site,
+                    .selected_layout_path = page_sel_paths[page_index],
+                    .heading_index = &heading_index,
+                    .theme = theme_bundle,
+                    .page_assets = &content_assets.pages[page_index],
+                    .verification = if (options.standard_site_verification) |ctx| ctx.surfaces else null,
+                    .nostr_head = options.nostr_head,
+                    .include_cache = include_cache,
+                    .source_bytes = shared.source_bytes[page_index],
+                },
+            );
+
+            // Assemble the exact published bytes in memory (same splice ordering
+            // as `writePageWithSlotsOpts`) and audit them while the arena is live.
+            var sink = assemble.HoldUntilFlush.init(gpa);
+            defer sink.deinit();
+            try assemble.spliceToHoldSlots(page_layouts[page_index], slots, &sink);
+            if (options.output_profile == .html4_strict) {
+                try checkHtml4Page(gpa, options, page, sink.materialized.?, page_sel_paths[page_index]);
+            }
+            if (options.timings) |t| t.stop(.render);
+            {
+                if (options.timings) |t| t.start(.link_audit);
+                defer if (options.timings) |t| t.stop(.link_audit);
+                try link_audit.auditDocumentWithOptions(
+                    gpa,
+                    &intended,
+                    page.output_path,
+                    sink.materialized.?,
+                    link_audit_opts,
+                    &findings,
+                );
+            }
+            if (options.timings) |t| t.start(.render);
+
+            stats.pages_attempted += 1;
+            const cap = doc_arena.queryCapacity();
+            if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
         }
-
-        const slots = try renderPageSlots(
-            io,
-            gpa,
-            content_dir,
-            page,
-            page_layouts[page_index],
-            &doc_arena,
-            options,
-            page_index,
-            .{
-                .site = site,
-                .selected_layout_path = page_sel_paths[page_index],
-                .heading_index = &heading_index,
-                .theme = theme_bundle,
-                .page_assets = &content_assets.pages[page_index],
-                .verification = if (options.standard_site_verification) |ctx| ctx.surfaces else null,
-                .nostr_head = options.nostr_head,
-                .include_cache = include_cache,
-                .source_bytes = shared.source_bytes[page_index],
-            },
-        );
-
-        // Assemble the exact published bytes in memory (same splice ordering
-        // as `writePageWithSlotsOpts`) and audit them while the arena is live.
-        if (options.timings) |t| t.start(.link_audit);
-        var sink = assemble.HoldUntilFlush.init(gpa);
-        defer sink.deinit();
-        try assemble.spliceToHoldSlots(page_layouts[page_index], slots, &sink);
-        if (options.output_profile == .html4_strict) {
-            try checkHtml4Page(gpa, options, page, sink.materialized.?, page_sel_paths[page_index]);
-        }
-        try link_audit.auditDocumentWithOptions(
-            gpa,
-            &intended,
-            page.output_path,
-            sink.materialized.?,
-            link_audit_opts,
-            &findings,
-        );
-        if (options.timings) |t| t.stop(.link_audit);
-
-        stats.pages_attempted += 1;
-        const cap = doc_arena.queryCapacity();
-        if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
     }
-    if (options.timings) |t| t.stop(.render);
-    if (options.timings) |t| t.start(.link_audit);
-    try link_audit.checkPendingFragments(gpa, pending_fragments.items, &id_index, &findings);
-    if (options.timings) |t| t.stop(.link_audit);
+    {
+        if (options.timings) |t| t.start(.link_audit);
+        defer if (options.timings) |t| t.stop(.link_audit);
+        try link_audit.checkPendingFragments(gpa, pending_fragments.items, &id_index, &findings);
+    }
     try reportLinkAuditFindings(options.diagnostics, findings.items);
 
     // Sitemap configuration is source/target validity, but sitemap publication

@@ -1036,3 +1036,77 @@ test "--timings page_reads stays N across multi-target publish and validateHtmlS
     try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_a, .{}));
     try std.testing.expectError(error.FileNotFound, cwd.openDir(io, val_b, .{}));
 }
+
+test "timings: multi-target HTML phases do not overlap or absorb later work" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const runs = 5;
+    var min_g: u64 = std.math.maxInt(u64);
+    var min_d: u64 = std.math.maxInt(u64);
+    var min_render_side: u64 = std.math.maxInt(u64);
+
+    for (0..runs) |_| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-scope-multi", .{tmp.sub_path});
+        defer gpa.free(work);
+
+        try writeTreeFile(io, work, "layouts/a.html", "<!doctype html><html><body>{{nav}}<main>{{content}}</main></body></html>");
+        try writeTreeFile(io, work, "layouts/b.html", "<!doctype html><html><body><section>{{content}}</section></body></html>");
+        try writeTreeFile(io, work, "content/index.md",
+            \\---
+            \\id: index
+            \\title: Home
+            \\---
+            \\# Home
+            \\
+            \\Body line.
+            \\
+        );
+        try writeTreeFile(io, work, "content/alpha.md",
+            \\---
+            \\title: Alpha
+            \\parent: index
+            \\---
+            \\# Alpha
+            \\
+            \\See [[index]].
+            \\
+        );
+
+        const layout_a = try std.fmt.allocPrint(gpa, "{s}/layouts/a.html", .{work});
+        defer gpa.free(layout_a);
+        const layout_b = try std.fmt.allocPrint(gpa, "{s}/layouts/b.html", .{work});
+        defer gpa.free(layout_b);
+        const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+        defer gpa.free(content);
+        const dist_a = try std.fmt.allocPrint(gpa, "{s}/dist-a", .{work});
+        defer gpa.free(dist_a);
+        const dist_b = try std.fmt.allocPrint(gpa, "{s}/dist-b", .{work});
+        defer gpa.free(dist_b);
+
+        const specs = [_]target_mod.TargetSpec{
+            .{ .name = "a", .output_dir = dist_a, .layout_path = layout_a },
+            .{ .name = "b", .output_dir = dist_b, .layout_path = layout_b },
+        };
+
+        var recorder = timings.Recorder.init(io);
+        const stats = try compileHtmlSiteMulti(io, gpa, &specs, .{
+            .content_root = content,
+            .layout_path = layout_a,
+            .quiet = true,
+            .timings = &recorder,
+        });
+        const total_ns = recorder.totalNs();
+        try std.testing.expectEqual(@as(usize, 4), stats.pages_written);
+
+        try kit.expectPhaseSumScope(&recorder, total_ns, &kit.cold_html_phases, &.{.dependency_expand});
+
+        min_g = @min(min_g, recorder.phaseNs(.graph_validate));
+        min_d = @min(min_d, recorder.phaseNs(.dependency_resolve));
+        min_render_side = @min(min_render_side, kit.htmlRenderSideNs(&recorder));
+    }
+
+    try kit.expectPhasePairwiseMinima(min_g, min_d, min_render_side);
+}
