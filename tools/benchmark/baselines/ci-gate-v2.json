@@ -25,7 +25,7 @@
         "logical_cpus": 10
       }
     ],
-    "update_reason": "Recalibrate post-#1238 (#1211 small-file commit optimization) baseline from multi-host clean ReleaseFast runs (ubuntu-latest Azure EPYC 7763 CI run 48224265487 + two Apple M4 runs at 08c4525f): tighten incremental-cascade deterministic counters (output_reads 1523->1024, output_hashes 1519->1020, committed_files 504->5), tighten post-#1237/#1238 Linux ratios (link_audit, inventory, cold-render-vs-parse, full-nav, scaling), add stage_commit to required_phases across all 4 scenarios, and re-anchor render-denominator-shifted phase ratios (render_ms -25.6% Linux / -37% macOS) while keeping AWS Xeon runner headroom on fingerprint/touches (1.60x/1.70x) and tight regression sensitivity on graph_validate (1.50x+0.004) and parse-vs-render (1.35x+0.015)",
+    "update_reason": "Wave 4 tightening from post-#1238 multi-host evidence (ubuntu-latest Azure EPYC 7763 CI runs 48224265487/48227140582 + clean Apple M4 runs at 08c4525f): tighten parent-500-cold-render-vs-parse (1.55x+0.25 -> 1.25x+0.10, limit 7.3626 -> 5.8360) and the three parent-*-render-50-to-500 scaling checks (1.60x+2.0 -> 1.25x+0.50, cold 19.72x -> 14.34x, cascade 17.23x -> 12.40x, include 19.49x -> 14.16x) to measured cross-host dispersion so exact pre-#1238 render restoration (x1.3436) fails; add calibrated stage_commit_ms duration gates for incremental-include (parent-500-include-stage-commit-vs-cold-render 1.50x+0.05 limit 2.1373, full-nav-100-include-stage-commit-vs-cold-render 1.50x+0.05 limit 1.7590, parent-include-stage-commit-50-to-500 1.50x+1.50 limit 16.37x) plus noise-floor-protected O(1) commit guards for cold (limit 0.0228) and incremental-cascade (limit 0.0732) so 2x include stage_commit regressions fail (113 checks total)",
     "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh`, then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report .zig-cache/benchmark-gate/report.json --baseline tools/benchmark/baselines/ci-gate-v2.json --reason \"<why>\"`. Loosening any check is refused by default: pass `--only-tighten` after an optimization win, `--keep-slower` when consciously merging across host classes, or `--allow-loosen` only for a deliberate re-anchor. Never loosen a baseline to mask an unexplained regression."
   },
   "host_assumptions": {
@@ -691,8 +691,8 @@
       "statistic": "median",
       "unit": "ratio",
       "baseline": 4.5888,
-      "max_multiplier": 1.55,
-      "additive_floor": 0.25
+      "max_multiplier": 1.25,
+      "additive_floor": 0.1
     },
     {
       "id": "parent-500-cold-graph-validate-vs-render",
@@ -782,6 +782,21 @@
       "unit": "ratio",
       "baseline": 0.0204,
       "max_multiplier": 1.5,
+      "additive_floor": 0.015
+    },
+    {
+      "id": "parent-500-cold-stage-commit-vs-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "cold",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0039,
+      "max_multiplier": 2,
       "additive_floor": 0.015
     },
     {
@@ -935,6 +950,21 @@
       "additive_floor": 0.015
     },
     {
+      "id": "parent-500-cascade-stage-commit-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-cascade",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 0.0266,
+      "max_multiplier": 2,
+      "additive_floor": 0.02
+    },
+    {
       "id": "parent-500-include-dependency-expand-vs-cold-render",
       "profile": "parent",
       "pages": 500,
@@ -948,6 +978,21 @@
       "baseline": 0.0001,
       "max_multiplier": 2,
       "additive_floor": 0.005
+    },
+    {
+      "id": "parent-500-include-stage-commit-vs-cold-render",
+      "profile": "parent",
+      "pages": 500,
+      "numerator_scenario": "incremental-include",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 1.3915,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.05
     },
     {
       "id": "full-nav-100-leaf-render-vs-cold-render",
@@ -1023,6 +1068,21 @@
       "baseline": 0.2026,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
+    },
+    {
+      "id": "full-nav-100-include-stage-commit-vs-cold-render",
+      "profile": "full-nav",
+      "pages": 100,
+      "numerator_scenario": "incremental-include",
+      "numerator_metric": "stage_commit_ms",
+      "denominator_scenario": "cold",
+      "denominator_metric": "render_ms",
+      "pairing": "per_iteration",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 1.1393,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.05
     }
   ],
   "scaling_checks": [
@@ -1051,8 +1111,8 @@
       "statistic": "median",
       "unit": "ratio",
       "baseline": 11.0741,
-      "max_multiplier": 1.6,
-      "additive_floor": 2
+      "max_multiplier": 1.25,
+      "additive_floor": 0.5
     },
     {
       "id": "parent-cold-search-50-to-500",
@@ -1191,8 +1251,8 @@
       "statistic": "median",
       "unit": "ratio",
       "baseline": 9.5198,
-      "max_multiplier": 1.6,
-      "additive_floor": 2
+      "max_multiplier": 1.25,
+      "additive_floor": 0.5
     },
     {
       "id": "parent-cascade-total-50-to-500",
@@ -1219,8 +1279,22 @@
       "statistic": "median",
       "unit": "ratio",
       "baseline": 10.9299,
-      "max_multiplier": 1.6,
-      "additive_floor": 2
+      "max_multiplier": 1.25,
+      "additive_floor": 0.5
+    },
+    {
+      "id": "parent-include-stage-commit-50-to-500",
+      "profile": "parent",
+      "small_pages": 50,
+      "large_pages": 500,
+      "scenario": "incremental-include",
+      "metric": "stage_commit_ms",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
+      "unit": "ratio",
+      "baseline": 9.9135,
+      "max_multiplier": 1.5,
+      "additive_floor": 1.5
     },
     {
       "id": "parent-include-total-50-to-500",

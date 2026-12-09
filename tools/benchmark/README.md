@@ -240,16 +240,18 @@ build (`--jobs 1`, `--runs 10`, `--warmup 2`):
 
 Multipliers and additive floors in [`baselines/ci-gate-v2.json`](baselines/ci-gate-v2.json)
 are calibrated to post-#1238 (`#1211`) multi-host measurements — primary
-`ubuntu-latest` CI artifact (`48224265487`, `7.0.0-1020-azure`,
+`ubuntu-latest` CI artifacts (`48224265487` and `48227140582`, `7.0.0-1020-azure`,
 `AMD EPYC 7763`, Zig `0.17.0`) merged via `--keep-slower` with clean local
 `Apple M4` ReleaseFast runs at `08c4525f` — while retaining cross-runner
 headroom informed by prior hosted AWS Xeon observations (`48213289188`,
 `7.0.0-1018-aws`, `Intel Xeon 6975P-C`). Using inclusive quartiles over `n = 10`
-non-warmup iterations on `48224265487`, paired relative IQR is `0.7%–2.2%` on
-substantive phase ratios (`baseline >= 0.05`), `1.4%–6.2%` on smaller /
-sub-millisecond phases (`scan`, `claims`, `inventory`, `graph_validate`,
-`leaf dependency_expand`, `leaf render`), and `10.3%` on `132 µs`
-`cascade dependency_expand`.
+non-warmup iterations on `48224265487` / `48227140582`, paired relative IQR is
+`0.6%–2.2%` on substantive non-commit phase ratios (`baseline >= 0.05`),
+`5.3%–10.2%` on filesystem-rename-bound `incremental-include` `stage_commit`,
+`1.4%–6.2%` on smaller / sub-millisecond phases (`scan`, `claims`, `inventory`,
+`graph_validate`, `leaf dependency_expand`, `leaf render`), and `10.3%–13.1%`
+on sub-millisecond `cascade dependency_expand` (`132 µs`), `cascade
+stage_commit` (`1.07 ms`), and `cold stage_commit` (`37 µs`).
 
 - **Deterministic post-#1237 (`#1206`) & post-#1238 (`#1211`) counters:** all
   `output_reads`, `output_hashes`, and `committed_files` upper bounds
@@ -261,27 +263,83 @@ sub-millisecond phases (`scan`, `claims`, `inventory`, `graph_validate`,
   `1020` / `504`; `full-nav:100` cold `213` / `213` / `102`, `leaf` `224` /
   `220` / `5`). Any extra output read, hash pass, or unnecessary page commit
   fails immediately on every host.
-- **Post-#1237 (`#1206`) & post-#1238 (`#1211`) phase-ratio tightening:**
-  anchored to post-#1238 `ubuntu-latest` CI evidence (`48224265487`),
-  `parent-500-cold-link-audit-vs-render` tightens `0.0976 -> 0.0382`
-  (`limit = 0.0723`), `parent-500-cold-inventory-vs-render` tightens
-  `0.1006 -> 0.0204` (`limit = 0.0456`), `parent-500-cold-render-vs-parse`
-  tightens `6.1466 -> 4.5888` (`limit = 7.3626`), all five `full-nav:100`
-  phase ratios tighten (`13%–25%` lower limits), and
+- **Post-#1237 (`#1206`) & post-#1238 (`#1211`) phase-ratio tightening and
+  render-vs-parse sensitivity:** anchored to post-#1238 `ubuntu-latest` CI
+  evidence (`48224265487`), `parent-500-cold-link-audit-vs-render` tightens
+  `0.0976 -> 0.0382` (`limit = 0.0723`), `parent-500-cold-inventory-vs-render`
+  tightens `0.1006 -> 0.0204` (`limit = 0.0456`), all five existing
+  `full-nav:100` phase ratios tighten (`13%–25%` lower limits), and
   `parent-cold-inventory-50-to-500` tightens `8.73x -> 4.27x` (`limit = 8.84x`).
-- **Substantive phase ratios (`baseline >= 0.05`) and cross-runner headroom:**
-  mostly `1.45×–1.55×` multiplier plus `0.015–0.05` floor (`0.25` on
-  `render / parse`), catching `~1.4×–1.9×` regressions on `ubuntu-latest`.
-  Because `ubuntu-latest` schedules across both Azure EPYC and AWS Xeon VMs
-  where filesystem-bound `cold.fingerprint_ms` and `cold.touches_ms` shifted
+  Because `parent-500-cold-render-vs-parse` is the primary render-numerator
+  guard (all `X / cold.render_ms` ratios move *down* when `render_ms`
+  regresses) and exhibits only `0.6%–1.5%` paired IQR (`2.8%–3.1%` max
+  single-iteration deviation, `0.39%` inter-run median drift between
+  `48224265487` and `48227140582`; Apple M4 sits ~25% lower at `3.31–3.47`;
+  pre-#1238 AWS Xeon was `4.6446` and drops further post-#1238), it is
+  calibrated to `baseline = 4.5888`, `1.25×` + `0.10` (`limit = 5.8360`,
+  `+27.2%` over Azure / `+25.7%` over pre-#1238 AWS / `+68%` over M4). Restoring
+  pre-#1238 render cost (`×1.3436`, `render / parse = 6.1655`, or actual
+  pre-#1238 Azure `6.3261`) fails decisively.
+- **Substantive `X / cold.render_ms` ratios (`baseline >= 0.05`) and
+  cross-runner headroom:** mostly `1.45×–1.50×` multiplier plus `0.015–0.05`
+  floor, catching `~1.4×–1.9×` regressions on `ubuntu-latest` while retaining
+  measured AWS Xeon runner-class headroom (`48213289188`: e.g.
+  `full-nav-100-cold-search-vs-render` `0.5787` vs `0.6005`,
+  `parent-500-cold-search-vs-render` `0.3235` vs `0.3698`,
+  `parent-500-cold-checks-vs-render` `0.6055` vs `0.7815`). Because
+  filesystem-bound `cold.fingerprint_ms` and `cold.touches_ms` shifted
   `+40.5%` / `+54.1%` relative to `cold.render_ms` on AWS (`48213289188`),
   `parent-500-cold-fingerprint-vs-render` (`0.2497`, `1.60×` + `0.015`,
   `limit = 0.4145`) and `parent-500-cold-touches-vs-render` (`0.1010`,
-  `1.70×` + `0.015`, `limit = 0.1867`) retain AWS runner-class headroom without
-  listing pre-#1238 AWS as a post-#1238 measured host.
+  `1.70×` + `0.015`, `limit = 0.1867`) retain that headroom without listing
+  pre-#1238 AWS as a post-#1238 measured host. Tightening `X / cold.render_ms`
+  further without post-#1238 AWS data would risk CI flakes on Xeon runners.
   `parent-500-cold-parse-vs-render` is anchored to Apple M4 (`0.3007`, vs
   `0.2179` Azure) with a tighter `1.35×` + `0.015` limit (`0.4209`), catching
   `~1.93×` parse regressions on Azure CI and `~1.45×` on M4.
+- **Post-#1238 (`#1211`) `stage_commit_ms` duration coverage and exclusions:**
+  - `incremental-include` (substantive, `O(N)` per-file publish of `N + 4`
+    files; dominant phase at `53.9–55.3 ms` = `30.4%` of total on Azure and
+    `44.0–45.4 ms` = `32.6%` on Apple M4 at 500 pages, `10.5–11.6 ms` Azure /
+    `9.0–9.2 ms` M4 at `full-nav:100`):
+    - `parent-500-include-stage-commit-vs-cold-render`: tight cross-host
+      agreement (`1.37–1.39` Azure, `1.33–1.36` M4; IQR `3.2%–9.9%`),
+      `baseline = 1.3915`, `1.50×` + `0.05` (`limit = 2.1373`). Decisively
+      fails a 2× `stage_commit_ms` regression on both Azure (`2.74–2.78`) and
+      M4 (`2.65–2.72`).
+    - `full-nav-100-include-stage-commit-vs-cold-render`: `baseline = 1.1393`
+      (`1.05–1.14` Azure, `0.79–0.81` M4), `1.50×` + `0.05` (`limit = 1.7590`),
+      failing a 2× regression on Azure (`2.10–2.28`).
+    - `parent-include-stage-commit-50-to-500`: linear 10× scaling (`5.8–6.0 ->
+      53.9–55.3 ms` Azure `9.27–9.31×`, `4.5–4.6 -> 44.0–45.4 ms` M4
+      `9.63–9.91×`), `baseline = 9.9135`, `1.50×` + `1.50` (`limit = 16.37×`),
+      failing a 2× 500-page slowdown (`18.55×` Azure) and superlinear commit
+      regressions.
+  - `cold` (`34–37 µs` Azure / `128–131 µs` M4, `O(1)` atomic directory rename)
+    and `incremental-cascade` (`1.02–1.07 ms` Azure / `0.54–0.56 ms` M4,
+    `O(1)` 5-file commit after `#1238` unchanged-page reuse): guarded with
+    noise-floor-protected phase ratios:
+    - `parent-500-cold-stage-commit-vs-render`: `baseline = 0.0039` (M4 APFS,
+      vs `0.0009` Azure), `2.0×` + `0.015` (`limit = 0.0228`, `~0.9 ms`
+      equivalent), protecting the fresh-stage directory-rename fast path (a
+      per-file commit fallback at `~1.38` fails by `60×`).
+    - `parent-500-cascade-stage-commit-vs-cold-render`: `baseline = 0.0266`
+      (`0.0258–0.0266` Azure, `0.0162–0.0167` M4), `2.0×` + `0.020`
+      (`limit = 0.0732`, `~2.9 ms` equivalent). The `0.020` (`~0.8 ms`) floor
+      absorbs FS jitter on a 5-file commit, so a pure 2× slowdown (`~2.1 ms`)
+      stays inside the noise floor while `>2.8×` slowdowns or loss of
+      unchanged-page reuse (`~1.38`, `19×` over limit; also enforced at
+      `tolerance: 0` by `committed_files = 5`) fail decisively.
+  - **Excluded `stage_commit_ms` checks (documented):** `incremental-leaf`
+    `stage_commit_ms` (`0.51–0.82 ms`, `<1%` of total, `O(1)` 5-file commit
+    with single-iteration Azure spikes up to `+77%`) exercises the identical
+    5-file `commitStagedTree` path already covered by `cascade`/`include`
+    ratios, `required_phases`, `committed_files = 5` (`tolerance: 0`), and
+    `parent-500-leaf-total-vs-cold-total`. `50 -> 500` scaling checks for
+    `cold`, `incremental-leaf`, and `incremental-cascade` `stage_commit_ms` are
+    excluded because all three are `O(1)` in page count (`30–131 µs` or
+    `0.44–1.07 ms` at both sizes), so a 50→500 ratio divides sub-millisecond
+    constant-cost FS noise rather than measuring `O(N)` scaling.
 - **Leaf total vs cold total (`parent-500-leaf-total-vs-cold-total`):**
   `baseline = 0.7220` (`1.35×` + `0.05`, `limit = 1.0247`, vs `0.7220` Azure /
   `0.6599–0.6656` macOS). Catches a 2× leaf-total regression on both platforms
@@ -312,17 +370,31 @@ sub-millisecond phases (`scan`, `claims`, `inventory`, `graph_validate`,
     `0.0088`): `limit = 0.0234` (catches >2.6× slowdowns or accidental
     multi-page leaf re-renders; tighter floors risk flaking on ~0.5 ms FS
     jitter).
-- **10× scaling checks (`parent:50 -> parent:500`):** all 15 linear checks use
-  `1.6×` plus `2.0` (`limits = 8.84×–19.72×`), catching 30× / superlinear
-  regressions across all 15 checks. `parent-include-dependency-expand-50-to-500`
-  was removed after #1236 (#1207) because `incremental-include`
-  `dependency_expand_ms` at 50 pages dropped from `0.498 ms` to `108–125 ns` —
-  ~4,000× below a valid scaling denominator, where dividing by clock overhead
-  produces noisy, meaningless ratios. Shared-include expansion remains covered
-  by `parent-500-include-dependency-expand-vs-cold-render` (anchored to stable
-  `cold.render_ms`, `limit = 0.0052`), `parent-include-total-50-to-500`,
-  `parent-500-cascade-dependency-expand-vs-cold-render` (which exercises the
-  full reverse-dependency graph walk), and `required_phases`.
+- **10× scaling checks (`parent:50 -> parent:500`, 16 linear checks):**
+  - The three render scaling checks (`parent-cold-render-50-to-500`,
+    `parent-cascade-render-50-to-500`, `parent-include-render-50-to-500`) have
+    low cross-host dispersion (`0.3%–1.9%` Azure IQR; `9.0×–11.1×` post-#1238
+    across Azure/M4, `11.6×–11.7×` even pre-#1238 AWS) and tighten from
+    `1.60× + 2.0` (`17.23×–19.72×`) to `1.25×` + `0.50` (`limits = 14.34×`,
+    `12.40×`, and `14.16×`), preserving `+29%–30%` Azure headroom (`+21%–23%`
+    over pre-#1238 AWS cold/include) while failing 500-page pre-#1238 render
+    restoration (`14.88×` cold / `12.79×` cascade / `14.69×` include) and
+    pre-#1238 cascade scaling (`12.53×`).
+  - `parent-include-stage-commit-50-to-500` uses `1.50×` + `1.50`
+    (`limit = 16.37×`, catching 2× 500-page commit regressions at `18.55×`).
+  - The remaining 12 linear scaling checks use `1.6×` plus `2.0`
+    (`limits = 8.84×–19.24×`), absorbing noisy small-phase 50p denominators
+    (e.g. M4 `50p parse_ms` IQR `18%–22%`) and AWS runner variance while
+    catching 30× / superlinear regressions across all 16 checks.
+  - `parent-include-dependency-expand-50-to-500` was removed after #1236
+    (#1207) because `incremental-include` `dependency_expand_ms` at 50 pages
+    dropped from `0.498 ms` to `108–125 ns` — ~4,000× below a valid scaling
+    denominator, where dividing by clock overhead produces noisy, meaningless
+    ratios. Shared-include expansion remains covered by
+    `parent-500-include-dependency-expand-vs-cold-render` (anchored to stable
+    `cold.render_ms`, `limit = 0.0052`), `parent-include-total-50-to-500`,
+    `parent-500-cascade-dependency-expand-vs-cold-render` (which exercises the
+    full reverse-dependency graph walk), and `required_phases`.
 
 #### Denominator-shift recalibration after optimization PRs
 
@@ -466,7 +538,9 @@ extra iterations on either numerator or denominator), gate pass/fail comparison
 logic, realistic regression detection against the checked-in baseline
 (`graph_validate`, pre-#1236 `dependency_expand`, pre-#1206 `output_reads`/
 `output_hashes`, pre-#1211 `incremental-cascade` counters, synthetic 2× `parse`
-inflation, 2× leaf-total, and 30× scaling), `INCOMPLETE` marker refusal,
+inflation, pre-#1238 render restoration `×1.3436`, 2× `incremental-include` and
+cold/cascade fallback `stage_commit` regressions, 2× leaf-total, and 30×
+scaling), `INCOMPLETE` marker refusal,
 and `update-baseline` policies (tighten-only default requiring explicit
 `--allow-loosen` / `--keep-slower` opt-in, `--only-tighten`, clean-tree guard).
 The gate script exercises the full ReleaseFast CI check end-to-end; the final

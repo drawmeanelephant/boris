@@ -2351,7 +2351,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .search_ms = 1.142,
             .link_audit_ms = 0.155,
             .inventory_ms = 0.191,
-            .stage_commit_ms = 5.50,
+            .stage_commit_ms = 5.962,
             .checks_ms = 2.437,
             .claims_ms = 0.12,
             .touches_ms = 0.42,
@@ -2505,6 +2505,31 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .touches_ms = 0.85,
             .proof_pack_ms = 2.065,
         });
+        try samples.append(a, .{
+            .profile = "full-nav",
+            .pages = 100,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-include",
+            .wall_ms = 60.0,
+            .timings_total_ms = 57.235,
+            .scan_ms = 0.30,
+            .parse_ms = 1.760,
+            .graph_validate_ms = 0.06,
+            .dependency_resolve_ms = 1.10,
+            .fingerprint_ms = 2.05,
+            .dependency_expand_ms = 0.00015,
+            .render_ms = 10.312,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 4.112,
+            .link_audit_ms = 3.037,
+            .inventory_ms = 0.30,
+            .stage_commit_ms = 11.616,
+            .checks_ms = 14.963,
+            .claims_ms = 0.25,
+            .touches_ms = 0.85,
+            .proof_pack_ms = 2.065,
+        });
     }
 
     return .{
@@ -2531,7 +2556,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
     };
 }
 
-test "checked-in CI baseline parses and rejects realistic regressions (graph_validate, #1236 dependency_expand, #1206/#1211 counters, synthetic parse, 2x leaf-total, 30x scaling)" {
+test "checked-in CI baseline parses and rejects realistic regressions (graph_validate, #1236 dependency_expand, #1206/#1211 counters, synthetic parse, pre-#1238 render, 2x stage_commit, 2x leaf-total, 30x scaling)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2542,12 +2567,12 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
     try std.testing.expectEqual(@as(usize, 3), base.corpora.len);
     try std.testing.expectEqual(@as(usize, 4), base.required_phases.len);
 
-    // Baseline-matching synthetic report must pass 100% (108/108).
+    // Baseline-matching synthetic report must pass 100% (113/113).
     {
         const ok_report = try makeCheckedInSyntheticReport(a, base);
         const verdict = try evaluateGate(a, base, ok_report, .{});
         try std.testing.expect(verdict.ok);
-        try std.testing.expectEqual(@as(usize, 108), verdict.total_checks);
+        try std.testing.expectEqual(@as(usize, 113), verdict.total_checks);
     }
 
     // 1. Pre-optimization graph_validate regression (a9096ecd: 0.0173 macOS / 0.0298 Ubuntu) must FAIL.
@@ -2728,5 +2753,124 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
             if (std.mem.eql(u8, ch.id, "parent-500-cold-parse-vs-render") and !ch.ok) failed_parse = true;
         }
         try std.testing.expect(failed_parse);
+    }
+
+    // 8. Pre-#1238 (#1211) render cost restoration (x1.3436 on parent:500 cold: 40.046 -> 53.806ms)
+    // must FAIL both render-vs-parse and cold-render scaling (and still FAIL render-vs-parse when
+    // 50p is also restored to pre-#1238 4.299ms).
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                const old_render = s.render_ms.?;
+                const new_render = old_render * 1.3436; // 4.590 -> 6.167 > limit 5.8360; scaling 14.88x > 14.34x
+                s.render_ms = new_render;
+                s.timings_total_ms = s.timings_total_ms.? + (new_render - old_render);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_render_vs_parse = false;
+        var failed_render_scaling = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-render-vs-parse") and !ch.ok) failed_render_vs_parse = true;
+            if (std.mem.eql(u8, ch.id, "parent-cold-render-50-to-500") and !ch.ok) failed_render_scaling = true;
+        }
+        try std.testing.expect(failed_render_vs_parse);
+        try std.testing.expect(failed_render_scaling);
+    }
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and std.mem.eql(u8, s.profile, "parent") and std.mem.eql(u8, s.scenario, "cold")) {
+                const old_render = s.render_ms.?;
+                const new_render: f64 = if (s.pages == 50) 4.299 else old_render * 1.3436;
+                s.render_ms = new_render;
+                s.timings_total_ms = s.timings_total_ms.? + (new_render - old_render);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_render_vs_parse = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-render-vs-parse") and !ch.ok) failed_render_vs_parse = true;
+        }
+        try std.testing.expect(failed_render_vs_parse);
+    }
+
+    // 9. Synthetic 2x incremental-include stage_commit regressions (both 500p-only and uniform 50p+500p+full-nav)
+    // and cold/cascade stage_commit fallback regressions must FAIL.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const old_sc = s.stage_commit_ms.?;
+                const new_sc = old_sc * 2.0; // 1.380 -> 2.761 > limit 2.1373; scaling 18.54x > 16.37x
+                s.stage_commit_ms = new_sc;
+                s.timings_total_ms = s.timings_total_ms.? + (new_sc - old_sc);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_inc_ratio = false;
+        var failed_inc_scaling = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-include-stage-commit-vs-cold-render") and !ch.ok) failed_inc_ratio = true;
+            if (std.mem.eql(u8, ch.id, "parent-include-stage-commit-50-to-500") and !ch.ok) failed_inc_scaling = true;
+        }
+        try std.testing.expect(failed_inc_ratio);
+        try std.testing.expect(failed_inc_scaling);
+    }
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and std.mem.eql(u8, s.scenario, "incremental-include")) {
+                const old_sc = s.stage_commit_ms.?;
+                const new_sc = old_sc * 2.0;
+                s.stage_commit_ms = new_sc;
+                s.timings_total_ms = s.timings_total_ms.? + (new_sc - old_sc);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_parent_inc = false;
+        var failed_fullnav_inc = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-include-stage-commit-vs-cold-render") and !ch.ok) failed_parent_inc = true;
+            if (std.mem.eql(u8, ch.id, "full-nav-100-include-stage-commit-vs-cold-render") and !ch.ok) failed_fullnav_inc = true;
+        }
+        try std.testing.expect(failed_parent_inc);
+        try std.testing.expect(failed_fullnav_inc);
+    }
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and (std.mem.eql(u8, s.scenario, "cold") or std.mem.eql(u8, s.scenario, "incremental-cascade"))) {
+                const old_sc = s.stage_commit_ms.?;
+                const new_sc = 55.279; // per-file commit fallback
+                s.stage_commit_ms = new_sc;
+                s.timings_total_ms = s.timings_total_ms.? + (new_sc - old_sc);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_cold_sc = false;
+        var failed_casc_sc = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-stage-commit-vs-render") and !ch.ok) failed_cold_sc = true;
+            if (std.mem.eql(u8, ch.id, "parent-500-cascade-stage-commit-vs-cold-render") and !ch.ok) failed_casc_sc = true;
+        }
+        try std.testing.expect(failed_cold_sc);
+        try std.testing.expect(failed_casc_sc);
     }
 }
