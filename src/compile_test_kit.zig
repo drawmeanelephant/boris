@@ -256,3 +256,92 @@ pub fn expectPublicationClaimsShape(
         );
     }
 }
+
+pub const cold_html_phases = [_]timings.Phase{
+    .scan,        .parse,     .graph_validate,  .dependency_resolve,
+    .fingerprint, .render,    .heading_harvest, .search,
+    .link_audit,  .inventory, .stage_commit,    .checks,
+    .claims,      .touches,   .proof_pack,
+};
+
+pub const incremental_html_phases = [_]timings.Phase{
+    .scan,        .parse,             .graph_validate, .dependency_resolve,
+    .fingerprint, .dependency_expand, .render,         .heading_harvest,
+    .search,      .link_audit,        .inventory,      .stage_commit,
+    .checks,      .claims,            .touches,        .proof_pack,
+};
+
+pub const validate_html_phases = [_]timings.Phase{
+    .scan,            .parse,  .graph_validate, .dependency_resolve,
+    .heading_harvest, .render, .link_audit,
+};
+
+pub const validate_absent_phases = [_]timings.Phase{
+    .fingerprint,  .dependency_expand, .search, .inventory,
+    .stage_commit, .checks,            .claims, .touches,
+    .proof_pack,
+};
+
+pub fn htmlRenderSideNs(recorder: *const timings.Recorder) u64 {
+    return recorder.phaseNs(.fingerprint) +
+        recorder.phaseNs(.dependency_expand) +
+        recorder.phaseNs(.heading_harvest) +
+        recorder.phaseNs(.render) +
+        recorder.phaseNs(.search) +
+        recorder.phaseNs(.link_audit) +
+        recorder.phaseNs(.inventory) +
+        recorder.phaseNs(.stage_commit) +
+        recorder.phaseNs(.checks) +
+        recorder.phaseNs(.claims) +
+        recorder.phaseNs(.touches) +
+        recorder.phaseNs(.proof_pack);
+}
+
+pub fn htmlPostExpandNs(recorder: *const timings.Recorder) u64 {
+    return recorder.phaseNs(.heading_harvest) +
+        recorder.phaseNs(.render) +
+        recorder.phaseNs(.search) +
+        recorder.phaseNs(.link_audit) +
+        recorder.phaseNs(.inventory) +
+        recorder.phaseNs(.stage_commit) +
+        recorder.phaseNs(.checks) +
+        recorder.phaseNs(.claims) +
+        recorder.phaseNs(.touches) +
+        recorder.phaseNs(.proof_pack);
+}
+
+/// Load-invariant primary overlap assertion checked on every run: disjoint
+/// scoped phases on one monotonic clock cannot overlap, cannot leave timers
+/// active after a clean compile, and cannot sum above the measured span.
+pub fn expectPhaseSumScope(
+    recorder: *const timings.Recorder,
+    total_ns: u64,
+    expected_phases: []const timings.Phase,
+    absent_phases: []const timings.Phase,
+) !void {
+    try std.testing.expectEqual(@as(u64, 0), recorder.overlap_count);
+    try std.testing.expect(recorder.first_overlap == null);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(recorder.sumPhaseNs() <= total_ns);
+    for (expected_phases) |phase| {
+        try std.testing.expect(recorder.ever_started[@backingInt(phase)]);
+    }
+    for (absent_phases) |phase| {
+        try std.testing.expect(!recorder.ever_started[@backingInt(phase)]);
+        try std.testing.expectEqual(@as(u64, 0), recorder.phaseNs(phase));
+    }
+}
+
+/// Contention-robust pairwise scope assertion evaluated on per-phase minima
+/// across repeated runs: descheduling only inflates wall-clock durations, so
+/// minima estimate uncontended phase work while a deterministic overlap
+/// inflates every run and still fails.
+pub fn expectPhasePairwiseMinima(
+    min_graph_validate: u64,
+    min_dependency_resolve: u64,
+    min_render_side: u64,
+) !void {
+    try std.testing.expect(min_render_side > 0);
+    try std.testing.expect(min_graph_validate < min_render_side);
+    try std.testing.expect(min_dependency_resolve < min_render_side);
+}

@@ -45,8 +45,8 @@ const Io = std.Io;
 
 pub const content_marker = "{{content}}";
 pub const nav_marker = "{{nav}}";
-/// Prefix of the depth-bounded nav form; the argument follows one space and
-/// must be exactly `depth=<digits>` with a value ≥ 1.
+/// Prefix of the argument-bearing nav form; arguments follow one space and
+/// come from the closed set `depth=<digits>` (≥ 1) and `scope=section`.
 pub const nav_depth_prefix = "{{nav ";
 pub const breadcrumb_marker = "{{breadcrumb}}";
 pub const title_marker = "{{title}}";
@@ -89,10 +89,16 @@ pub const LayoutError = error{
     TooManyLayoutSegments,
     InvalidAssetUrl,
     TooManyAssetUrls,
-    /// A `{{nav …}}` token whose argument is not exactly `depth=N` with N ≥ 1.
+    /// A `{{nav …}}` token whose arguments are not valid `depth=N` (N ≥ 1)
+    /// and/or `scope=section` options.
     InvalidNavMarker,
     /// Layout bytes are not valid UTF-8 (validated at split / load boundary).
     InvalidUtf8,
+};
+
+pub const NavScope = enum {
+    site,
+    section,
 };
 
 pub const Slot = enum {
@@ -194,12 +200,12 @@ pub fn validateAssetUrlPath(path: []const u8) LayoutError!void {
     }
 }
 
-/// Parse the inner text of a `{{nav …}}` argument: exactly `depth=` followed
-/// by one or more ASCII digits forming a value ≥ 1. No internal whitespace.
-fn parseNavDepth(inner: []const u8) ?u32 {
+/// Parse a single `depth=N` nav argument: exactly `depth=` followed by one or
+/// more ASCII digits forming a value ≥ 1. No internal whitespace.
+fn parseNavDepth(part: []const u8) ?u32 {
     const prefix = "depth=";
-    if (!std.mem.startsWith(u8, inner, prefix)) return null;
-    const digits = inner[prefix.len..];
+    if (!std.mem.startsWith(u8, part, prefix)) return null;
+    const digits = part[prefix.len..];
     if (digits.len == 0) return null;
     for (digits) |c| {
         if (c < '0' or c > '9') return null;
@@ -207,6 +213,41 @@ fn parseNavDepth(inner: []const u8) ?u32 {
     const value = std.fmt.parseInt(u32, digits, 10) catch return null;
     if (value == 0) return null;
     return value;
+}
+
+const NavArgs = struct {
+    depth: ?u32 = null,
+    scope: NavScope = .site,
+};
+
+/// Parse the inner text of an argument-bearing `{{nav …}}` token: one or two
+/// single-space-separated arguments from `{depth=N (N ≥ 1), scope=section}`
+/// in either order. Duplicate, unknown, empty, or extra-whitespace inputs fail.
+fn parseNavArgs(inner: []const u8) ?NavArgs {
+    if (inner.len == 0) return null;
+    var parsed: NavArgs = .{};
+    var seen_depth = false;
+    var seen_scope = false;
+    var count: usize = 0;
+
+    var parts = std.mem.splitScalar(u8, inner, ' ');
+    while (parts.next()) |part| {
+        if (part.len == 0) return null;
+        count += 1;
+        if (std.mem.startsWith(u8, part, "depth=")) {
+            if (seen_depth) return null;
+            parsed.depth = parseNavDepth(part) orelse return null;
+            seen_depth = true;
+        } else if (std.mem.eql(u8, part, "scope=section")) {
+            if (seen_scope) return null;
+            parsed.scope = .section;
+            seen_scope = true;
+        } else {
+            return null;
+        }
+    }
+    if (count == 0) return null;
+    return parsed;
 }
 
 /// Immutable multi-slot closed plan of a layout template (e.g. `layouts/main.html`).
@@ -223,8 +264,11 @@ pub const Layout = struct {
     asset_path_count: usize = 0,
     has_nav: bool = false,
     /// Rendered-level cap for `{{nav depth=N}}` (level 1 = root Trunks).
-    /// `null` (plain `{{nav}}`) keeps the unbounded whole-forest render.
+    /// `null` (plain `{{nav}}`) keeps the unbounded render within the active scope.
     nav_depth: ?u32 = null,
+    /// Scope for `{{nav}}`: whole site forest (`.site`) or owning root Trunk
+    /// subtree (`.section`).
+    nav_scope: NavScope = .site,
     has_breadcrumb: bool = false,
     has_title: bool = false,
     has_toc: bool = false,
@@ -297,13 +341,14 @@ pub const Layout = struct {
                 layout.has_nav = true;
                 try layout.appendSlot(.nav);
             } else if (std.mem.startsWith(u8, token, nav_depth_prefix)) {
-                // `{{nav depth=N}}` — bounded forest; same once-per-layout slot.
+                // `{{nav ...}}` — bounded depth and/or section scope; same once-per-layout slot.
                 const inner = token[nav_depth_prefix.len .. token.len - 2];
-                const depth = parseNavDepth(inner) orelse return error.InvalidNavMarker;
+                const args = parseNavArgs(inner) orelse return error.InvalidNavMarker;
                 if (seen_nav) return error.DuplicateLayoutMarker;
                 seen_nav = true;
                 layout.has_nav = true;
-                layout.nav_depth = depth;
+                layout.nav_depth = args.depth;
+                layout.nav_scope = args.scope;
                 try layout.appendSlot(.nav);
             } else if (std.mem.eql(u8, token, breadcrumb_marker)) {
                 if (seen_breadcrumb) return error.DuplicateLayoutMarker;
@@ -958,26 +1003,51 @@ test "layout multi-slot nav breadcrumb title toc" {
     try std.testing.expectError(error.UnknownLayoutMarker, Layout.split("{{nope}}{{content}}"));
 }
 
-test "layout nav depth forms parse bounded and reject malformed arguments" {
-    // Bounded form: same slot, explicit cap.
+test "layout nav depth and scope forms parse bounded and reject malformed arguments" {
+    // Bounded depth form: same slot, explicit cap, site scope.
     const bounded = try Layout.split("<body>{{nav depth=3}}{{content}}</body>");
     try std.testing.expect(bounded.has_nav);
     try std.testing.expectEqual(@as(?u32, 3), bounded.nav_depth);
+    try std.testing.expectEqual(NavScope.site, bounded.nav_scope);
 
     const one = try Layout.split("{{nav depth=1}}{{content}}");
     try std.testing.expectEqual(@as(?u32, 1), one.nav_depth);
+    try std.testing.expectEqual(NavScope.site, one.nav_scope);
 
-    // Plain form stays unbounded.
+    // Section-scoped form: unbounded depth within owning root Trunk.
+    const section = try Layout.split("<body>{{nav scope=section}}{{content}}</body>");
+    try std.testing.expect(section.has_nav);
+    try std.testing.expectEqual(@as(?u32, null), section.nav_depth);
+    try std.testing.expectEqual(NavScope.section, section.nav_scope);
+
+    // Composable scope + depth in either argument order.
+    const scope_then_depth = try Layout.split("{{nav scope=section depth=2}}{{content}}");
+    try std.testing.expect(scope_then_depth.has_nav);
+    try std.testing.expectEqual(@as(?u32, 2), scope_then_depth.nav_depth);
+    try std.testing.expectEqual(NavScope.section, scope_then_depth.nav_scope);
+
+    const depth_then_scope = try Layout.split("{{nav depth=2 scope=section}}{{content}}");
+    try std.testing.expect(depth_then_scope.has_nav);
+    try std.testing.expectEqual(@as(?u32, 2), depth_then_scope.nav_depth);
+    try std.testing.expectEqual(NavScope.section, depth_then_scope.nav_scope);
+
+    // Plain form stays unbounded site-wide.
     const plain = try Layout.split("{{nav}}{{content}}");
     try std.testing.expect(plain.has_nav);
     try std.testing.expectEqual(@as(?u32, null), plain.nav_depth);
+    try std.testing.expectEqual(NavScope.site, plain.nav_scope);
 
     // Any two nav-form tokens are still the duplicate-slot error.
     try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav}}{{nav}}{{content}}"));
     try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav}}{{nav depth=2}}{{content}}"));
     try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav depth=2}}{{nav depth=3}}{{content}}"));
+    try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav}}{{nav scope=section}}{{content}}"));
+    try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav scope=section}}{{nav}}{{content}}"));
+    try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav scope=section}}{{nav scope=section}}{{content}}"));
+    try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav scope=section}}{{nav depth=2}}{{content}}"));
+    try std.testing.expectError(error.DuplicateLayoutMarker, Layout.split("{{nav scope=section depth=2}}{{nav depth=2 scope=section}}{{content}}"));
 
-    // Malformed arguments fail loud at load (never silently unbounded).
+    // Malformed, duplicate, unknown, or whitespace-padded arguments fail loud at load.
     try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=0}}{{content}}"));
     try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=x}}{{content}}"));
     try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth}}{{content}}"));
@@ -987,6 +1057,18 @@ test "layout nav depth forms parse bounded and reject malformed arguments" {
     try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav levels=2}}{{content}}"));
     try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav }}{{content}}"));
     try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=99999999999}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope=site}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope=}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope=trunk}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope=section scope=section}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=2 depth=3}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=2 scope=section extra}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=2  scope=section}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav  scope=section}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope=section }}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav depth=0 scope=section}}{{content}}"));
+    try std.testing.expectError(error.InvalidNavMarker, Layout.split("{{nav scope=section\tdepth=2}}{{content}}"));
     // A token that merely starts with "nav" but is not the helper is unknown.
     try std.testing.expectError(error.UnknownLayoutMarker, Layout.split("{{navish}}{{content}}"));
 }
