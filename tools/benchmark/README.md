@@ -179,15 +179,18 @@ avoiding scarce hosted macOS runners.
 
 Machine-absolute wall-clock thresholds flake on shared CI runners because VM CPU
 models, noisy neighbors, and filesystem latency vary across runs and hosts. The
-checked-in baseline ([`baselines/ci-gate-v1.json`](baselines/ci-gate-v1.json))
-therefore avoids host-specific absolute wall-time assertions and gates four
-orthogonal, host-speed-independent layers on a `ReleaseFast` build (`--jobs 1`,
-`--runs 10`, `--warmup 2`):
+checked-in baseline ([`baselines/ci-gate-v2.json`](baselines/ci-gate-v2.json),
+schema version 2) therefore avoids host-specific absolute wall-time assertions
+and gates four orthogonal, host-speed-independent layers on a `ReleaseFast`
+build (`--jobs 1`, `--runs 10`, `--warmup 2`):
 
-1. **Report preconditions & corpus identity:** verifies `schema_version == 2`,
-   `corpus_version == 2`, `optimization == "ReleaseFast"`, matching `jobs`,
-   minimum `runs`/`warmup`, and exact SHA-256 digests for every pinned corpus
-   (`parent:50`, `parent:500`, `full-nav:100`).
+1. **Report preconditions, toolchain series, & corpus identity:** verifies
+   `schema_version == 2`, `corpus_version == 2`, `optimization == "ReleaseFast"`,
+   matching `jobs`, minimum `runs`/`warmup`, matching Zig `major.minor` series
+   (`0.17.x`, allowing patch drift between CI `0.17.0` and local developer hosts
+   `0.17.1` while recording both versions in `gate-result.json` and failing
+   closed on minor/major upgrades), and exact SHA-256 digests for every pinned
+   corpus (`parent:50`, `parent:500`, `full-nav:100`).
 2. **Required `--timings` phase presence:** verifies all 14 cold phases and all
    15 incremental phases (including `dependency_expand`) are present across all
    measured samples in every scenario (`cold`, `incremental-leaf`,
@@ -201,20 +204,61 @@ orthogonal, host-speed-independent layers on a `ReleaseFast` build (`--jobs 1`,
    `rendered_html_bytes` (so optimizations stay green and can tighten the
    baseline, while any +1 regression fails immediately), and a 5% margin on
    `hash_bytes` to accommodate `--out` directory path-length differences.
-4. **Within-run dimensionless phase ratios and 10× scaling ratios:** uses
-   repeated-run minima (`statistic: "min"`, `n >= 10` after `>= 2` warmups) to
-   filter one-sided positive OS scheduling spikes while tracking each phase's
-   physical lower bound:
-   - `phase_ratio_checks`: compares each substantive phase against
-     `cold.render_ms` within the same run (plus `cold.render_ms / cold.parse_ms`
-     to catch `render` regressing, and `incremental-leaf.timings_total_ms /
-     cold.timings_total_ms`) using `limit = baseline * max_multiplier +
-     additive_floor`. The additive floor absorbs sub-millisecond noise and
-     Linux-vs-macOS filesystem ratio shifts while decisively failing phase-level
-     or algorithmic regressions.
-   - `scaling_checks`: compares `parent:500` against `parent:50` (10× page
-     count) on phases with `>= 0.5 ms` at 50 pages so an $O(N^2)$ regression
-     (~100×) fails loudly even if every phase slows down together.
+4. **Paired within-run phase ratios and cross-corpus 10× scaling ratios:** both
+   are computed directly from raw non-warmup `report.samples` (excluding warmup
+   samples and failing closed on duplicate or missing iterations), with the
+   pairing strategy declared explicitly on every check:
+   - `phase_ratio_checks` (`pairing: "per_iteration"`, `statistic: "median"`):
+     computes `numerator_k / denominator_k` **first** for each matching
+     non-warmup iteration `k` within the same `(profile, pages)` corpus, then
+     takes the median across `n >= 10` paired ratios. Same-scenario checks
+     compare two phases from the exact same `boris` process invocation;
+     cross-scenario checks (e.g., `incremental-leaf` vs `cold`) pair back-to-back
+     builds from the same loop iteration `k`. Using the median of paired ratios
+     cancels per-iteration host jitter while resisting isolated spikes in either
+     numerator or denominator.
+   - `scaling_checks` (`pairing: "unpaired_summary"`, `statistic: "median"`):
+     computes `median(500p) / median(50p)` across `n >= 10` non-warmup samples
+     for phases with `>= 0.5 ms` at 50 pages. Because `parent:50` and
+     `parent:500` run sequentially rather than interleaved, pairing arbitrary
+     iteration ordinals across corpora does not cancel transient spikes (and
+     distorts min/max when unrelated spikes collide); an explicit
+     `unpaired_summary` median ratio cancels host speed while staying immune to
+     isolated spikes in either corpus.
+
+#### Margin calibration and regression sensitivity
+
+Multipliers and additive floors in [`baselines/ci-gate-v2.json`](baselines/ci-gate-v2.json)
+are calibrated to measured `ubuntu-latest` dispersion (CI run `48202780360`,
+`n = 10` non-warmup iterations, paired IQR 0.3%–2.7% on substantive phases and
+~7% on 80 µs `leaf dependency_expand`) combined with local integrated-tree runs:
+
+- **Substantive phase ratios (`baseline >= 0.05`):** `1.40×–1.55×` multiplier
+  plus `0.015–0.05` floor (`0.25` on `render / parse`). Catches ~1.5×–1.8× phase
+  regressions on `ubuntu-latest` while providing >25× IQR headroom.
+- **Leaf total vs cold total (`parent-500-leaf-total-vs-cold-total`):** `1.35×`
+  plus `0.05` (`limit = 1.0294`, vs `0.7255` Ubuntu / `0.5710` macOS). Catches a
+  2× leaf-total regression on both platforms and fails if a single-leaf
+  incremental rebuild becomes slower than a cold build.
+- **Post-optimization `graph_validate` (`parent-500-cold-graph-validate-vs-render`):**
+  tightened to integrated `main` after #1225/#1226/#1229 (`limit = 0.0150`),
+  decisively failing restoration of pre-optimization `a9096ecd` behavior
+  (`0.0173` on macOS, `0.0298` on `ubuntu-latest`).
+- **Sub-millisecond phases (quantified noise floors):**
+  - `parent-500-leaf-render-vs-cold-render` (~0.37 ms on Ubuntu, median ratio
+    `0.0097`): `limit = 0.0250` (catches >2.6× slowdowns or accidental
+    multi-page leaf re-renders; tighter floors risk flaking on ~0.5 ms FS jitter).
+  - `parent-500-leaf-dependency-expand-vs-cold-render` (~0.081 ms on Ubuntu,
+    median ratio `0.0021`): `limit = 0.0092` (catches >4.4× slowdowns or
+    accidental cascade; a 0.25 ms OS timer jitter alone adds +0.0065 to the
+    ratio against a 38.5 ms `cold.render_ms` denominator, preventing tighter
+    thresholds without flaking).
+- **10× scaling checks (`parent:50 -> parent:500`):** the 15 linear checks use
+  `1.6×` plus `2.0` (`limits = 12.5×–22.3×`), catching 30× / superlinear
+  regressions across all 15 checks. `parent-include-dependency-expand-50-to-500`
+  remains at `96.8×` (`limit = 150.2×`) because shared-include dirty-set
+  expansion is still $O(N^2)$ pending #1207 and is expected to tighten ~10× via
+  `--only-tighten` once #1207 lands.
 
 ### Scenario coverage and `watch-edit` exclusion
 
@@ -244,7 +288,7 @@ compile, run offline against a retained report or pass an override factor:
 ```bash
 ./tools/benchmark/zig-out/bin/boris-benchmark check \
   --report .zig-cache/benchmark-gate/report.json \
-  --baseline tools/benchmark/baselines/ci-gate-v1.json \
+  --baseline tools/benchmark/baselines/ci-gate-v2.json \
   --ratio-factor 0.0001
 
 BORIS_BENCHMARK_SCALING_FACTOR=0.0001 bash scripts/gate-benchmark.sh
@@ -253,14 +297,16 @@ BORIS_BENCHMARK_SCALING_FACTOR=0.0001 bash scripts/gate-benchmark.sh
 ### Baseline schema and update procedure
 
 Checked-in baselines live under `tools/benchmark/baselines/` (format
-`boris-benchmark-baseline`, `schema_version: 1`) and carry mandatory
-`provenance`, `host_assumptions`, `corpora`, `required_phases`, `counter_checks`,
-`phase_ratio_checks`, and `scaling_checks`. Unknown keys, malformed timestamps
-or digests, non-`ReleaseFast` metadata, unit-to-metric mismatches, nonzero
-tolerances on `exact` checks, or invalid ratio multipliers fail closed before
-the benchmark runs.
+`boris-benchmark-baseline`, `schema_version: 2`) and carry mandatory
+`provenance`, `host_assumptions` (including `zig_version_policy`), `corpora`,
+`required_phases`, `counter_checks`, `phase_ratio_checks` (`pairing:
+"per_iteration"`), and `scaling_checks` (`pairing: "unpaired_summary"` or
+`"per_iteration"`). Unknown keys, retired `schema_version: 1` baselines,
+malformed timestamps, Zig versions, or digests, non-`ReleaseFast` metadata,
+invalid pairing modes, unit-to-metric mismatches, nonzero tolerances on `exact`
+checks, or invalid ratio multipliers fail closed before the benchmark runs.
 
-To refresh [`baselines/ci-gate-v1.json`](baselines/ci-gate-v1.json) after a
+To refresh [`baselines/ci-gate-v2.json`](baselines/ci-gate-v2.json) after a
 verified optimization or intentional corpus/host change (maintainer action):
 
 1. Run the gate on a **clean** `ReleaseFast` checkout so `report.json` carries
@@ -270,26 +316,42 @@ verified optimization or intentional corpus/host change (maintainer action):
    ```
 2. Apply an auditable refresh using `update-baseline` (refuses dirty checkouts
    unless `--allow-dirty` is passed, refuses `INCOMPLETE` directories, requires
-   a non-empty `--reason`, and prints every `old -> new` metric delta):
+   a non-empty `--reason`, **refuses to loosen any check by default**, and
+   prints every `old -> new` metric delta):
    ```bash
    # Tighten improved metrics after an optimization PR (never loosens unchanged ones):
    ./tools/benchmark/zig-out/bin/boris-benchmark update-baseline \
      --report .zig-cache/benchmark-gate/report.json \
-     --baseline tools/benchmark/baselines/ci-gate-v1.json \
+     --baseline tools/benchmark/baselines/ci-gate-v2.json \
      --only-tighten \
      --reason "Tighten dependency_expand after #1207"
 
-   # Merge a verified measurement from another host class (retains slower host value):
+   # Consciously merge a verified measurement from another host class (retains slower host value):
    ./tools/benchmark/zig-out/bin/boris-benchmark update-baseline \
      --report .zig-cache/benchmark-gate/report.json \
-     --baseline tools/benchmark/baselines/ci-gate-v1.json \
+     --baseline tools/benchmark/baselines/ci-gate-v2.json \
      --keep-slower \
      --reason "Merge ubuntu-latest runner observations into cross-host baseline"
+
+   # Deliberately re-anchor after an intentional corpus/feature change (explicit loosening opt-in):
+   ./tools/benchmark/zig-out/bin/boris-benchmark update-baseline \
+     --report .zig-cache/benchmark-gate/report.json \
+     --baseline tools/benchmark/baselines/ci-gate-v2.json \
+     --allow-loosen \
+     --reason "Re-anchor baseline after intentional corpus v2 update"
    ```
 3. Re-run `zig build --build-file tools/benchmark/build.zig test` and
    `bash scripts/gate-benchmark.sh`, review the `git diff` of
-   `tools/benchmark/baselines/ci-gate-v1.json`, and commit the updated baseline.
+   `tools/benchmark/baselines/ci-gate-v2.json`, and commit the updated baseline.
    Never loosen a baseline to mask an unexplained regression.
+
+**Bootstrap note:** because a baseline change must be committed before CI runs
+against it, tightening passes after optimization PRs (such as #1225/#1226/#1229,
+and a follow-up tightening pass once #1206/#1207/#1211 land) seed from clean
+local integrated-tree measurements plus retained `ubuntu-latest` CI artifacts;
+the subsequent `benchmark-gate` CI run validates those bounds on `ubuntu-latest`
+and produces fresh runner artifacts if a further `--only-tighten` or
+`--keep-slower` calibration is warranted.
 
 ## Validate the tool
 
@@ -302,10 +364,13 @@ bash scripts/gate-benchmark.sh
 
 The focused tests check corpus reproduction, profile separation, unreferenced
 leaf topology, `--timings` scenario count/attribution enforcement, watch failure
-detection, baseline parsing/validation (malformed provenance, host assumptions,
-units, and tolerances), gate pass/fail comparison logic, `INCOMPLETE` marker
-refusal, and `update-baseline` policies (`--keep-slower`, `--only-tighten`,
-clean-tree guard). The gate script exercises the full ReleaseFast CI check
+detection, baseline parsing/validation (malformed provenance, retired schema v1,
+Zig version series, host assumptions, pairing modes, units, and tolerances),
+per-iteration paired ratio calculation when numerator and denominator minima
+occur on different iterations, gate pass/fail comparison logic, realistic
+regression detection against the checked-in baseline, `INCOMPLETE` marker
+refusal, and `update-baseline` policies (tighten-only default requiring explicit
+`--allow-loosen` / `--keep-slower` opt-in, `--only-tighten`, clean-tree guard). The gate script exercises the full ReleaseFast CI check
 end-to-end; the final command exercises real compiler processes and the loopback
 watch server.
 

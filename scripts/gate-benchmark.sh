@@ -17,7 +17,7 @@
 #
 # Environment overrides:
 #   BORIS_BENCHMARK_OUT            relative output dir (default .zig-cache/benchmark-gate)
-#   BORIS_BENCHMARK_BASELINE       baseline JSON (default tools/benchmark/baselines/ci-gate-v1.json)
+#   BORIS_BENCHMARK_BASELINE       baseline JSON (default tools/benchmark/baselines/ci-gate-v2.json)
 #   BORIS_BENCHMARK_CORPUS         corpus spec (default parent:50,parent:500,full-nav:100)
 #   BORIS_BENCHMARK_RUNS           measured runs >= 10 (default 10)
 #   BORIS_BENCHMARK_WARMUP         warmup runs >= 1 (default 2)
@@ -34,7 +34,7 @@ GATE_EVENT="benchmark-gate"
 
 DEFAULT_OUT=".zig-cache/benchmark-gate"
 BENCH_OUT="${BORIS_BENCHMARK_OUT:-$DEFAULT_OUT}"
-BASELINE="${BORIS_BENCHMARK_BASELINE:-tools/benchmark/baselines/ci-gate-v1.json}"
+BASELINE="${BORIS_BENCHMARK_BASELINE:-tools/benchmark/baselines/ci-gate-v2.json}"
 CORPUS="${BORIS_BENCHMARK_CORPUS:-parent:50,parent:500,full-nav:100}"
 RUNS="${BORIS_BENCHMARK_RUNS:-10}"
 WARMUP="${BORIS_BENCHMARK_WARMUP:-2}"

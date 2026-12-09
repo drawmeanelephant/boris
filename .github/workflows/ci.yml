@@ -328,8 +328,8 @@ jobs:
 
   # Bounded Linux-only ReleaseFast performance regression gate (#1218). Keeps
   # scarce hosted macOS runners free while gating deterministic counters,
-  # required --timings phases, within-run phase ratios, and 10x corpus scaling
-  # against tools/benchmark/baselines/ci-gate-v1.json. Always uploads
+  # required --timings phases, paired within-run phase ratios, and 10x corpus
+  # scaling against tools/benchmark/baselines/ci-gate-v2.json. Always uploads
   # report.json, environment.json, gate-result.json, and raw phase/stderr logs
   # so any failure is debuggable without rerunning.
   benchmark-gate:

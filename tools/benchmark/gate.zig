@@ -3,11 +3,11 @@
 const std = @import("std");
 
 pub const baseline_format = "boris-benchmark-baseline";
-pub const baseline_schema_version: u32 = 1;
+pub const baseline_schema_version: u32 = 2;
 pub const supported_corpus_version: u32 = 2;
 pub const supported_report_schema_version: u32 = 2;
 pub const gate_result_format = "boris-benchmark-gate-result";
-pub const gate_result_schema_version: u32 = 1;
+pub const gate_result_schema_version: u32 = 2;
 
 pub const HostInfo = struct {
     os: []const u8,
@@ -37,6 +37,7 @@ pub const HostAssumptions = struct {
     jobs: usize,
     min_runs: usize,
     min_warmup: usize,
+    zig_version_policy: []const u8,
     watch_excluded_reason: []const u8,
     wall_time_policy: []const u8,
 };
@@ -72,6 +73,7 @@ pub const PhaseRatioCheck = struct {
     numerator_metric: []const u8,
     denominator_scenario: []const u8,
     denominator_metric: []const u8,
+    pairing: []const u8,
     statistic: []const u8,
     unit: []const u8,
     baseline: f64,
@@ -86,6 +88,7 @@ pub const ScalingCheck = struct {
     large_pages: usize,
     scenario: []const u8,
     metric: []const u8,
+    pairing: []const u8,
     statistic: []const u8,
     unit: []const u8,
     baseline: f64,
@@ -124,6 +127,31 @@ pub const ReportCorpus = struct {
     sha256: []const u8,
 };
 
+pub const ReportSample = struct {
+    profile: []const u8,
+    pages: usize,
+    iteration: usize,
+    warmup: bool,
+    scenario: []const u8,
+    wall_ms: f64,
+    timings_total_ms: ?f64 = null,
+    scan_ms: ?f64 = null,
+    parse_ms: ?f64 = null,
+    graph_validate_ms: ?f64 = null,
+    dependency_resolve_ms: ?f64 = null,
+    fingerprint_ms: ?f64 = null,
+    dependency_expand_ms: ?f64 = null,
+    render_ms: ?f64 = null,
+    heading_harvest_ms: ?f64 = null,
+    search_ms: ?f64 = null,
+    link_audit_ms: ?f64 = null,
+    inventory_ms: ?f64 = null,
+    checks_ms: ?f64 = null,
+    claims_ms: ?f64 = null,
+    touches_ms: ?f64 = null,
+    proof_pack_ms: ?f64 = null,
+};
+
 pub const ReportSummary = struct {
     profile: []const u8,
     pages: usize,
@@ -144,6 +172,7 @@ pub const Report = struct {
     corpora: []const ReportCorpus,
     runs: usize,
     warmup: usize,
+    samples: []const ReportSample,
     summaries: []const ReportSummary,
 };
 
@@ -157,6 +186,7 @@ pub const UpdateOptions = struct {
     host_assumptions_runner: ?[]const u8 = null,
     keep_slower: bool = false,
     only_tighten: bool = false,
+    allow_loosen: bool = false,
     allow_dirty: bool = false,
 };
 
@@ -177,7 +207,9 @@ pub const GateVerdict = struct {
     ok: bool,
     baseline_name: []const u8,
     baseline_commit: []const u8,
+    baseline_zig_version: []const u8,
     report_commit: []const u8,
+    report_zig_version: []const u8,
     report_boris_version: []const u8,
     report_binary_sha256: []const u8,
     report_optimization: []const u8,
@@ -286,7 +318,7 @@ pub fn validateBaseline(b: Baseline) !void {
     if (!isHexToken(p.commit, 7, 64, false)) return error.InvalidProvenance;
     if (isBlank(p.boris_version)) return error.InvalidProvenance;
     if (!isHexToken(p.binary_sha256, 64, 64, true)) return error.InvalidProvenance;
-    if (isBlank(p.zig_version)) return error.InvalidProvenance;
+    if (zigMajorMinor(p.zig_version) == null) return error.InvalidProvenance;
     if (!std.mem.eql(u8, p.optimization, "ReleaseFast")) return error.InvalidProvenance;
     if (p.jobs < 1 or p.jobs > 64) return error.InvalidProvenance;
     if (p.runs < 10 or p.runs > 1000) return error.InvalidProvenance;
@@ -305,6 +337,7 @@ pub fn validateBaseline(b: Baseline) !void {
     if (ha.jobs < 1 or ha.jobs > 64 or ha.jobs != p.jobs) return error.InvalidHostAssumptions;
     if (ha.min_runs < 10 or ha.min_runs > 1000 or p.runs < ha.min_runs) return error.InvalidHostAssumptions;
     if (ha.min_warmup < 1 or ha.min_warmup > 100 or p.warmup < ha.min_warmup) return error.InvalidHostAssumptions;
+    if (isBlank(ha.zig_version_policy)) return error.InvalidHostAssumptions;
     if (isBlank(ha.watch_excluded_reason)) return error.InvalidHostAssumptions;
     if (isBlank(ha.wall_time_policy)) return error.InvalidHostAssumptions;
 
@@ -368,6 +401,7 @@ pub fn validateBaseline(b: Baseline) !void {
         if (!inList(&known_cli_scenarios, rc.denominator_scenario)) return error.InvalidScenario;
         if (!inList(&known_timing_metrics, rc.numerator_metric)) return error.InvalidMetric;
         if (!inList(&known_timing_metrics, rc.denominator_metric)) return error.InvalidMetric;
+        if (!std.mem.eql(u8, rc.pairing, "per_iteration")) return error.InvalidPairing;
         if (!isValidStatistic(rc.statistic)) return error.InvalidStatistic;
         if (!std.mem.eql(u8, rc.unit, "ratio")) return error.InvalidUnit;
         if (!isValidRatioTolerance(rc.baseline, rc.max_multiplier, rc.additive_floor)) return error.InvalidTolerance;
@@ -386,6 +420,9 @@ pub fn validateBaseline(b: Baseline) !void {
         if (!hasCorpus(b.corpora, sc.profile, sc.large_pages)) return error.UnknownBaselineCorpusRef;
         if (!inList(&known_cli_scenarios, sc.scenario)) return error.InvalidScenario;
         if (!inList(&known_timing_metrics, sc.metric)) return error.InvalidMetric;
+        if (!std.mem.eql(u8, sc.pairing, "unpaired_summary") and !std.mem.eql(u8, sc.pairing, "per_iteration")) {
+            return error.InvalidPairing;
+        }
         if (!isValidStatistic(sc.statistic)) return error.InvalidStatistic;
         if (!std.mem.eql(u8, sc.unit, "ratio")) return error.InvalidUnit;
         if (!isValidRatioTolerance(sc.baseline, sc.max_multiplier, sc.additive_floor)) return error.InvalidTolerance;
@@ -482,6 +519,18 @@ pub fn evaluateGate(
         @floatFromInt(baseline.host_assumptions.min_warmup),
         try std.fmt.allocPrint(a, "warmup={d} (minimum {d})", .{ report.warmup, baseline.host_assumptions.min_warmup }),
     );
+    {
+        const base_mm = zigMajorMinor(baseline.provenance.zig_version) orelse "";
+        const rep_mm = zigMajorMinor(report.environment.zig);
+        const zig_ok = rep_mm != null and std.mem.eql(u8, rep_mm.?, base_mm);
+        const zig_detail = if (!zig_ok)
+            try std.fmt.allocPrint(a, "zig={s} (incompatible with baseline minor series {s}.x, baseline={s})", .{ report.environment.zig, base_mm, baseline.provenance.zig_version })
+        else if (std.mem.eql(u8, report.environment.zig, baseline.provenance.zig_version))
+            try std.fmt.allocPrint(a, "zig={s} matches baseline {s}", .{ report.environment.zig, baseline.provenance.zig_version })
+        else
+            try std.fmt.allocPrint(a, "zig={s} matches baseline minor series {s}.x (baseline={s}; patch drift allowed per zig_version_policy)", .{ report.environment.zig, base_mm, baseline.provenance.zig_version });
+        try recordBoolCheck(a, &checks, &failures, "precondition", "zig-minor-series", zig_ok, "version", null, null, zig_detail);
+    }
 
     // 2. Corpus digest verification.
     for (baseline.corpora) |expected| {
@@ -591,36 +640,27 @@ pub fn evaluateGate(
         }
     }
 
-    // 5. Within-run dimensionless phase ratios.
+    // 5. Within-run paired dimensionless phase ratios (computed per iteration first).
     for (baseline.phase_ratio_checks) |rc| {
-        const num_s = findSummary(report.summaries, rc.profile, rc.pages, rc.numerator_scenario, rc.numerator_metric);
-        const den_s = findSummary(report.summaries, rc.profile, rc.pages, rc.denominator_scenario, rc.denominator_metric);
-        if (num_s == null or den_s == null or num_s.?.n < report.runs or den_s.?.n < report.runs) {
-            const detail = try std.fmt.allocPrint(
+        const stats = computePhaseRatio(a, report.samples, report.runs, rc) catch |err| {
+            const detail = try formatRatioComputeError(
                 a,
-                "missing summary for {s}.{s} / {s}.{s} ({s}:{d})",
-                .{ rc.numerator_scenario, rc.numerator_metric, rc.denominator_scenario, rc.denominator_metric, rc.profile, rc.pages },
+                err,
+                "{s}.{s} / {s}.{s} ({s}:{d}, pairing={s})",
+                .{ rc.numerator_scenario, rc.numerator_metric, rc.denominator_scenario, rc.denominator_metric, rc.profile, rc.pages, rc.pairing },
             );
             try checks.append(a, .{ .kind = "phase_ratio", .id = rc.id, .ok = false, .unit = rc.unit, .baseline = rc.baseline, .detail = detail });
             try failures.append(a, try std.fmt.allocPrint(a, "[phase_ratio] {s}: {s}", .{ rc.id, detail }));
             continue;
-        }
-        const num = summaryStat(num_s.?, rc.statistic);
-        const den = summaryStat(den_s.?, rc.statistic);
-        if (den <= 0.0) {
-            const detail = try std.fmt.allocPrint(a, "denominator {s}.{s} ({s}) is <= 0 ({d:.6})", .{ rc.denominator_scenario, rc.denominator_metric, rc.statistic, den });
-            try checks.append(a, .{ .kind = "phase_ratio", .id = rc.id, .ok = false, .unit = rc.unit, .baseline = rc.baseline, .detail = detail });
-            try failures.append(a, try std.fmt.allocPrint(a, "[phase_ratio] {s}: {s}", .{ rc.id, detail }));
-            continue;
-        }
-        const measured = num / den;
+        };
+        const measured = stats.value;
         const limit = ratioLimit(rc.baseline, rc.max_multiplier, rc.additive_floor, opts.ratio_factor_override);
         const ok = measured <= limit;
         const cmp = if (ok) "<=" else ">";
         const detail = try std.fmt.allocPrint(
             a,
-            "ratio={d:.4} ({d:.3}ms / {d:.3}ms, {s}) {s} limit={d:.4} (baseline={d:.4}, mult={d:.2}x, floor={d:.4})",
-            .{ measured, num, den, rc.statistic, cmp, limit, rc.baseline, rc.max_multiplier, rc.additive_floor },
+            "paired({s}, n={d}) {s}={d:.4} [min={d:.4}..max={d:.4}] {s} limit={d:.4} (baseline={d:.4}, mult={d:.2}x, floor={d:.4})",
+            .{ rc.pairing, stats.n, rc.statistic, measured, stats.min, stats.max, cmp, limit, rc.baseline, rc.max_multiplier, rc.additive_floor },
         );
         try checks.append(a, .{
             .kind = "phase_ratio",
@@ -635,37 +675,35 @@ pub fn evaluateGate(
         if (!ok) try failures.append(a, try std.fmt.allocPrint(a, "[phase_ratio] {s}: {s}", .{ rc.id, detail }));
     }
 
-    // 6. Within-run multi-size scaling ratios.
+    // 6. Multi-size corpus scaling ratios (pairing declared explicitly per check).
     for (baseline.scaling_checks) |sc| {
-        const small_s = findSummary(report.summaries, sc.profile, sc.small_pages, sc.scenario, sc.metric);
-        const large_s = findSummary(report.summaries, sc.profile, sc.large_pages, sc.scenario, sc.metric);
-        if (small_s == null or large_s == null or small_s.?.n < report.runs or large_s.?.n < report.runs) {
-            const detail = try std.fmt.allocPrint(
+        const stats = computeScalingRatio(a, report.samples, report.runs, sc) catch |err| {
+            const detail = try formatRatioComputeError(
                 a,
-                "missing summary for {s} {s} ({s}:{d} -> {d})",
-                .{ sc.scenario, sc.metric, sc.profile, sc.small_pages, sc.large_pages },
+                err,
+                "{s} {s} ({s}:{d} -> {d}, pairing={s})",
+                .{ sc.scenario, sc.metric, sc.profile, sc.small_pages, sc.large_pages, sc.pairing },
             );
             try checks.append(a, .{ .kind = "scaling", .id = sc.id, .ok = false, .unit = sc.unit, .baseline = sc.baseline, .detail = detail });
             try failures.append(a, try std.fmt.allocPrint(a, "[scaling] {s}: {s}", .{ sc.id, detail }));
             continue;
-        }
-        const small_val = summaryStat(small_s.?, sc.statistic);
-        const large_val = summaryStat(large_s.?, sc.statistic);
-        if (small_val <= 0.0) {
-            const detail = try std.fmt.allocPrint(a, "small-corpus denominator ({d}p) is <= 0 ({d:.6})", .{ sc.small_pages, small_val });
-            try checks.append(a, .{ .kind = "scaling", .id = sc.id, .ok = false, .unit = sc.unit, .baseline = sc.baseline, .detail = detail });
-            try failures.append(a, try std.fmt.allocPrint(a, "[scaling] {s}: {s}", .{ sc.id, detail }));
-            continue;
-        }
-        const measured = large_val / small_val;
+        };
+        const measured = stats.value;
         const limit = ratioLimit(sc.baseline, sc.max_multiplier, sc.additive_floor, opts.scaling_factor_override);
         const ok = measured <= limit;
         const cmp = if (ok) "<=" else ">";
-        const detail = try std.fmt.allocPrint(
-            a,
-            "scale={d:.2}x ({d:.3}ms @ {d}p / {d:.3}ms @ {d}p, {s}) {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x)",
-            .{ measured, large_val, sc.large_pages, small_val, sc.small_pages, sc.statistic, cmp, limit, sc.baseline, sc.max_multiplier, sc.additive_floor },
-        );
+        const detail = if (std.mem.eql(u8, sc.pairing, "unpaired_summary"))
+            try std.fmt.allocPrint(
+                a,
+                "unpaired_summary(n={d}/{d}) {s}={d:.2}x ({d:.3}ms @ {d}p / {d:.3}ms @ {d}p) {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x)",
+                .{ stats.n, stats.den_n, sc.statistic, measured, stats.large_stat, sc.large_pages, stats.small_stat, sc.small_pages, cmp, limit, sc.baseline, sc.max_multiplier, sc.additive_floor },
+            )
+        else
+            try std.fmt.allocPrint(
+                a,
+                "paired({s}, n={d}) {s}={d:.2}x [min={d:.2}x..max={d:.2}x] {s} limit={d:.2}x (baseline={d:.2}x, mult={d:.2}x, floor={d:.2}x)",
+                .{ sc.pairing, stats.n, sc.statistic, measured, stats.min, stats.max, cmp, limit, sc.baseline, sc.max_multiplier, sc.additive_floor },
+            );
         try checks.append(a, .{
             .kind = "scaling",
             .id = sc.id,
@@ -688,7 +726,9 @@ pub fn evaluateGate(
         .ok = failures.items.len == 0,
         .baseline_name = baseline.name,
         .baseline_commit = baseline.provenance.commit,
+        .baseline_zig_version = baseline.provenance.zig_version,
         .report_commit = report.environment.commit,
+        .report_zig_version = report.environment.zig,
         .report_boris_version = report.boris_version,
         .report_binary_sha256 = report.binary_sha256,
         .report_optimization = report.environment.optimization,
@@ -706,10 +746,12 @@ pub fn evaluateGate(
 
 pub fn formatVerdict(a: std.mem.Allocator, v: GateVerdict) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    try appendFmt(a, &buf, "benchmark-gate: baseline={s} (commit={s}) vs report (commit={s}, mode={s}, runs={d}, warmup={d})\n", .{
+    try appendFmt(a, &buf, "benchmark-gate: baseline={s} (commit={s}, zig={s}) vs report (commit={s}, zig={s}, mode={s}, runs={d}, warmup={d})\n", .{
         v.baseline_name,
         shortToken(v.baseline_commit, 12),
+        v.baseline_zig_version,
         shortToken(v.report_commit, 12),
+        v.report_zig_version,
         v.report_optimization,
         v.report_runs,
         v.report_warmup,
@@ -743,7 +785,10 @@ pub fn updateBaselineFromReport(
 ) !UpdateResult {
     try validateBaseline(existing);
     if (isBlank(opts.reason)) return error.MissingUpdateReason;
-    if (opts.keep_slower and opts.only_tighten) return error.ConflictingUpdateModes;
+    const mode_count: u8 = @as(u8, @intFromBool(opts.keep_slower)) +
+        @as(u8, @intFromBool(opts.only_tighten)) +
+        @as(u8, @intFromBool(opts.allow_loosen));
+    if (mode_count > 1) return error.ConflictingUpdateModes;
     if (report.schema_version != supported_report_schema_version) return error.UnsupportedReportSchema;
     if (report.corpus_version != supported_corpus_version) return error.UnsupportedCorpusVersion;
     if (!std.mem.eql(u8, report.environment.optimization, "ReleaseFast")) return error.NonReleaseFastReport;
@@ -751,6 +796,7 @@ pub fn updateBaselineFromReport(
     if (report.runs < existing.host_assumptions.min_runs or report.warmup < existing.host_assumptions.min_warmup) {
         return error.UnderSampledReport;
     }
+    if (zigMajorMinor(report.environment.zig) == null) return error.InvalidReportZigVersion;
     if (!opts.allow_dirty and !isBlank(report.environment.git_status)) {
         return error.DirtyCheckoutReport;
     }
@@ -776,10 +822,11 @@ pub fn updateBaselineFromReport(
         }
     }
 
-    // Update measured_hosts list.
+    // Update measured_hosts list (normalize blank CPU from legacy Linux reports).
+    const report_cpu = if (isBlank(report.environment.cpu)) "unspecified" else report.environment.cpu;
     const report_host: HostInfo = .{
         .os = report.environment.os,
-        .cpu = report.environment.cpu,
+        .cpu = report_cpu,
         .logical_cpus = report.environment.logical_cpus,
     };
     var hosts: std.ArrayList(HostInfo) = .empty;
@@ -796,6 +843,8 @@ pub fn updateBaselineFromReport(
         try hosts.append(a, report_host);
     }
 
+    var loosened_count: usize = 0;
+
     // Update counter checks.
     var new_counters = try a.alloc(CounterCheck, existing.counter_checks.len);
     for (existing.counter_checks, 0..) |c, i| {
@@ -803,10 +852,17 @@ pub fn updateBaselineFromReport(
         if (s.n < report.runs) return error.UnderSampledReport;
         if (s.max < 0.0 or !std.math.isFinite(s.max)) return error.InvalidMeasuredValue;
         const measured: u64 = @intFromFloat(@round(s.max));
+        const would_loosen = if (std.mem.eql(u8, c.comparator, "exact"))
+            measured != c.baseline
+        else
+            measured > c.baseline;
+        if (would_loosen and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
+            loosened_count += 1;
+        }
         const next_val: u64 = if (opts.keep_slower)
             @max(c.baseline, measured)
         else if (opts.only_tighten)
-            @min(c.baseline, measured)
+            if (std.mem.eql(u8, c.comparator, "exact")) c.baseline else @min(c.baseline, measured)
         else
             measured;
         new_counters[i] = c;
@@ -816,16 +872,15 @@ pub fn updateBaselineFromReport(
         }
     }
 
-    // Update phase ratio checks.
+    // Update phase ratio checks using the exact same paired per-iteration math as evaluateGate.
     var new_ratios = try a.alloc(PhaseRatioCheck, existing.phase_ratio_checks.len);
     for (existing.phase_ratio_checks, 0..) |rc, i| {
-        const num_s = findSummary(report.summaries, rc.profile, rc.pages, rc.numerator_scenario, rc.numerator_metric) orelse return error.MissingMetricInReport;
-        const den_s = findSummary(report.summaries, rc.profile, rc.pages, rc.denominator_scenario, rc.denominator_metric) orelse return error.MissingMetricInReport;
-        if (num_s.n < report.runs or den_s.n < report.runs) return error.UnderSampledReport;
-        const num = summaryStat(num_s, rc.statistic);
-        const den = summaryStat(den_s, rc.statistic);
-        if (den <= 0.0 or num < 0.0) return error.InvalidMeasuredValue;
-        const measured = roundRatio(num / den);
+        const stats = computePhaseRatio(a, report.samples, report.runs, rc) catch |err| return mapRatioComputeError(err);
+        const measured = roundRatio(stats.value);
+        const existing_rounded = roundRatio(rc.baseline);
+        if (measured > existing_rounded and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
+            loosened_count += 1;
+        }
         const next_val: f64 = if (opts.keep_slower)
             @max(rc.baseline, measured)
         else if (opts.only_tighten)
@@ -839,16 +894,15 @@ pub fn updateBaselineFromReport(
         }
     }
 
-    // Update scaling checks.
+    // Update scaling checks using the exact same pairing math as evaluateGate.
     var new_scaling = try a.alloc(ScalingCheck, existing.scaling_checks.len);
     for (existing.scaling_checks, 0..) |sc, i| {
-        const small_s = findSummary(report.summaries, sc.profile, sc.small_pages, sc.scenario, sc.metric) orelse return error.MissingMetricInReport;
-        const large_s = findSummary(report.summaries, sc.profile, sc.large_pages, sc.scenario, sc.metric) orelse return error.MissingMetricInReport;
-        if (small_s.n < report.runs or large_s.n < report.runs) return error.UnderSampledReport;
-        const small_val = summaryStat(small_s, sc.statistic);
-        const large_val = summaryStat(large_s, sc.statistic);
-        if (small_val <= 0.0 or large_val < 0.0) return error.InvalidMeasuredValue;
-        const measured = roundRatio(large_val / small_val);
+        const stats = computeScalingRatio(a, report.samples, report.runs, sc) catch |err| return mapRatioComputeError(err);
+        const measured = roundRatio(stats.value);
+        const existing_rounded = roundRatio(sc.baseline);
+        if (measured > existing_rounded and !opts.keep_slower and !opts.only_tighten and !opts.allow_loosen) {
+            loosened_count += 1;
+        }
         const next_val: f64 = if (opts.keep_slower)
             @max(sc.baseline, measured)
         else if (opts.only_tighten)
@@ -861,6 +915,8 @@ pub fn updateBaselineFromReport(
             try appendFmt(a, &diff, "  scaling {s}: {d:.4} -> {d:.4}\n", .{ sc.id, sc.baseline, next_val });
         }
     }
+
+    if (loosened_count > 0) return error.BaselineLooseningRequiresOptIn;
 
     var new_assumptions = existing.host_assumptions;
     if (opts.host_assumptions_runner) |runner| {
@@ -904,6 +960,224 @@ pub fn updateBaselineFromReport(
     };
 }
 
+const RatioComputeError = error{
+    OutOfMemory,
+    DuplicateIteration,
+    InsufficientSamples,
+    InvalidNumerator,
+    NonPositiveDenominator,
+};
+
+const PhaseRatioStats = struct {
+    value: f64,
+    min: f64,
+    median: f64,
+    max: f64,
+    n: usize,
+};
+
+const ScalingRatioStats = struct {
+    value: f64,
+    min: f64 = 0.0,
+    max: f64 = 0.0,
+    small_stat: f64 = 0.0,
+    large_stat: f64 = 0.0,
+    n: usize,
+    den_n: usize,
+};
+
+const IterMetric = struct {
+    iteration: usize,
+    value: f64,
+};
+
+fn collectIterMetrics(
+    a: std.mem.Allocator,
+    samples: []const ReportSample,
+    profile: []const u8,
+    pages: usize,
+    scenario: []const u8,
+    metric: []const u8,
+) RatioComputeError![]IterMetric {
+    var out: std.ArrayList(IterMetric) = .empty;
+    for (samples) |s| {
+        if (s.warmup) continue;
+        if (s.pages != pages or !std.mem.eql(u8, s.profile, profile) or !std.mem.eql(u8, s.scenario, scenario)) continue;
+        for (out.items) |prev| {
+            if (prev.iteration == s.iteration) return error.DuplicateIteration;
+        }
+        const val = sampleTimingMetric(s, metric) orelse continue;
+        try out.append(a, .{ .iteration = s.iteration, .value = val });
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn computePairedRatios(
+    a: std.mem.Allocator,
+    num_items: []const IterMetric,
+    den_items: []const IterMetric,
+    min_runs: usize,
+    statistic: []const u8,
+) RatioComputeError!PhaseRatioStats {
+    var ratios: std.ArrayList(f64) = .empty;
+    for (num_items) |num| {
+        var found_den: ?f64 = null;
+        for (den_items) |den| {
+            if (den.iteration == num.iteration) {
+                found_den = den.value;
+                break;
+            }
+        }
+        const den_val = found_den orelse continue;
+        if (!std.math.isFinite(num.value) or num.value < 0.0) return error.InvalidNumerator;
+        if (!std.math.isFinite(den_val) or den_val <= 0.0) return error.NonPositiveDenominator;
+        try ratios.append(a, num.value / den_val);
+    }
+    if (ratios.items.len < min_runs or ratios.items.len == 0) return error.InsufficientSamples;
+    std.mem.sort(f64, ratios.items, {}, std.sort.asc(f64));
+    const n = ratios.items.len;
+    const med = sortedMedian(ratios.items);
+    const val = if (std.mem.eql(u8, statistic, "min")) ratios.items[0] else med;
+    return .{
+        .value = val,
+        .min = ratios.items[0],
+        .median = med,
+        .max = ratios.items[n - 1],
+        .n = n,
+    };
+}
+
+fn computePhaseRatio(
+    a: std.mem.Allocator,
+    samples: []const ReportSample,
+    min_runs: usize,
+    rc: PhaseRatioCheck,
+) RatioComputeError!PhaseRatioStats {
+    const num_items = try collectIterMetrics(a, samples, rc.profile, rc.pages, rc.numerator_scenario, rc.numerator_metric);
+    const den_items = try collectIterMetrics(a, samples, rc.profile, rc.pages, rc.denominator_scenario, rc.denominator_metric);
+    return computePairedRatios(a, num_items, den_items, min_runs, rc.statistic);
+}
+
+fn computeScalingRatio(
+    a: std.mem.Allocator,
+    samples: []const ReportSample,
+    min_runs: usize,
+    sc: ScalingCheck,
+) RatioComputeError!ScalingRatioStats {
+    const small_items = try collectIterMetrics(a, samples, sc.profile, sc.small_pages, sc.scenario, sc.metric);
+    const large_items = try collectIterMetrics(a, samples, sc.profile, sc.large_pages, sc.scenario, sc.metric);
+    if (std.mem.eql(u8, sc.pairing, "per_iteration")) {
+        const paired = try computePairedRatios(a, large_items, small_items, min_runs, sc.statistic);
+        return .{
+            .value = paired.value,
+            .min = paired.min,
+            .max = paired.max,
+            .n = paired.n,
+            .den_n = paired.n,
+        };
+    }
+    if (small_items.len < min_runs or large_items.len < min_runs or small_items.len == 0 or large_items.len == 0) {
+        return error.InsufficientSamples;
+    }
+    var small_vals = try a.alloc(f64, small_items.len);
+    for (small_items, 0..) |item, i| {
+        if (!std.math.isFinite(item.value) or item.value <= 0.0) return error.NonPositiveDenominator;
+        small_vals[i] = item.value;
+    }
+    var large_vals = try a.alloc(f64, large_items.len);
+    for (large_items, 0..) |item, i| {
+        if (!std.math.isFinite(item.value) or item.value < 0.0) return error.InvalidNumerator;
+        large_vals[i] = item.value;
+    }
+    std.mem.sort(f64, small_vals, {}, std.sort.asc(f64));
+    std.mem.sort(f64, large_vals, {}, std.sort.asc(f64));
+    const small_stat = sortedStat(small_vals, sc.statistic);
+    const large_stat = sortedStat(large_vals, sc.statistic);
+    if (small_stat <= 0.0) return error.NonPositiveDenominator;
+    return .{
+        .value = large_stat / small_stat,
+        .small_stat = small_stat,
+        .large_stat = large_stat,
+        .n = large_vals.len,
+        .den_n = small_vals.len,
+    };
+}
+
+fn formatRatioComputeError(a: std.mem.Allocator, err: RatioComputeError, comptime target_fmt: []const u8, args: anytype) ![]const u8 {
+    const target = try std.fmt.allocPrint(a, target_fmt, args);
+    return switch (err) {
+        error.DuplicateIteration => std.fmt.allocPrint(a, "duplicate non-warmup iteration for {s}", .{target}),
+        error.InsufficientSamples => std.fmt.allocPrint(a, "insufficient raw non-warmup samples for {s}", .{target}),
+        error.InvalidNumerator => std.fmt.allocPrint(a, "invalid negative or non-finite numerator sample for {s}", .{target}),
+        error.NonPositiveDenominator => std.fmt.allocPrint(a, "non-positive or non-finite denominator sample for {s}", .{target}),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+fn mapRatioComputeError(err: RatioComputeError) error{
+    OutOfMemory,
+    UnderSampledReport,
+    InvalidMeasuredValue,
+} {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InsufficientSamples => error.UnderSampledReport,
+        error.DuplicateIteration, error.InvalidNumerator, error.NonPositiveDenominator => error.InvalidMeasuredValue,
+    };
+}
+
+fn sortedMedian(sorted: []const f64) f64 {
+    const n = sorted.len;
+    return if (n % 2 == 0) (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 else sorted[n / 2];
+}
+
+fn sortedStat(sorted: []const f64, statistic: []const u8) f64 {
+    if (std.mem.eql(u8, statistic, "min")) return sorted[0];
+    return sortedMedian(sorted);
+}
+
+fn sampleTimingMetric(s: ReportSample, metric: []const u8) ?f64 {
+    if (std.mem.eql(u8, metric, "wall_ms")) return s.wall_ms;
+    if (std.mem.eql(u8, metric, "timings_total_ms")) return s.timings_total_ms;
+    if (std.mem.eql(u8, metric, "scan_ms")) return s.scan_ms;
+    if (std.mem.eql(u8, metric, "parse_ms")) return s.parse_ms;
+    if (std.mem.eql(u8, metric, "graph_validate_ms")) return s.graph_validate_ms;
+    if (std.mem.eql(u8, metric, "dependency_resolve_ms")) return s.dependency_resolve_ms;
+    if (std.mem.eql(u8, metric, "fingerprint_ms")) return s.fingerprint_ms;
+    if (std.mem.eql(u8, metric, "dependency_expand_ms")) return s.dependency_expand_ms;
+    if (std.mem.eql(u8, metric, "render_ms")) return s.render_ms;
+    if (std.mem.eql(u8, metric, "heading_harvest_ms")) return s.heading_harvest_ms;
+    if (std.mem.eql(u8, metric, "search_ms")) return s.search_ms;
+    if (std.mem.eql(u8, metric, "link_audit_ms")) return s.link_audit_ms;
+    if (std.mem.eql(u8, metric, "inventory_ms")) return s.inventory_ms;
+    if (std.mem.eql(u8, metric, "checks_ms")) return s.checks_ms;
+    if (std.mem.eql(u8, metric, "claims_ms")) return s.claims_ms;
+    if (std.mem.eql(u8, metric, "touches_ms")) return s.touches_ms;
+    if (std.mem.eql(u8, metric, "proof_pack_ms")) return s.proof_pack_ms;
+    return null;
+}
+
+fn zigMajorMinor(version: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, version, " \t\r\n");
+    const first_dot = std.mem.indexOfScalar(u8, trimmed, '.') orelse return null;
+    if (first_dot == 0 or !allAsciiDigits(trimmed[0..first_dot])) return null;
+    const after_first = trimmed[first_dot + 1 ..];
+    const second_dot_rel = std.mem.indexOfScalar(u8, after_first, '.') orelse return null;
+    if (second_dot_rel == 0 or !allAsciiDigits(after_first[0..second_dot_rel])) return null;
+    const patch_start = first_dot + 1 + second_dot_rel + 1;
+    if (patch_start >= trimmed.len) return null;
+    if (trimmed[patch_start] < '0' or trimmed[patch_start] > '9') return null;
+    return trimmed[0 .. first_dot + 1 + second_dot_rel];
+}
+
+fn allAsciiDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    return true;
+}
+
 fn counterMaxLimit(c: CounterCheck) f64 {
     const base_f: f64 = @floatFromInt(c.baseline);
     const tol_f: f64 = @floatFromInt(c.tolerance);
@@ -919,11 +1193,6 @@ fn ratioLimit(baseline: f64, max_multiplier: f64, additive_floor: f64, override:
 fn roundRatio(v: f64) f64 {
     const rounded = @round(v * 10000.0) / 10000.0;
     return if (rounded < 0.0001) 0.0001 else rounded;
-}
-
-fn summaryStat(s: ReportSummary, statistic: []const u8) f64 {
-    if (std.mem.eql(u8, statistic, "min")) return s.min;
-    return s.median;
 }
 
 fn findReportCorpus(corpora: []const ReportCorpus, profile: []const u8, pages: usize) ?ReportCorpus {
@@ -1065,11 +1334,11 @@ const sample_bin_sha = "a4455b38ff67f5b33e0c6a4315c47dd27ea6250e0e666bfce397ba49
 const valid_baseline_json =
     \\{
     \\  "format": "boris-benchmark-baseline",
-    \\  "schema_version": 1,
-    \\  "name": "test-gate-v1",
+    \\  "schema_version": 2,
+    \\  "name": "test-gate-v2",
     \\  "provenance": {
     \\    "updated_at_utc": "2026-12-09T01:00:00Z",
-    \\    "commit": "a9096ecd7d4e5fc4430a5ad0605ac411abdacc33",
+    \\    "commit": "3bf1574bff8d3bd47af28bf91f1605deca44eddc",
     \\    "boris_version": "boris/2026.12.0",
     \\    "binary_sha256": "a4455b38ff67f5b33e0c6a4315c47dd27ea6250e0e666bfce397ba492573e56b",
     \\    "zig_version": "0.17.1",
@@ -1090,8 +1359,9 @@ const valid_baseline_json =
     \\    "jobs": 1,
     \\    "min_runs": 10,
     \\    "min_warmup": 2,
+    \\    "zig_version_policy": "Require matching Zig major.minor series (0.17.x); allow patch drift (e.g. CI 0.17.0 vs local 0.17.1).",
     \\    "watch_excluded_reason": "watch-edit excluded due to polling jitter and no --timings output",
-    \\    "wall_time_policy": "No absolute host wall-time assertions; gate uses counters and within-run ratios."
+    \\    "wall_time_policy": "No absolute host wall-time assertions; gate uses counters, per-iteration paired phase ratios, and unpaired_summary scaling ratios."
     \\  },
     \\  "corpora": [
     \\    { "profile": "parent", "pages": 50, "sha256": "76eb1292eb97bb170c73daf228b2c035863dc3fb95fbea0f590d077caf211bc7" },
@@ -1117,11 +1387,12 @@ const valid_baseline_json =
     \\      "numerator_metric": "proof_pack_ms",
     \\      "denominator_scenario": "cold",
     \\      "denominator_metric": "render_ms",
+    \\      "pairing": "per_iteration",
     \\      "statistic": "median",
     \\      "unit": "ratio",
     \\      "baseline": 0.0700,
-    \\      "max_multiplier": 3.0,
-    \\      "additive_floor": 0.0500
+    \\      "max_multiplier": 1.6,
+    \\      "additive_floor": 0.0200
     \\    },
     \\    {
     \\      "id": "parent-500-leaf-render-vs-cold-render",
@@ -1131,11 +1402,12 @@ const valid_baseline_json =
     \\      "numerator_metric": "render_ms",
     \\      "denominator_scenario": "cold",
     \\      "denominator_metric": "render_ms",
+    \\      "pairing": "per_iteration",
     \\      "statistic": "median",
     \\      "unit": "ratio",
     \\      "baseline": 0.0060,
-    \\      "max_multiplier": 3.0,
-    \\      "additive_floor": 0.0800
+    \\      "max_multiplier": 2.0,
+    \\      "additive_floor": 0.0100
     \\    }
     \\  ],
     \\  "scaling_checks": [
@@ -1146,15 +1418,103 @@ const valid_baseline_json =
     \\      "large_pages": 500,
     \\      "scenario": "cold",
     \\      "metric": "render_ms",
+    \\      "pairing": "unpaired_summary",
     \\      "statistic": "median",
     \\      "unit": "ratio",
     \\      "baseline": 12.0,
-    \\      "max_multiplier": 2.5,
-    \\      "additive_floor": 10.0
+    \\      "max_multiplier": 1.6,
+    \\      "additive_floor": 2.0
     \\    }
     \\  ]
     \\}
 ;
+
+fn makePassingSamples(a: std.mem.Allocator) ![]ReportSample {
+    var list: std.ArrayList(ReportSample) = .empty;
+    // Include warmup samples with extreme values to ensure warmup is always ignored.
+    for (0..2) |it| {
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = true,
+            .scenario = "cold",
+            .wall_ms = 500.0,
+            .parse_ms = 100.0,
+            .render_ms = 0.001,
+            .proof_pack_ms = 100.0,
+        });
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = true,
+            .scenario = "cold",
+            .wall_ms = 5000.0,
+            .parse_ms = 500.0,
+            .render_ms = 0.001,
+            .proof_pack_ms = 500.0,
+        });
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = true,
+            .scenario = "incremental-leaf",
+            .wall_ms = 5000.0,
+            .fingerprint_ms = 500.0,
+            .dependency_expand_ms = 500.0,
+            .render_ms = 500.0,
+        });
+    }
+    for (2..12) |it| {
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 10.0,
+            .parse_ms = 1.0,
+            .render_ms = 6.0,
+            .proof_pack_ms = 1.0,
+        });
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 5.0,
+            .fingerprint_ms = 1.4,
+            .dependency_expand_ms = 0.01,
+            .render_ms = 0.25,
+        });
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 100.0,
+            .parse_ms = 12.0,
+            .render_ms = 72.0,
+            .proof_pack_ms = 5.0,
+        });
+        try list.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 40.0,
+            .fingerprint_ms = 18.0,
+            .dependency_expand_ms = 0.05,
+            .render_ms = 0.4,
+        });
+    }
+    return list.toOwnedSlice(a);
+}
 
 fn makePassingReport(a: std.mem.Allocator) !Report {
     return .{
@@ -1179,6 +1539,7 @@ fn makePassingReport(a: std.mem.Allocator) !Report {
         }),
         .runs = 10,
         .warmup = 2,
+        .samples = try makePassingSamples(a),
         .summaries = try a.dupe(ReportSummary, &.{
             .{ .profile = "parent", .pages = 50, .scenario = "cold", .metric = "parse_ms", .n = 10, .median = 1.0, .min = 0.9, .max = 1.2 },
             .{ .profile = "parent", .pages = 50, .scenario = "cold", .metric = "render_ms", .n = 10, .median = 6.0, .min = 5.5, .max = 7.0 },
@@ -1217,22 +1578,26 @@ test "baseline parses valid JSON and passes matching report" {
     try std.testing.expect(std.mem.indexOf(u8, text, "benchmark-gate: PASS") != null);
 }
 
-test "baseline validation rejects malformed provenance, host assumptions, units, and tolerances" {
+test "baseline validation rejects malformed provenance, host assumptions, pairing, units, and tolerances" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     // Unknown top-level field must fail closed.
-    const unknown_field = try std.mem.replaceOwned(u8, a, valid_baseline_json, "\"name\": \"test-gate-v1\",", "\"name\": \"test-gate-v1\", \"bogus\": 1,");
+    const unknown_field = try std.mem.replaceOwned(u8, a, valid_baseline_json, "\"name\": \"test-gate-v2\",", "\"name\": \"test-gate-v2\", \"bogus\": 1,");
     try std.testing.expectError(error.InvalidBaselineJson, parseBaseline(a, unknown_field));
 
     const parsed = try parseBaseline(a, valid_baseline_json);
     const base = parsed.value;
 
-    // Bad format / schema.
+    // Bad format / schema (including retired v1 schema).
     var bad = base;
     bad.format = "wrong";
     try std.testing.expectError(error.InvalidBaselineFormat, validateBaseline(bad));
+
+    bad = base;
+    bad.schema_version = 1;
+    try std.testing.expectError(error.UnsupportedBaselineSchema, validateBaseline(bad));
 
     bad = base;
     bad.schema_version = 99;
@@ -1245,6 +1610,10 @@ test "baseline validation rejects malformed provenance, host assumptions, units,
 
     bad = base;
     bad.provenance.binary_sha256 = "not-a-sha";
+    try std.testing.expectError(error.InvalidProvenance, validateBaseline(bad));
+
+    bad = base;
+    bad.provenance.zig_version = "0.17";
     try std.testing.expectError(error.InvalidProvenance, validateBaseline(bad));
 
     bad = base;
@@ -1273,6 +1642,10 @@ test "baseline validation rejects malformed provenance, host assumptions, units,
     try std.testing.expectError(error.InvalidHostAssumptions, validateBaseline(bad));
 
     bad = base;
+    bad.host_assumptions.zig_version_policy = "   ";
+    try std.testing.expectError(error.InvalidHostAssumptions, validateBaseline(bad));
+
+    bad = base;
     bad.host_assumptions.watch_excluded_reason = "";
     try std.testing.expectError(error.InvalidHostAssumptions, validateBaseline(bad));
 
@@ -1289,18 +1662,22 @@ test "baseline validation rejects malformed provenance, host assumptions, units,
     bad.counter_checks = bad_counters;
     try std.testing.expectError(error.InvalidUnit, validateBaseline(bad));
 
-    // Phase ratio tolerance bounds (multiplier < 1, negative floor, NaN baseline, bad unit).
+    // Phase ratio pairing & tolerance bounds.
     bad = base;
     var bad_ratios = try a.dupe(PhaseRatioCheck, base.phase_ratio_checks);
-    bad_ratios[0].max_multiplier = 0.5;
+    bad_ratios[0].pairing = "unpaired_summary";
     bad.phase_ratio_checks = bad_ratios;
+    try std.testing.expectError(error.InvalidPairing, validateBaseline(bad));
+
+    bad_ratios[0].pairing = "per_iteration";
+    bad_ratios[0].max_multiplier = 0.5;
     try std.testing.expectError(error.InvalidTolerance, validateBaseline(bad));
 
-    bad_ratios[0].max_multiplier = 3.0;
+    bad_ratios[0].max_multiplier = 1.6;
     bad_ratios[0].additive_floor = -0.01;
     try std.testing.expectError(error.InvalidTolerance, validateBaseline(bad));
 
-    bad_ratios[0].additive_floor = 0.05;
+    bad_ratios[0].additive_floor = 0.02;
     bad_ratios[0].baseline = std.math.nan(f64);
     try std.testing.expectError(error.InvalidTolerance, validateBaseline(bad));
 
@@ -1308,12 +1685,16 @@ test "baseline validation rejects malformed provenance, host assumptions, units,
     bad_ratios[0].unit = "ms";
     try std.testing.expectError(error.InvalidUnit, validateBaseline(bad));
 
-    // Scaling check small_pages >= large_pages.
+    // Scaling check pairing and small_pages >= large_pages.
     bad = base;
     var bad_scaling = try a.dupe(ScalingCheck, base.scaling_checks);
+    bad_scaling[0].pairing = "bogus";
+    bad.scaling_checks = bad_scaling;
+    try std.testing.expectError(error.InvalidPairing, validateBaseline(bad));
+
+    bad_scaling[0].pairing = "unpaired_summary";
     bad_scaling[0].small_pages = 500;
     bad_scaling[0].large_pages = 500;
-    bad.scaling_checks = bad_scaling;
     try std.testing.expectError(error.InvalidScalingPages, validateBaseline(bad));
 
     // Vacuous baseline with zero checks must fail.
@@ -1354,6 +1735,151 @@ test "baseline validation rejects malformed provenance, host assumptions, units,
     bad_pct_counters[3].tolerance_pct = 150.0;
     bad.counter_checks = bad_pct_counters;
     try std.testing.expectError(error.InvalidTolerance, validateBaseline(bad));
+}
+
+test "phase ratios pair by iteration index when numerator and denominator minima come from different iterations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try parseBaseline(a, valid_baseline_json);
+
+    // Case A (statistic="min"):
+    // - iter 2 has min(num)=4.0 with den=10.0 -> paired=0.40
+    // - iter 3 has num=5.0 with min(den)=8.0 -> paired=0.625
+    // - iter 4..11 have num=8.0, den=16.0 -> paired=0.50
+    // Unpaired min(num)/min(den) = 4.0/8.0 = 0.50 (> limit 0.45), whereas
+    // true paired min(num_k/den_k) = 0.40 (<= limit 0.45).
+    {
+        var base = parsed.value;
+        const ratios = try a.dupe(PhaseRatioCheck, base.phase_ratio_checks);
+        ratios[0].statistic = "min";
+        ratios[0].baseline = 0.40;
+        ratios[0].max_multiplier = 1.1;
+        ratios[0].additive_floor = 0.01; // limit = 0.45
+        base.phase_ratio_checks = ratios;
+
+        var report = try makePassingReport(a);
+        const samples = try a.dupe(ReportSample, report.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                if (s.iteration == 2) {
+                    s.proof_pack_ms = 4.0;
+                    s.render_ms = 10.0;
+                } else if (s.iteration == 3) {
+                    s.proof_pack_ms = 5.0;
+                    s.render_ms = 8.0;
+                } else {
+                    s.proof_pack_ms = 8.0;
+                    s.render_ms = 16.0;
+                }
+            }
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.render_ms = 0.05;
+            }
+        }
+        report.samples = samples;
+
+        const verdict = try evaluateGate(a, base, report, .{});
+        var found = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-proof-pack-vs-render")) {
+                found = true;
+                try std.testing.expect(ch.ok);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.40), ch.measured.?, 1e-6);
+            }
+        }
+        try std.testing.expect(found);
+    }
+
+    // Case B (statistic="median"):
+    // - iter 2..6 (5 iters): num=10.0, den=10.0 -> paired=1.0
+    // - iter 7 (1 iter):     num=10.0, den=100.0 -> paired=0.1
+    // - iter 8..11 (4 iters): num=100.0, den=100.0 -> paired=1.0
+    // Unpaired median(num)/median(den) = 10.0/55.0 = 0.1818 (false PASS under
+    // limit 0.50), whereas true paired median(num_k/den_k) = 1.0 (must FAIL).
+    {
+        var base = parsed.value;
+        const ratios = try a.dupe(PhaseRatioCheck, base.phase_ratio_checks);
+        ratios[0].statistic = "median";
+        ratios[0].baseline = 0.25;
+        ratios[0].max_multiplier = 2.0;
+        ratios[0].additive_floor = 0.0; // limit = 0.50
+        base.phase_ratio_checks = ratios;
+
+        var report = try makePassingReport(a);
+        const samples = try a.dupe(ReportSample, report.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                if (s.iteration <= 6) {
+                    s.proof_pack_ms = 10.0;
+                    s.render_ms = 10.0;
+                } else if (s.iteration == 7) {
+                    s.proof_pack_ms = 10.0;
+                    s.render_ms = 100.0;
+                } else {
+                    s.proof_pack_ms = 100.0;
+                    s.render_ms = 100.0;
+                }
+            }
+        }
+        report.samples = samples;
+
+        const verdict = try evaluateGate(a, base, report, .{});
+        try std.testing.expect(!verdict.ok);
+        var found = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-proof-pack-vs-render")) {
+                found = true;
+                try std.testing.expect(!ch.ok);
+                try std.testing.expectApproxEqAbs(@as(f64, 1.0), ch.measured.?, 1e-6);
+            }
+        }
+        try std.testing.expect(found);
+    }
+
+    // Case C: shifted/unmatched iteration indices across scenarios fail closed.
+    {
+        var report = try makePassingReport(a);
+        const samples = try a.dupe(ReportSample, report.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.iteration += 1; // 3..12 vs cold 2..11 -> only 9 matching pairs < 10
+            }
+        }
+        report.samples = samples;
+        const verdict = try evaluateGate(a, parsed.value, report, .{});
+        try std.testing.expect(!verdict.ok);
+    }
+}
+
+test "zig version policy permits patch drift within minor series and rejects minor mismatch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try parseBaseline(a, valid_baseline_json);
+
+    // CI 0.17.0 vs baseline 0.17.1 -> PASS.
+    {
+        var report = try makePassingReport(a);
+        report.environment.zig = "0.17.0";
+        const verdict = try evaluateGate(a, parsed.value, report, .{});
+        try std.testing.expect(verdict.ok);
+    }
+
+    // Minor version change 0.18.0 vs baseline 0.17.1 -> FAIL.
+    {
+        var report = try makePassingReport(a);
+        report.environment.zig = "0.18.0";
+        const verdict = try evaluateGate(a, parsed.value, report, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_zig = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "zig-minor-series") and !ch.ok) failed_zig = true;
+        }
+        try std.testing.expect(failed_zig);
+    }
 }
 
 test "gate catches corpus drift, wrong mode, counter regressions, phase ratios, and scaling regressions" {
@@ -1400,17 +1926,22 @@ test "gate catches corpus drift, wrong mode, counter regressions, phase ratios, 
             if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "output_reads")) {
                 s.max = 2515; // +500 extra output reads
             }
-            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf") and std.mem.eql(u8, s.metric, "render_ms")) {
-                s.median = 25.0; // leaf render regressed to 35% of cold render
-            }
-            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "render_ms")) {
-                s.median = 300.0; // 50x scaling from 50p -> 500p
-            }
         }
         report.summaries = sums;
+        const samples = try a.dupe(ReportSample, report.samples);
+        for (samples) |*s| {
+            if (s.warmup) continue;
+            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.render_ms = 25.0; // leaf render regressed to >8% of cold render
+            }
+            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 300.0; // 50x scaling from 50p -> 500p
+            }
+        }
+        report.samples = samples;
         const verdict = try evaluateGate(a, baseline, report, .{});
         try std.testing.expect(!verdict.ok);
-        try std.testing.expect(verdict.failed_checks >= 2);
+        try std.testing.expect(verdict.failed_checks >= 3);
     }
 
     // 5. Missing required phase fails closed.
@@ -1434,22 +1965,26 @@ test "gate catches corpus drift, wrong mode, counter regressions, phase ratios, 
         report.runs = 5;
         const sums = try a.dupe(ReportSummary, report.summaries);
         for (sums) |*s| {
-            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "render_ms")) {
-                s.median = 0.0;
-            }
             if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "page_reads")) {
                 s.min = 499;
                 s.max = 500;
             }
         }
         report.summaries = sums;
+        const samples = try a.dupe(ReportSample, report.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 0.0;
+            }
+        }
+        report.samples = samples;
         const verdict = try evaluateGate(a, baseline, report, .{});
         try std.testing.expect(!verdict.ok);
         try std.testing.expect(verdict.failed_checks >= 3);
     }
 }
 
-test "updateBaselineFromReport enforces clean tree, reason, keep-slower, and only-tighten policies" {
+test "updateBaselineFromReport requires explicit opt-in to loosen and enforces clean tree, reason, keep-slower, and only-tighten" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1467,24 +2002,54 @@ test "updateBaselineFromReport enforces clean tree, reason, keep-slower, and onl
         .keep_slower = true,
         .only_tighten = true,
     }));
+    try std.testing.expectError(error.ConflictingUpdateModes, updateBaselineFromReport(a, baseline, clean_report, .{
+        .reason = "test",
+        .allow_loosen = true,
+        .only_tighten = true,
+    }));
+    try std.testing.expectError(error.ConflictingUpdateModes, updateBaselineFromReport(a, baseline, clean_report, .{
+        .reason = "test",
+        .allow_loosen = true,
+        .keep_slower = true,
+    }));
 
     // Dirty tree rejected unless allow_dirty is explicitly set.
     var dirty_report = try makePassingReport(a);
     dirty_report.environment.git_status = " M src/compile.zig";
     try std.testing.expectError(error.DirtyCheckoutReport, updateBaselineFromReport(a, baseline, dirty_report, .{ .reason = "test" }));
 
-    // --keep-slower merges hosts and keeps max across host classes.
+    // Prepare a report with one slower ratio (0.15 > 0.07) and one tighter counter (1800 < 2015).
     var slower_report = try makePassingReport(a);
     const sums = try a.dupe(ReportSummary, slower_report.summaries);
     for (sums) |*s| {
-        if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "proof_pack_ms")) {
-            s.median = 10.8; // 0.15 ratio > 0.07 baseline
-        }
         if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "output_reads")) {
-            s.max = 1800; // faster than 2015 baseline -> keep_slower retains 2015
+            s.max = 1800; // faster than 2015 baseline
         }
     }
     slower_report.summaries = sums;
+    const samples = try a.dupe(ReportSample, slower_report.samples);
+    for (samples) |*s| {
+        if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+            s.proof_pack_ms = 10.8; // 10.8 / 72.0 = 0.15 ratio > 0.07 baseline
+        }
+    }
+    slower_report.samples = samples;
+
+    // Default update (no --allow-loosen / --keep-slower / --only-tighten) MUST refuse loosening.
+    try std.testing.expectError(error.BaselineLooseningRequiresOptIn, updateBaselineFromReport(a, baseline, slower_report, .{
+        .reason = "Accidental loosening without opt-in",
+    }));
+
+    // Explicit --allow-loosen permits replacing with the slower measured value.
+    const loosened = try updateBaselineFromReport(a, baseline, slower_report, .{
+        .reason = "Intentional re-anchor with --allow-loosen",
+        .allow_loosen = true,
+    });
+    const loosened_parsed = try parseBaseline(a, loosened.json_bytes);
+    try std.testing.expectEqual(@as(u64, 1800), loosened_parsed.value.counter_checks[1].baseline);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.15), loosened_parsed.value.phase_ratio_checks[0].baseline, 0.0001);
+
+    // --keep-slower merges hosts and keeps max across host classes.
     const merged = try updateBaselineFromReport(a, baseline, slower_report, .{
         .reason = "Merge macOS and ubuntu-latest host classes",
         .keep_slower = true,
@@ -1503,21 +2068,412 @@ test "updateBaselineFromReport enforces clean tree, reason, keep-slower, and onl
     try std.testing.expectEqual(@as(u64, 1800), tightened_parsed.value.counter_checks[1].baseline);
     try std.testing.expectApproxEqAbs(@as(f64, 0.07), tightened_parsed.value.phase_ratio_checks[0].baseline, 0.0001);
 
-    // Refreshed baseline round-trips cleanly against the report it came from.
-    const direct = try updateBaselineFromReport(a, baseline, clean_report, .{
+    // Blank CPU in legacy report normalizes cleanly to "unspecified".
+    var legacy_report = try makePassingReport(a);
+    legacy_report.environment.cpu = "";
+    const legacy_updated = try updateBaselineFromReport(a, baseline, legacy_report, .{
+        .reason = "Merge legacy Ubuntu report with blank cpu",
+        .keep_slower = true,
+    });
+    const legacy_parsed = try parseBaseline(a, legacy_updated.json_bytes);
+    try std.testing.expectEqualStrings("unspecified", legacy_parsed.value.provenance.measured_hosts[1].cpu);
+
+    // Refreshed baseline round-trips cleanly against a strictly non-loosening report.
+    var tighter_report = try makePassingReport(a);
+    const tighter_sums = try a.dupe(ReportSummary, tighter_report.summaries);
+    for (tighter_sums) |*s| {
+        if (s.pages == 500 and std.mem.eql(u8, s.scenario, "cold") and std.mem.eql(u8, s.metric, "hash_bytes")) {
+            s.median = 617221;
+            s.min = 617221;
+            s.max = 617221;
+        }
+    }
+    tighter_report.summaries = tighter_sums;
+    const direct = try updateBaselineFromReport(a, baseline, tighter_report, .{
         .reason = "Refresh baseline from clean run",
     });
     const direct_parsed = try parseBaseline(a, direct.json_bytes);
-    const verdict = try evaluateGate(a, direct_parsed.value, clean_report, .{});
+    const verdict = try evaluateGate(a, direct_parsed.value, tighter_report, .{});
     try std.testing.expect(verdict.ok);
 }
 
-test "checked-in CI baseline parses and satisfies all provenance, unit, and tolerance invariants" {
+fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
+    var corpora: std.ArrayList(ReportCorpus) = .empty;
+    for (base.corpora) |c| {
+        try corpora.append(a, .{ .profile = c.profile, .pages = c.pages, .sha256 = c.sha256 });
+    }
+
+    var summaries: std.ArrayList(ReportSummary) = .empty;
+    for (base.corpora) |c| {
+        for (base.required_phases) |rp| {
+            for (rp.phases) |phase| {
+                const metric = try std.fmt.allocPrint(a, "{s}_ms", .{phase});
+                try summaries.append(a, .{
+                    .profile = c.profile,
+                    .pages = c.pages,
+                    .scenario = rp.scenario,
+                    .metric = metric,
+                    .n = 10,
+                    .median = 1.0,
+                    .min = 1.0,
+                    .max = 1.0,
+                });
+            }
+        }
+    }
+    for (base.counter_checks) |cc| {
+        const v: f64 = @floatFromInt(cc.baseline);
+        try summaries.append(a, .{
+            .profile = cc.profile,
+            .pages = cc.pages,
+            .scenario = cc.scenario,
+            .metric = cc.metric,
+            .n = 10,
+            .median = v,
+            .min = v,
+            .max = v,
+        });
+    }
+
+    // Build realistic non-warmup samples matching the integrated tree's proportions
+    // so every phase_ratio_check and scaling_check in ci-gate-v2.json passes cleanly.
+    var samples: std.ArrayList(ReportSample) = .empty;
+    for (2..12) |it| {
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 13.0,
+            .timings_total_ms = 12.3,
+            .scan_ms = 0.20,
+            .parse_ms = 0.73,
+            .graph_validate_ms = 0.03,
+            .dependency_resolve_ms = 0.45,
+            .fingerprint_ms = 0.75,
+            .render_ms = 3.05,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 1.13,
+            .link_audit_ms = 0.37,
+            .inventory_ms = 0.45,
+            .checks_ms = 2.16,
+            .claims_ms = 0.12,
+            .touches_ms = 0.35,
+            .proof_pack_ms = 1.18,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 12.0,
+            .timings_total_ms = 11.7,
+            .scan_ms = 0.20,
+            .parse_ms = 0.73,
+            .graph_validate_ms = 0.03,
+            .dependency_resolve_ms = 0.45,
+            .fingerprint_ms = 1.22,
+            .dependency_expand_ms = 0.01,
+            .render_ms = 0.30,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 1.13,
+            .link_audit_ms = 0.37,
+            .inventory_ms = 0.45,
+            .checks_ms = 2.16,
+            .claims_ms = 0.12,
+            .touches_ms = 0.35,
+            .proof_pack_ms = 1.18,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-cascade",
+            .wall_ms = 24.0,
+            .timings_total_ms = 23.2,
+            .scan_ms = 0.20,
+            .parse_ms = 0.73,
+            .graph_validate_ms = 0.03,
+            .dependency_resolve_ms = 0.45,
+            .fingerprint_ms = 1.23,
+            .dependency_expand_ms = 0.50,
+            .render_ms = 3.08,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 1.13,
+            .link_audit_ms = 0.37,
+            .inventory_ms = 0.45,
+            .checks_ms = 2.16,
+            .claims_ms = 0.12,
+            .touches_ms = 0.35,
+            .proof_pack_ms = 1.18,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 50,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-include",
+            .wall_ms = 24.0,
+            .timings_total_ms = 23.0,
+            .scan_ms = 0.20,
+            .parse_ms = 0.73,
+            .graph_validate_ms = 0.03,
+            .dependency_resolve_ms = 0.45,
+            .fingerprint_ms = 1.23,
+            .dependency_expand_ms = 0.50,
+            .render_ms = 3.09,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 1.13,
+            .link_audit_ms = 0.37,
+            .inventory_ms = 0.45,
+            .checks_ms = 2.16,
+            .claims_ms = 0.12,
+            .touches_ms = 0.35,
+            .proof_pack_ms = 1.18,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 126.0,
+            .timings_total_ms = 122.8,
+            .scan_ms = 1.21,
+            .parse_ms = 7.09,
+            .graph_validate_ms = 0.25, // post-#1225/#1226/#1229 (~0.0065 vs render)
+            .dependency_resolve_ms = 4.57,
+            .fingerprint_ms = 7.49,
+            .render_ms = 38.53,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 10.43,
+            .link_audit_ms = 3.78,
+            .inventory_ms = 3.91,
+            .checks_ms = 19.43,
+            .claims_ms = 0.92,
+            .touches_ms = 3.07,
+            .proof_pack_ms = 7.74,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 92.0,
+            .timings_total_ms = 89.0,
+            .scan_ms = 1.21,
+            .parse_ms = 7.09,
+            .graph_validate_ms = 0.25,
+            .dependency_resolve_ms = 4.57,
+            .fingerprint_ms = 12.47,
+            .dependency_expand_ms = 0.081,
+            .render_ms = 0.371,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 10.43,
+            .link_audit_ms = 3.78,
+            .inventory_ms = 3.91,
+            .checks_ms = 19.43,
+            .claims_ms = 0.92,
+            .touches_ms = 3.07,
+            .proof_pack_ms = 7.74,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-cascade",
+            .wall_ms = 212.0,
+            .timings_total_ms = 208.0,
+            .scan_ms = 1.21,
+            .parse_ms = 7.09,
+            .graph_validate_ms = 0.25,
+            .dependency_resolve_ms = 4.57,
+            .fingerprint_ms = 12.50,
+            .dependency_expand_ms = 5.60,
+            .render_ms = 38.65,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 10.43,
+            .link_audit_ms = 3.78,
+            .inventory_ms = 3.91,
+            .checks_ms = 19.43,
+            .claims_ms = 0.92,
+            .touches_ms = 3.07,
+            .proof_pack_ms = 7.74,
+        });
+        try samples.append(a, .{
+            .profile = "parent",
+            .pages = 500,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-include",
+            .wall_ms = 252.0,
+            .timings_total_ms = 248.1,
+            .scan_ms = 1.21,
+            .parse_ms = 7.09,
+            .graph_validate_ms = 0.25,
+            .dependency_resolve_ms = 4.57,
+            .fingerprint_ms = 12.50,
+            .dependency_expand_ms = 48.21,
+            .render_ms = 38.78,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 10.43,
+            .link_audit_ms = 3.78,
+            .inventory_ms = 3.91,
+            .checks_ms = 19.43,
+            .claims_ms = 0.92,
+            .touches_ms = 3.07,
+            .proof_pack_ms = 7.74,
+        });
+        try samples.append(a, .{
+            .profile = "full-nav",
+            .pages = 100,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "cold",
+            .wall_ms = 40.0,
+            .timings_total_ms = 38.0,
+            .scan_ms = 0.30,
+            .parse_ms = 1.50,
+            .graph_validate_ms = 0.05,
+            .dependency_resolve_ms = 0.90,
+            .fingerprint_ms = 1.60,
+            .render_ms = 8.13,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 4.14,
+            .link_audit_ms = 3.28,
+            .inventory_ms = 1.00,
+            .checks_ms = 13.73,
+            .claims_ms = 0.25,
+            .touches_ms = 0.70,
+            .proof_pack_ms = 1.91,
+        });
+        try samples.append(a, .{
+            .profile = "full-nav",
+            .pages = 100,
+            .iteration = it,
+            .warmup = false,
+            .scenario = "incremental-leaf",
+            .wall_ms = 30.0,
+            .timings_total_ms = 28.0,
+            .scan_ms = 0.30,
+            .parse_ms = 1.50,
+            .graph_validate_ms = 0.05,
+            .dependency_resolve_ms = 0.90,
+            .fingerprint_ms = 2.50,
+            .dependency_expand_ms = 0.02,
+            .render_ms = 0.269,
+            .heading_harvest_ms = 0.005,
+            .search_ms = 4.14,
+            .link_audit_ms = 3.28,
+            .inventory_ms = 1.00,
+            .checks_ms = 13.73,
+            .claims_ms = 0.25,
+            .touches_ms = 0.70,
+            .proof_pack_ms = 1.91,
+        });
+    }
+
+    return .{
+        .schema_version = 2,
+        .environment = .{
+            .recorded_at_utc = "2026-12-09T03:00:00Z",
+            .os = "Linux x86_64",
+            .cpu = "AMD EPYC",
+            .logical_cpus = 4,
+            .zig = "0.17.0",
+            .commit = base.provenance.commit,
+            .git_status = "",
+            .optimization = "ReleaseFast",
+            .jobs = 1,
+        },
+        .boris_version = base.provenance.boris_version,
+        .binary_sha256 = base.provenance.binary_sha256,
+        .corpus_version = 2,
+        .corpora = try corpora.toOwnedSlice(a),
+        .runs = 10,
+        .warmup = 2,
+        .samples = try samples.toOwnedSlice(a),
+        .summaries = try summaries.toOwnedSlice(a),
+    };
+}
+
+test "checked-in CI baseline parses and rejects realistic regressions (pre-opt graph_validate, 2x leaf-total, 30x scaling)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const bytes = @embedFile("baselines/ci-gate-v1.json");
-    const parsed = try parseBaseline(arena.allocator(), bytes);
-    try std.testing.expectEqualStrings("ci-gate-v1", parsed.value.name);
-    try std.testing.expectEqual(@as(usize, 3), parsed.value.corpora.len);
-    try std.testing.expectEqual(@as(usize, 4), parsed.value.required_phases.len);
+    const a = arena.allocator();
+    const bytes = @embedFile("baselines/ci-gate-v2.json");
+    const parsed = try parseBaseline(a, bytes);
+    const base = parsed.value;
+    try std.testing.expectEqualStrings("ci-gate-v2", base.name);
+    try std.testing.expectEqual(@as(usize, 3), base.corpora.len);
+    try std.testing.expectEqual(@as(usize, 4), base.required_phases.len);
+
+    // Baseline-matching synthetic report must pass 100%.
+    {
+        const ok_report = try makeCheckedInSyntheticReport(a, base);
+        const verdict = try evaluateGate(a, base, ok_report, .{});
+        try std.testing.expect(verdict.ok);
+    }
+
+    // 1. Pre-optimization graph_validate regression (a9096ecd: 0.0173 macOS / 0.0298 Ubuntu) must FAIL.
+    for ([_]f64{ 0.0173, 0.0298 }) |pre_opt_ratio| {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                s.graph_validate_ms = s.render_ms.? * pre_opt_ratio;
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_gv = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-graph-validate-vs-render") and !ch.ok) failed_gv = true;
+        }
+        try std.testing.expect(failed_gv);
+    }
+
+    // 2. Realistic 2x incremental-leaf total regression (from local 0.57 -> 1.14 or Ubuntu 0.73 -> 1.45) must FAIL.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf")) {
+                s.timings_total_ms = 122.8 * 1.14; // 2x local 0.57 baseline
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_leaf = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-leaf-total-vs-cold-total") and !ch.ok) failed_leaf = true;
+        }
+        try std.testing.expect(failed_leaf);
+    }
+
+    // 3. Realistic 30x scaling regression on a 10x corpus must FAIL.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                s.render_ms = 3.05 * 30.0; // 30x scaling from 50p -> 500p
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_scale = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-cold-render-50-to-500") and !ch.ok) failed_scale = true;
+        }
+        try std.testing.expect(failed_scale);
+    }
 }

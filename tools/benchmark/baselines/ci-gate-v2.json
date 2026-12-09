@@ -1,12 +1,12 @@
 {
   "format": "boris-benchmark-baseline",
-  "schema_version": 1,
-  "name": "ci-gate-v1",
+  "schema_version": 2,
+  "name": "ci-gate-v2",
   "provenance": {
-    "updated_at_utc": "2026-12-09T01:00:54Z",
-    "commit": "a9096ecd7d4e5fc4430a5ad0605ac411abdacc33",
+    "updated_at_utc": "2026-12-09T02:05:01Z",
+    "commit": "cf7e7bb81a1492deaaa4eac389fa0441e55f9442",
     "boris_version": "boris/2026.12.0",
-    "binary_sha256": "a4455b38ff67f5b33e0c6a4315c47dd27ea6250e0e666bfce397ba492573e56b",
+    "binary_sha256": "39bab48a776711ad2ef8ca720149ec0333497232a9f6d9d4ed32ebf39d9bb39f",
     "zig_version": "0.17.1",
     "optimization": "ReleaseFast",
     "jobs": 1,
@@ -15,13 +15,18 @@
     "corpus_version": 2,
     "measured_hosts": [
       {
+        "os": "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
+        "cpu": "unspecified (ubuntu-latest run 48202780360)",
+        "logical_cpus": 4
+      },
+      {
         "os": "Darwin drawmeanelephant.local 27.3.0 Darwin Kernel Version 27.3.0: Sat Nov 14 16:56:10 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T8132 arm64",
         "cpu": "Apple M4",
         "logical_cpus": 10
       }
     ],
-    "update_reason": "Initial CI regression gate baseline seeded from ReleaseFast main (a9096ecd) over corpus v2 (parent:50, parent:500, full-nav:100).",
-    "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh` (or `boris-benchmark --out .zig-cache/bench-refresh --corpus parent:50,parent:500,full-nav:100 --runs 10 --warmup 2 --jobs 1 --optimize ReleaseFast --skip-watch`), then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report <out>/report.json --baseline tools/benchmark/baselines/ci-gate-v1.json --reason \"<why>\"` (pass `--only-tighten` after an optimization win or `--keep-slower` when merging across host classes). Never loosen a baseline to mask an unexplained regression."
+    "update_reason": "Schema v2 paired-ratio migration and tightening from integrated main (after #1225/#1226/#1229/#1234) calibrated with Ubuntu CI run 48202780360 raw dispersion and local ReleaseFast measurement; parent-500-cold-graph-validate-vs-render tightened to post-#1225/#1226/#1229 integrated measurement.",
+    "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh`, then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report .zig-cache/benchmark-gate/report.json --baseline tools/benchmark/baselines/ci-gate-v2.json --reason \"<why>\"`. Loosening any check is refused by default: pass `--only-tighten` after an optimization win, `--keep-slower` when consciously merging across host classes, or `--allow-loosen` only for a deliberate re-anchor. Never loosen a baseline to mask an unexplained regression."
   },
   "host_assumptions": {
     "target_runner": "ubuntu-latest (bounded Linux GitHub Actions runner) and local Linux/macOS developer hosts",
@@ -29,8 +34,9 @@
     "jobs": 1,
     "min_runs": 10,
     "min_warmup": 2,
+    "zig_version_policy": "Require matching Zig major.minor series (0.17.x); allow patch-level drift between CI (0.17.0) and local developer hosts (0.17.1) while recording both versions in gate-result.json and failing closed on minor/major changes.",
     "watch_excluded_reason": "watch-edit is excluded from the first CI regression gate because boris watch uses a 500 ms idle poll and 100 ms debounce (~5x wall-time phase jitter) and does not emit --timings phase attribution; watch correctness and lifecycle remain gated in zig build test, and boris-benchmark still runs watch-edit by default when --skip-watch is not passed.",
-    "wall_time_policy": "No absolute host wall-time assertions. Regression detection combines exact/upper-bound deterministic counters and emitted HTML bytes (zero host noise), within-run dimensionless phase ratios using repeated-run minima (n >= 10) with explicit additive noise floors, and within-run 10x corpus scaling ratios (parent:50 -> parent:500)."
+    "wall_time_policy": "No absolute host wall-time assertions. Regression detection combines exact/upper-bound deterministic counters and emitted HTML bytes (zero host noise), per-iteration paired dimensionless phase ratios (`pairing: per_iteration`, median over n >= 10 non-warmup iterations computed per iteration first for genuine noise cancellation), and cross-corpus 10x scaling ratios (`pairing: unpaired_summary`, median(500p)/median(50p) over n >= 10 non-warmup samples because 50p and 500p run sequentially rather than interleaved)."
   },
   "corpora": [
     {
@@ -237,7 +243,7 @@
       "metric": "hash_bytes",
       "unit": "bytes",
       "comparator": "max",
-      "baseline": 616721,
+      "baseline": 619721,
       "tolerance": 0,
       "tolerance_pct": 5
     },
@@ -578,7 +584,7 @@
       "metric": "hash_bytes",
       "unit": "bytes",
       "comparator": "max",
-      "baseline": 122943,
+      "baseline": 123543,
       "tolerance": 0,
       "tolerance_pct": 5
     },
@@ -647,11 +653,12 @@
       "numerator_metric": "scan_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.015,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0312,
+      "max_multiplier": 1.6,
+      "additive_floor": 0.01
     },
     {
       "id": "parent-500-cold-parse-vs-render",
@@ -661,11 +668,12 @@
       "numerator_metric": "parse_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1675,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.1834,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-render-vs-parse",
@@ -675,11 +683,12 @@
       "numerator_metric": "render_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "parse_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 5.9687,
-      "max_multiplier": 3,
-      "additive_floor": 1
+      "baseline": 6.0318,
+      "max_multiplier": 1.55,
+      "additive_floor": 0.25
     },
     {
       "id": "parent-500-cold-graph-validate-vs-render",
@@ -689,11 +698,12 @@
       "numerator_metric": "graph_validate_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0173,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0025,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.01
     },
     {
       "id": "parent-500-cold-dependency-resolve-vs-render",
@@ -703,11 +713,12 @@
       "numerator_metric": "dependency_resolve_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0429,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.1186,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-fingerprint-vs-render",
@@ -717,11 +728,12 @@
       "numerator_metric": "fingerprint_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0561,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.1938,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-search-vs-render",
@@ -731,11 +743,12 @@
       "numerator_metric": "search_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1713,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.2706,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-link-audit-vs-render",
@@ -745,11 +758,12 @@
       "numerator_metric": "link_audit_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0911,
-      "max_multiplier": 3,
-      "additive_floor": 0.1
+      "baseline": 0.0976,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-inventory-vs-render",
@@ -759,11 +773,12 @@
       "numerator_metric": "inventory_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0925,
-      "max_multiplier": 3,
-      "additive_floor": 0.1
+      "baseline": 0.1006,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-checks-vs-render",
@@ -773,11 +788,12 @@
       "numerator_metric": "checks_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2863,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.5031,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-claims-vs-render",
@@ -787,11 +803,12 @@
       "numerator_metric": "claims_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0115,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0237,
+      "max_multiplier": 1.6,
+      "additive_floor": 0.01
     },
     {
       "id": "parent-500-cold-touches-vs-render",
@@ -801,11 +818,12 @@
       "numerator_metric": "touches_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.03,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0794,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cold-proof-pack-vs-render",
@@ -815,11 +833,12 @@
       "numerator_metric": "proof_pack_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0699,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.2005,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-leaf-render-vs-cold-render",
@@ -829,11 +848,12 @@
       "numerator_metric": "render_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.004,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0097,
+      "max_multiplier": 1.75,
+      "additive_floor": 0.008
     },
     {
       "id": "parent-500-leaf-dependency-expand-vs-cold-render",
@@ -843,11 +863,12 @@
       "numerator_metric": "dependency_expand_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0005,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0021,
+      "max_multiplier": 2.0,
+      "additive_floor": 0.005
     },
     {
       "id": "parent-500-leaf-fingerprint-vs-cold-render",
@@ -857,11 +878,12 @@
       "numerator_metric": "fingerprint_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2266,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.3223,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-leaf-total-vs-cold-total",
@@ -871,11 +893,12 @@
       "numerator_metric": "timings_total_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "timings_total_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.5954,
-      "max_multiplier": 1.8,
-      "additive_floor": 0.15
+      "baseline": 0.7255,
+      "max_multiplier": 1.35,
+      "additive_floor": 0.05
     },
     {
       "id": "parent-500-cascade-dependency-expand-vs-cold-render",
@@ -885,11 +908,12 @@
       "numerator_metric": "dependency_expand_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0546,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.1449,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-cascade-fingerprint-vs-cold-render",
@@ -899,11 +923,12 @@
       "numerator_metric": "fingerprint_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2623,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.3221,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "parent-500-include-dependency-expand-vs-cold-render",
@@ -913,11 +938,12 @@
       "numerator_metric": "dependency_expand_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.543,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 1.2512,
+      "max_multiplier": 1.4,
+      "additive_floor": 0.02
     },
     {
       "id": "full-nav-100-leaf-render-vs-cold-render",
@@ -927,11 +953,12 @@
       "numerator_metric": "render_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0167,
-      "max_multiplier": 3,
-      "additive_floor": 0.08
+      "baseline": 0.0331,
+      "max_multiplier": 1.6,
+      "additive_floor": 0.01
     },
     {
       "id": "full-nav-100-cold-search-vs-render",
@@ -941,11 +968,12 @@
       "numerator_metric": "search_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2503,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.5091,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "full-nav-100-cold-link-audit-vs-render",
@@ -955,11 +983,12 @@
       "numerator_metric": "link_audit_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1827,
-      "max_multiplier": 3,
-      "additive_floor": 0.15
+      "baseline": 0.4039,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     },
     {
       "id": "full-nav-100-cold-checks-vs-render",
@@ -969,11 +998,12 @@
       "numerator_metric": "checks_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.5577,
-      "max_multiplier": 3,
-      "additive_floor": 0.2
+      "baseline": 1.6817,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.05
     },
     {
       "id": "full-nav-100-cold-proof-pack-vs-render",
@@ -983,11 +1013,12 @@
       "numerator_metric": "proof_pack_ms",
       "denominator_scenario": "cold",
       "denominator_metric": "render_ms",
-      "statistic": "min",
+      "pairing": "per_iteration",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0897,
-      "max_multiplier": 3,
-      "additive_floor": 0.1
+      "baseline": 0.235,
+      "max_multiplier": 1.45,
+      "additive_floor": 0.015
     }
   ],
   "scaling_checks": [
@@ -998,11 +1029,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "parse_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.7326,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 9.7201,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-render-50-to-500",
@@ -1011,11 +1043,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "render_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.8837,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 12.6602,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-search-50-to-500",
@@ -1024,11 +1057,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "search_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.446,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 9.2523,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-link-audit-50-to-500",
@@ -1037,11 +1071,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "link_audit_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.278,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 10.1283,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-inventory-50-to-500",
@@ -1050,11 +1085,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "inventory_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.3467,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 8.7308,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-checks-50-to-500",
@@ -1063,11 +1099,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "checks_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.4423,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 9.0038,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-proof-pack-50-to-500",
@@ -1076,11 +1113,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "proof_pack_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 4.6686,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 6.5816,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cold-total-50-to-500",
@@ -1089,11 +1127,12 @@
       "large_pages": 500,
       "scenario": "cold",
       "metric": "timings_total_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.8148,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 9.9745,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-leaf-fingerprint-50-to-500",
@@ -1102,11 +1141,12 @@
       "large_pages": 500,
       "scenario": "incremental-leaf",
       "metric": "fingerprint_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.6853,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 10.7793,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-leaf-total-50-to-500",
@@ -1115,11 +1155,12 @@
       "large_pages": 500,
       "scenario": "incremental-leaf",
       "metric": "timings_total_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 6.2279,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 7.6182,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cascade-fingerprint-50-to-500",
@@ -1128,11 +1169,12 @@
       "large_pages": 500,
       "scenario": "incremental-cascade",
       "metric": "fingerprint_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.5335,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 10.295,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cascade-render-50-to-500",
@@ -1141,11 +1183,12 @@
       "large_pages": 500,
       "scenario": "incremental-cascade",
       "metric": "render_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 11.9271,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 12.5571,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-cascade-total-50-to-500",
@@ -1154,11 +1197,12 @@
       "large_pages": 500,
       "scenario": "incremental-cascade",
       "metric": "timings_total_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.794,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 8.9518,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-include-dependency-expand-50-to-500",
@@ -1167,11 +1211,12 @@
       "large_pages": 500,
       "scenario": "incremental-include",
       "metric": "dependency_expand_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 102.3892,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 96.8011,
+      "max_multiplier": 1.5,
+      "additive_floor": 5.0
     },
     {
       "id": "parent-include-render-50-to-500",
@@ -1180,11 +1225,12 @@
       "large_pages": 500,
       "scenario": "incremental-include",
       "metric": "render_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.3007,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 12.5313,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     },
     {
       "id": "parent-include-total-50-to-500",
@@ -1193,11 +1239,12 @@
       "large_pages": 500,
       "scenario": "incremental-include",
       "metric": "timings_total_ms",
-      "statistic": "min",
+      "pairing": "unpaired_summary",
+      "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.1917,
-      "max_multiplier": 2.5,
-      "additive_floor": 10
+      "baseline": 10.7988,
+      "max_multiplier": 1.6,
+      "additive_floor": 2.0
     }
   ]
 }

@@ -127,9 +127,9 @@ verified. Do not check an item because a design doc exists.
       (wired into the bounded Linux `benchmark-gate` CI lane) builds and runs
       `boris` in `ReleaseFast` over the deterministic corpus v2
       (`parent:50`, `parent:500`, `full-nav:100`), gates exact/upper-bound
-      counters, required `--timings` phases, within-run phase ratios, and 10×
-      scaling ratios against
-      [`tools/benchmark/baselines/ci-gate-v1.json`](../tools/benchmark/baselines/ci-gate-v1.json),
+      counters, required `--timings` phases, per-iteration paired phase ratios,
+      and 10× scaling ratios against
+      [`tools/benchmark/baselines/ci-gate-v2.json`](../tools/benchmark/baselines/ci-gate-v2.json),
       retains `report.json`, `environment.json`, `gate-result.json`, and raw
       logs on failure, and provides an auditable `update-baseline` maintenance
       command; see [`tools/benchmark/README.md`](../tools/benchmark/README.md)

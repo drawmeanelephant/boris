@@ -359,8 +359,9 @@ Reports include raw samples, warmup, median/min/max spread, machine details,
 build mode, worker count, and binary provenance. The ReleaseFast performance
 regression gate (`bash scripts/gate-benchmark.sh`, wired into the bounded Linux
 `benchmark-gate` CI lane) checks deterministic counters, required phases,
-within-run phase ratios, and 10× corpus scaling against the checked-in baseline
-([`tools/benchmark/baselines/ci-gate-v1.json`](tools/benchmark/baselines/ci-gate-v1.json))
+per-iteration paired phase ratios, and 10× corpus scaling against the checked-in
+baseline
+([`tools/benchmark/baselines/ci-gate-v2.json`](tools/benchmark/baselines/ci-gate-v2.json))
 and retains full report and log artifacts on failure. Cross-generator
 comparisons and publishable comparative claims remain pending.
 

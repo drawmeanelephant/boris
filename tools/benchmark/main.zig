@@ -125,6 +125,7 @@ const UpdateCliOptions = struct {
     host_assumptions: ?[]const u8 = null,
     keep_slower: bool = false,
     only_tighten: bool = false,
+    allow_loosen: bool = false,
     allow_dirty: bool = false,
 };
 const parent_layout_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{title}}</title></head><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>\n";
@@ -479,15 +480,39 @@ const Runner = struct {
         if (builtin.os.tag == .windows) return r.powerShell("[System.Environment]::OSVersion.VersionString + '; arch=' + $env:PROCESSOR_ARCHITECTURE");
         return r.command(&.{ "uname", "-a" });
     }
+    fn readProcFile(r: *Runner, p: []const u8) ![]const u8 {
+        var file = try cwd().openFile(r.io, p, .{});
+        defer file.close(r.io);
+        var reader_buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(r.io, &reader_buf);
+        var out: std.ArrayList(u8) = .empty;
+        var chunk: [4096]u8 = undefined;
+        while (out.items.len < 1024 * 1024) {
+            const n = reader.interface.readSliceShort(&chunk) catch break;
+            if (n == 0) break;
+            try out.appendSlice(r.a, chunk[0..n]);
+        }
+        return out.toOwnedSlice(r.a);
+    }
     fn cpuDescription(r: *Runner) ![]const u8 {
         if (builtin.os.tag == .macos) return r.command(&.{ "sysctl", "-n", "machdep.cpu.brand_string" });
         if (builtin.os.tag == .windows) return r.powerShell("(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)");
-        return r.read("/proc/cpuinfo");
+        const raw = r.readProcFile("/proc/cpuinfo") catch return "unknown (linux)";
+        defer r.a.free(raw);
+        if (extractProcField(raw, &.{ "model name", "Model Name", "Hardware", "Processor" })) |val| {
+            return r.a.dupe(u8, val);
+        }
+        return "unknown (linux)";
     }
     fn ramDescription(r: *Runner) ![]const u8 {
         if (builtin.os.tag == .macos) return r.command(&.{ "sysctl", "-n", "hw.memsize" });
         if (builtin.os.tag == .windows) return r.powerShell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory");
-        return r.read("/proc/meminfo");
+        const raw = r.readProcFile("/proc/meminfo") catch return "unknown (linux)";
+        defer r.a.free(raw);
+        if (extractProcField(raw, &.{"MemTotal"})) |val| {
+            return r.a.dupe(u8, val);
+        }
+        return "unknown (linux)";
     }
     fn windowsLoadDescription(r: *Runner) ![]const u8 {
         const uptime = try r.powerShell("$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; 'uptime_seconds=' + [math]::Round($u.TotalSeconds,0)");
@@ -866,6 +891,19 @@ fn parseCheckOptions(args: []const [:0]const u8) !CheckCliOptions {
         .scaling_factor = scaling_factor,
     };
 }
+fn extractProcField(text: []const u8, keys: []const []const u8) ?[]const u8 {
+    for (keys) |wanted| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const key = std.mem.trim(u8, line[0..colon], " \t\r");
+            if (!std.mem.eql(u8, key, wanted)) continue;
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t\r");
+            if (value.len > 0) return value;
+        }
+    }
+    return null;
+}
 fn parseUpdateOptions(args: []const [:0]const u8) !UpdateCliOptions {
     var report: []const u8 = "";
     var baseline: []const u8 = "";
@@ -873,6 +911,7 @@ fn parseUpdateOptions(args: []const [:0]const u8) !UpdateCliOptions {
     var host_assumptions: ?[]const u8 = null;
     var keep_slower = false;
     var only_tighten = false;
+    var allow_loosen = false;
     var allow_dirty = false;
     var i: usize = 2;
     while (i < args.len) {
@@ -884,6 +923,11 @@ fn parseUpdateOptions(args: []const [:0]const u8) !UpdateCliOptions {
         }
         if (std.mem.eql(u8, key, "--only-tighten")) {
             only_tighten = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "--allow-loosen")) {
+            allow_loosen = true;
             i += 1;
             continue;
         }
@@ -907,7 +951,10 @@ fn parseUpdateOptions(args: []const [:0]const u8) !UpdateCliOptions {
             return error.UnknownOption;
     }
     if (report.len == 0 or baseline.len == 0 or std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.MissingRequiredOption;
-    if (keep_slower and only_tighten) return error.ConflictingUpdateModes;
+    const mode_count: u8 = @as(u8, @intFromBool(keep_slower)) +
+        @as(u8, @intFromBool(only_tighten)) +
+        @as(u8, @intFromBool(allow_loosen));
+    if (mode_count > 1) return error.ConflictingUpdateModes;
     return .{
         .report = report,
         .baseline = baseline,
@@ -915,6 +962,7 @@ fn parseUpdateOptions(args: []const [:0]const u8) !UpdateCliOptions {
         .host_assumptions = host_assumptions,
         .keep_slower = keep_slower,
         .only_tighten = only_tighten,
+        .allow_loosen = allow_loosen,
         .allow_dirty = allow_dirty,
     };
 }
@@ -965,6 +1013,7 @@ fn runUpdateBaselineCommand(a: std.mem.Allocator, io: Io, opts: UpdateCliOptions
         .host_assumptions_runner = opts.host_assumptions,
         .keep_slower = opts.keep_slower,
         .only_tighten = opts.only_tighten,
+        .allow_loosen = opts.allow_loosen,
         .allow_dirty = opts.allow_dirty,
     });
     const tmp_path = try std.fmt.allocPrint(a, "{s}.tmp", .{opts.baseline});
@@ -982,7 +1031,7 @@ fn printUsage() void {
         \\  boris-benchmark check --report REPORT.json --baseline BASELINE.json [--out VERDICT.json]
         \\                  [--ratio-factor FLOAT] [--scaling-factor FLOAT]
         \\  boris-benchmark update-baseline --report REPORT.json --baseline BASELINE.json --reason TEXT
-        \\                  [--host-assumptions TEXT] [--keep-slower | --only-tighten] [--allow-dirty]
+        \\                  [--host-assumptions TEXT] [--only-tighten | --allow-loosen | --keep-slower] [--allow-dirty]
         \\Requires Zig, git, curl (for watch); Linux/macOS/Windows. Default sizes: 50, 500, 2000. Default profile: parent.
         \\
     , .{});
@@ -1016,7 +1065,11 @@ pub fn main(init: std.process.Init) u8 {
             return 2;
         };
         runUpdateBaselineCommand(a, init.io, update_opts) catch |err| {
-            std.debug.print("boris-benchmark update-baseline: {s}\n", .{@errorName(err)});
+            if (err == error.BaselineLooseningRequiresOptIn) {
+                std.debug.print("boris-benchmark update-baseline: {s} (pass --allow-loosen to accept slower values, --keep-slower to merge host classes, or --only-tighten to keep stricter limits)\n", .{@errorName(err)});
+            } else {
+                std.debug.print("boris-benchmark update-baseline: {s}\n", .{@errorName(err)});
+            }
             return 2;
         };
         return 0;
@@ -1096,9 +1149,20 @@ test "corpus spec, skip-watch, and gate subcommand options validate cleanly" {
 
     try std.testing.expectError(error.MissingRequiredOption, parseUpdateOptions(&.{ "bench", "update-baseline", "--report", "r.json", "--baseline", "b.json" }));
     try std.testing.expectError(error.ConflictingUpdateModes, parseUpdateOptions(&.{ "bench", "update-baseline", "--report", "r.json", "--baseline", "b.json", "--reason", "refresh", "--keep-slower", "--only-tighten" }));
+    try std.testing.expectError(error.ConflictingUpdateModes, parseUpdateOptions(&.{ "bench", "update-baseline", "--report", "r.json", "--baseline", "b.json", "--reason", "refresh", "--allow-loosen", "--only-tighten" }));
+    try std.testing.expectError(error.ConflictingUpdateModes, parseUpdateOptions(&.{ "bench", "update-baseline", "--report", "r.json", "--baseline", "b.json", "--reason", "refresh", "--allow-loosen", "--keep-slower" }));
     const upd = try parseUpdateOptions(&.{ "bench", "update-baseline", "--report", "r.json", "--baseline", "b.json", "--reason", "refresh", "--keep-slower" });
     try std.testing.expect(upd.keep_slower);
     try std.testing.expect(!upd.only_tighten);
+    try std.testing.expect(!upd.allow_loosen);
+    const upd_loosen = try parseUpdateOptions(&.{ "bench", "update-baseline", "--report", "r.json", "--baseline", "b.json", "--reason", "re-anchor", "--allow-loosen" });
+    try std.testing.expect(upd_loosen.allow_loosen);
+    try std.testing.expect(!upd_loosen.keep_slower);
+
+    const cpu_info = "processor\t: 0\nmodel name\t: AMD EPYC 7763 64-Core Processor\n";
+    try std.testing.expectEqualStrings("AMD EPYC 7763 64-Core Processor", extractProcField(cpu_info, &.{ "model name", "Hardware" }).?);
+    const mem_info = "MemTotal:       16384000 kB\nMemFree:        12000000 kB\n";
+    try std.testing.expectEqualStrings("16384000 kB", extractProcField(mem_info, &.{"MemTotal"}).?);
 }
 
 test "check and update-baseline refuse directories containing an INCOMPLETE marker" {
