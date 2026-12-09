@@ -92,6 +92,22 @@ Two layout profiles are supported via `--profile`:
 - `both`: runs both profiles in one report, tagged by `profile` on every corpus
   digest, sample, and summary.
 
+**Why `parent` remains the default (#1210):** the benchmark parent hierarchy is
+a flat star (one root Trunk `page-0` with `N − 1` direct Satellites). Putting
+whole-site `{{nav}}` into that corpus causes quadratic `O(N²)` HTML output
+amplification that dominates build time, search indexing, link auditing, and
+publication checks instead of measuring per-page compiler throughput. The
+optional `full-nav` profile intentionally isolates that worst-case
+amplification; it is not the default compiler-throughput baseline. Neither
+`{{nav depth=2}}` nor `{{nav scope=section}}` bounds this single-Trunk star
+(all `N − 1` Satellites sit at level 2 inside the single section).
+Navigation-density comparisons across realistic multi-Trunk shapes belong in
+[`tools/testdata-generator`](../testdata-generator/README.md), whose guide
+forest (≤ 24 pages per guide Trunk) separates whole-site `readme-realistic-v1`
+(`{{nav}}`), section-scoped `section-nav-v1` (`{{nav scope=section}}`), and
+direct-children `bounded-nav-v1` (`{{breadcrumb}} {{children}}`) on the same
+deterministic corpus shape.
+
 Corpus version 2 hashes initial page bytes in numeric order, then the shared
 include and layout bytes. The retained content contains the final watch
 revision; regenerate to recover the initial digest.

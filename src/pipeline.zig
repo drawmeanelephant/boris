@@ -969,6 +969,7 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         .failure = .none,
     };
     errdefer result.deinit();
+    errdefer if (options.timings) |t| t.stopAll();
 
     const retain = result.arena.allocator();
     result.content_root = try retain.dupe(u8, options.content_root);
@@ -1011,83 +1012,84 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         break :blk source_provider.Provider{ .dir = &dir_adapter.? };
     };
 
-    if (options.timings) |t| t.start(.scan);
-    sources.scan(&scan_list) catch |err| switch (err) {
-        error.ContentDirMissing => {
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = .EIO,
-                .message = try std.fmt.allocPrint(retain, "content root \"{s}\" not found or not a directory", .{options.content_root}),
-                .remediation = try retain.dupe(u8, "Create the content directory, pass --input=DIR, or run boris init for a starter site"),
-            });
-            result.failure = .io;
-            diag.sortDiagnostics(result.diagnostics.items);
-            return result;
-        },
-        error.SymlinkRejected, error.SymlinkCycle => {
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = .EIO,
-                .message = try std.fmt.allocPrint(retain, "content tree rejected symlink policy under \"{s}\": {s}", .{ options.content_root, @errorName(err) }),
-                .remediation = try retain.dupe(u8, "Remove symlinks under the content root (v0.1 does not follow them)"),
-            });
-            result.failure = .content;
-            diag.sortDiagnostics(result.diagnostics.items);
-            return result;
-        },
-        error.InvalidPath => {
-            // The scanner records the offending walk path on the page list
-            // (#851); name it so the author need not bisect the content tree.
-            const message = if (scan_list.invalid_path) |p|
-                try std.fmt.allocPrint(retain, "{s}: not a valid page path", .{p})
-            else
-                try retain.dupe(u8, "content path or entity id cannot be canonicalized");
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = .EINVALIDPATH,
-                .message = message,
-                .remediation = try retain.dupe(u8, "Rename the file; page paths cannot contain spaces, '..', or absolute segments"),
-            });
-            result.failure = .content;
-            diag.sortDiagnostics(result.diagnostics.items);
-            return result;
-        },
-        error.InputFormatMismatch => {
-            // Name the offending family so the fix (--cooklang / --textile)
-            // is visible without trial and error (#744). The probe runs only
-            // against a real content directory; injected memory sources keep
-            // the requested-mode wording. The code follows the offending
-            // family per docs/contracts/scanner.md.
-            const offender: ?identity.ContentKind = if (dir_adapter) |*d|
-                scanner.probeForeignFamily(io, d.dir, options.input_format)
-            else
-                null;
-            const guidance = scanner.modeMismatchGuidance(options.input_format, offender);
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = guidance.code,
-                .message = try retain.dupe(u8, guidance.message),
-                .remediation = try retain.dupe(u8, guidance.remediation),
-            });
-            result.failure = .content;
-            diag.sortDiagnostics(result.diagnostics.items);
-            return result;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = .EIO,
-                .message = try std.fmt.allocPrint(retain, "discovery failed: {s}", .{@errorName(err)}),
-                .remediation = try retain.dupe(u8, "Check filesystem permissions and path spelling"),
-            });
-            result.failure = .io;
-            diag.sortDiagnostics(result.diagnostics.items);
-            return result;
-        },
-    };
-
-    if (options.timings) |t| t.stop(.scan);
+    {
+        if (options.timings) |t| t.start(.scan);
+        defer if (options.timings) |t| t.stop(.scan);
+        sources.scan(&scan_list) catch |err| switch (err) {
+            error.ContentDirMissing => {
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = .EIO,
+                    .message = try std.fmt.allocPrint(retain, "content root \"{s}\" not found or not a directory", .{options.content_root}),
+                    .remediation = try retain.dupe(u8, "Create the content directory, pass --input=DIR, or run boris init for a starter site"),
+                });
+                result.failure = .io;
+                diag.sortDiagnostics(result.diagnostics.items);
+                return result;
+            },
+            error.SymlinkRejected, error.SymlinkCycle => {
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = .EIO,
+                    .message = try std.fmt.allocPrint(retain, "content tree rejected symlink policy under \"{s}\": {s}", .{ options.content_root, @errorName(err) }),
+                    .remediation = try retain.dupe(u8, "Remove symlinks under the content root (v0.1 does not follow them)"),
+                });
+                result.failure = .content;
+                diag.sortDiagnostics(result.diagnostics.items);
+                return result;
+            },
+            error.InvalidPath => {
+                // The scanner records the offending walk path on the page list
+                // (#851); name it so the author need not bisect the content tree.
+                const message = if (scan_list.invalid_path) |p|
+                    try std.fmt.allocPrint(retain, "{s}: not a valid page path", .{p})
+                else
+                    try retain.dupe(u8, "content path or entity id cannot be canonicalized");
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = .EINVALIDPATH,
+                    .message = message,
+                    .remediation = try retain.dupe(u8, "Rename the file; page paths cannot contain spaces, '..', or absolute segments"),
+                });
+                result.failure = .content;
+                diag.sortDiagnostics(result.diagnostics.items);
+                return result;
+            },
+            error.InputFormatMismatch => {
+                // Name the offending family so the fix (--cooklang / --textile)
+                // is visible without trial and error (#744). The probe runs only
+                // against a real content directory; injected memory sources keep
+                // the requested-mode wording. The code follows the offending
+                // family per docs/contracts/scanner.md.
+                const offender: ?identity.ContentKind = if (dir_adapter) |*d|
+                    scanner.probeForeignFamily(io, d.dir, options.input_format)
+                else
+                    null;
+                const guidance = scanner.modeMismatchGuidance(options.input_format, offender);
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = guidance.code,
+                    .message = try retain.dupe(u8, guidance.message),
+                    .remediation = try retain.dupe(u8, guidance.remediation),
+                });
+                result.failure = .content;
+                diag.sortDiagnostics(result.diagnostics.items);
+                return result;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = .EIO,
+                    .message = try std.fmt.allocPrint(retain, "discovery failed: {s}", .{@errorName(err)}),
+                    .remediation = try retain.dupe(u8, "Check filesystem permissions and path spelling"),
+                });
+                result.failure = .io;
+                diag.sortDiagnostics(result.diagnostics.items);
+                return result;
+            },
+        };
+    }
     logCompile(options.quiet, "boris: roll  parsing {d} page(s)\n", .{scan_list.len()});
 
     // --- 2–3. Read, parse, promote durable metadata only --------------------
@@ -2572,6 +2574,59 @@ test "compile with a --timings recorder records core phases and counters" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, report, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("boris-timings", parsed.value.object.get("format").?.string);
+}
+
+test "timings: IR phases do not overlap or absorb later work" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try outRel(gpa, &tmp, "timings-ir-scope");
+    defer gpa.free(out);
+
+    var recorder = timings.Recorder.init(io);
+    var result = try run(io, gpa, .{
+        .content_root = "docs/contracts/fixtures/valid/content",
+        .out_dir = out,
+        .quiet = true,
+        .timings = &recorder,
+    });
+    defer result.deinit();
+    const total_ns = recorder.totalNs();
+    try std.testing.expect(result.ok);
+
+    // Every phase is a disjoint sub-interval of the same monotonic clock span,
+    // so descheduling inflates phases and total together and can never create
+    // an active-phase overlap or push the sum above total_ns. Pairwise phase
+    // ordering is intentionally not asserted on this tiny 3-page IR fixture.
+    try std.testing.expectEqual(@as(u64, 0), recorder.overlap_count);
+    try std.testing.expect(recorder.first_overlap == null);
+    try std.testing.expectEqual(@as(usize, 0), recorder.activePhaseCount());
+    try std.testing.expect(recorder.sumPhaseNs() <= total_ns);
+
+    for ([_]timings.Phase{ .scan, .parse, .graph_validate, .dependency_resolve }) |phase| {
+        try std.testing.expect(recorder.ever_started[@backingInt(phase)]);
+    }
+    for ([_]timings.Phase{ .fingerprint, .dependency_expand, .render }) |phase| {
+        try std.testing.expect(!recorder.ever_started[@backingInt(phase)]);
+        try std.testing.expectEqual(@as(u64, 0), recorder.phaseNs(phase));
+    }
+
+    // Early scan errors close the active timer rather than leaving it running.
+    var err_rec = timings.Recorder.init(io);
+    var bad = try compile(io, gpa, .{
+        .content_root = "docs/contracts/fixtures/valid/content",
+        .input_format = .cook,
+        .quiet = true,
+        .timings = &err_rec,
+    });
+    defer bad.deinit();
+    const err_total = err_rec.totalNs();
+    try std.testing.expect(!bad.ok);
+    try std.testing.expect(err_rec.ever_started[@backingInt(timings.Phase.scan)]);
+    try std.testing.expectEqual(@as(u64, 0), err_rec.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), err_rec.activePhaseCount());
+    try std.testing.expect(err_rec.sumPhaseNs() <= err_total);
 }
 
 test "source model render exposes canonical identity, edges, and provenance" {

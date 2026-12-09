@@ -33,14 +33,16 @@ pub const Profile = struct {
     default_barbs: []const barbs.Kind,
     /// Which site-navigation slot the generated theme requests. `.full` asks
     /// Boris for the recursive whole-graph `{{nav}}` (anchors grow with page
-    /// count); `.children` bounds per-page navigation to breadcrumb plus direct
-    /// children so scale corpora measure the compiler instead of the nav (#729).
+    /// count); `.section` scopes `{{nav scope=section}}` to the owning root
+    /// Trunk (anchors stay bounded by section size); `.children` bounds
+    /// per-page navigation to breadcrumb plus direct children so scale corpora
+    /// measure the compiler instead of the nav (#729, #1210).
     nav: NavDensity = .full,
     owns_name: bool = false,
     owns_description: bool = false,
     owns_barbs: bool = false,
 
-    pub const NavDensity = enum { full, children };
+    pub const NavDensity = enum { full, section, children };
 
     pub fn deinit(self: *Profile, allocator: std.mem.Allocator) void {
         if (self.owns_name) allocator.free(self.name);
@@ -106,6 +108,14 @@ pub fn builtinProfile(name: []const u8) ?Profile {
         .style = .readme,
         .include_assets = true,
         .default_barbs = &mild_barbs,
+    };
+    if (std.mem.eql(u8, name, "section-nav-v1")) return .{
+        .name = "section-nav-v1",
+        .description = "README-shaped pages whose theme scopes navigation to the current root Trunk section ({{nav scope=section}}), keeping per-page anchors bounded by section size as the corpus grows",
+        .style = .readme,
+        .include_assets = true,
+        .default_barbs = &readme_barbs,
+        .nav = .section,
     };
     if (std.mem.eql(u8, name, "bounded-nav-v1")) return .{
         .name = "bounded-nav-v1",
@@ -522,12 +532,14 @@ fn writeTheme(
     return writeThemeWithNav(io, fixture, allocator, inventory, external_path, invalid, .full);
 }
 
-/// `.full` requests Boris's recursive whole-graph `{{nav}}`; `.children`
-/// bounds per-page navigation to breadcrumb plus direct children (#729).
+/// `.full` requests Boris's recursive whole-graph `{{nav}}`; `.section`
+/// requests section-scoped `{{nav scope=section}}`; `.children` bounds
+/// per-page navigation to breadcrumb plus direct children (#729, #1210).
 pub fn builtinLayout(nav_density: Profile.NavDensity, invalid: bool) []const u8 {
     if (invalid) return "<!doctype html>\n<html><body><main>{{title}}</main></body></html>\n";
     return switch (nav_density) {
         .full => "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{title}}</title><link rel=\"stylesheet\" href=\"{{asset-url assets/css/docs.css}}\"></head><body><nav>{{nav}}</nav><main>{{content}}</main><footer>{{footer}}</footer></body></html>\n",
+        .section => "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{title}}</title><link rel=\"stylesheet\" href=\"{{asset-url assets/css/docs.css}}\"></head><body><nav>{{nav scope=section}}</nav><main>{{content}}</main><footer>{{footer}}</footer></body></html>\n",
         .children => "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{title}}</title><link rel=\"stylesheet\" href=\"{{asset-url assets/css/docs.css}}\"></head><body><nav>{{breadcrumb}} {{children}}</nav><main>{{content}}</main><footer>{{footer}}</footer></body></html>\n",
     };
 }
@@ -1810,6 +1822,7 @@ fn jsonStringOr(object: std.json.ObjectMap, key: []const u8, fallback: []const u
 
 fn parseNavDensity(value: []const u8) !Profile.NavDensity {
     if (std.mem.eql(u8, value, "full")) return .full;
+    if (std.mem.eql(u8, value, "section")) return .section;
     if (std.mem.eql(u8, value, "children")) return .children;
     return error.InvalidProfile;
 }
@@ -1871,23 +1884,41 @@ test "builtin profiles expose ideal, nightmare, and preserved cases" {
     try std.testing.expectEqual(@as(usize, 8), builtinProfile("mild-poison-v1").?.default_barbs.len);
 }
 
-test "bounded-nav profile bounds the generated theme's navigation slots" {
+test "bounded-nav and section-nav profiles bound the generated theme's navigation slots" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
     const bounded = builtinProfile("bounded-nav-v1").?;
     try std.testing.expectEqual(Profile.NavDensity.children, bounded.nav);
+    const section = builtinProfile("section-nav-v1").?;
+    try std.testing.expectEqual(Profile.NavDensity.section, section.nav);
     try std.testing.expect(builtinProfile("readme-realistic-v1").?.nav == .full);
 
-    // Full nav requests the recursive whole-graph slot; bounded nav must not.
+    // Full nav requests the recursive whole-graph slot; section scopes to the
+    // owning root trunk; bounded nav requests breadcrumb + direct children.
     try std.testing.expect(std.mem.indexOf(u8, builtinLayout(.full, false), "{{nav}}") != null);
+    const section_layout = builtinLayout(.section, false);
+    try std.testing.expect(std.mem.indexOf(u8, section_layout, "{{nav scope=section}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section_layout, "{{nav}}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, section_layout, "{{content}}") != null);
+    try std.testing.expect(std.mem.endsWith(u8, section_layout, "</body></html>\n"));
+
     const bounded_layout = builtinLayout(.children, false);
     try std.testing.expect(std.mem.indexOf(u8, bounded_layout, "{{breadcrumb}}") != null);
     try std.testing.expect(std.mem.indexOf(u8, bounded_layout, "{{children}}") != null);
     try std.testing.expect(std.mem.indexOf(u8, bounded_layout, "{{nav}}") == null);
-    // Both variants keep the required content marker and stay one-line stable.
     try std.testing.expect(std.mem.indexOf(u8, bounded_layout, "{{content}}") != null);
     try std.testing.expect(std.mem.endsWith(u8, bounded_layout, "</body></html>\n"));
 
     // Invalid-theme layouts are independent of nav density.
+    try std.testing.expectEqualStrings(builtinLayout(.full, true), builtinLayout(.section, true));
     try std.testing.expectEqualStrings(builtinLayout(.full, true), builtinLayout(.children, true));
+
+    // Checked-in JSON profile parses with matching section density.
+    var loaded = try loadProfile(a, io, "profiles/section-nav-v1.json");
+    defer loaded.deinit(a);
+    try std.testing.expectEqualStrings("section-nav-v1", loaded.name);
+    try std.testing.expectEqual(Profile.NavDensity.section, loaded.nav);
+    try std.testing.expectError(error.InvalidProfile, parseNavDensity("site"));
 }
 
 test "asset-excluded profiles do not emit dangling generated image references" {
