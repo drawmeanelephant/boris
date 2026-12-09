@@ -166,9 +166,13 @@ pub fn copyToStage(
 ) !void {
     var dir = try cwd.openDir(io, static_dir_rel, .{});
     defer dir.close(io);
+    var last_parent: []const u8 = "";
     for (entries) |entry| {
         if (std.fs.path.dirname(entry.rel_path)) |parent| {
-            if (parent.len > 0) try stage_dir.createDirPath(io, parent);
+            if (parent.len > 0 and !std.mem.eql(u8, parent, last_parent)) {
+                try stage_dir.createDirPath(io, parent);
+                last_parent = parent;
+            }
         }
         try dir.copyFile(entry.rel_path, stage_dir, entry.rel_path, io, .{ .replace = true });
     }

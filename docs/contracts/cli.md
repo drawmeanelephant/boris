@@ -589,7 +589,8 @@ The report uses the versioned `boris-timings` schema:
     "scan": 123456,
     "fingerprint": 234567,
     "dependency_expand": 34567,
-    "render": 654321
+    "render": 654321,
+    "stage_commit": 45678
   },
   "counters": {
     "page_reads": 4,
@@ -601,7 +602,10 @@ The report uses the versioned `boris-timings` schema:
     "cached_page_skips": 0,
     "output_reads": 4,
     "output_hashes": 3,
-    "committed_files": 3
+    "committed_files": 3,
+    "staged_page_writes": 1,
+    "unchanged_page_reuses": 0,
+    "stage_renames": 3
   },
   "totalNs": 44142167
 }
@@ -609,14 +613,17 @@ The report uses the versioned `boris-timings` schema:
 
 `phases` contains only phases that ran, in canonical order: `scan`, `parse`,
 `graph_validate`, `dependency_resolve`, `fingerprint`, `dependency_expand`,
-`render`, `heading_harvest`, `search`, `link_audit`, `inventory`, `checks`,
-`claims`, `touches`, `proof_pack`. IR, RAG, context, llms, and RSS modes stop
-at the compiler-core phases; the HTML publication phases are recorded on the
-HTML path. `dependency_expand` runs in every incremental HTML build to
-attribute reverse-dependency expansion (including builds where no pages are
-dirty); non-incremental and non-HTML builds omit it. Durations and `totalNs`
-are integer nanoseconds from the monotonic clock, so the shape and key order
-are deterministic even though wall times vary between runs.
+`render`, `heading_harvest`, `search`, `link_audit`, `inventory`,
+`stage_commit`, `checks`, `claims`, `touches`, `proof_pack`. IR, RAG, context,
+llms, and RSS modes stop at the compiler-core phases; the HTML publication
+phases are recorded on the HTML path. `dependency_expand` runs in every
+incremental HTML build to attribute reverse-dependency expansion (including
+builds where no pages are dirty); non-incremental and non-HTML builds omit it.
+`stage_commit` runs when HTML target publication commits its staged tree into
+the target output directory; validation-only, non-HTML, and pre-commit-failed
+builds omit it. Durations and `totalNs` are integer nanoseconds from the
+monotonic clock, so the shape and key order are deterministic even though wall
+times vary between runs.
 
 `counters` always appears with every key in canonical order:
 
@@ -653,16 +660,29 @@ are deterministic even though wall times vary between runs.
   generated Proof Pack JSON digest, and evidence-state recording).
 - `committed_files`: staged files committed into the target output directory by
   the staged payload transaction (including the deferred artifact inventory).
+- `staged_page_writes`: dirty HTML pages actually written into the target
+  staging directory during `render` (`0` in validation-only, non-HTML, and
+  fully cached/reused builds).
+- `unchanged_page_reuses`: dirty HTML pages that were re-rendered, matched
+  their already-verified live target file by exact length and SHA-256, and
+  skipped staging and commit (`0` on cold builds, shared-include edits that
+  change every page, validation-only runs, and non-HTML runs).
+- `stage_renames`: filesystem rename operations executed to stage and commit
+  the target payload transaction — covering intra-stage atomic replaces of
+  staged files plus commit-time file or whole-tree directory renames into the
+  live target (excluding cross-device copy fallbacks and post-commit evidence
+  reports).
 
 **Schema versioning decision (`schemaVersion: "1"`):** Adding
-`dependency_expand` between `fingerprint` and `render` in `phases` (emitted
-only when incremental expansion runs, preserving the relative order of all
-existing phase keys) and appending `dirty_pages`, `cached_page_skips`,
-`output_reads`, `output_hashes`, and `committed_files` after `fast_path_hits`
-in `counters` (preserving the exact prefix and relative order of all existing
-counter keys) is strictly additive under the
-[Compatibility rule](#compatibility-rule). Every existing key keeps its name,
-type, relative order, and semantics (including `fast_path_hits`), so
+`dependency_expand` between `fingerprint` and `render` and `stage_commit`
+between `inventory` and `checks` in `phases` (each emitted only when that phase
+runs, preserving the relative order of all existing phase keys) and appending
+`dirty_pages`, `cached_page_skips`, `output_reads`, `output_hashes`,
+`committed_files`, `staged_page_writes`, `unchanged_page_reuses`, and
+`stage_renames` after `fast_path_hits` in `counters` (preserving the exact
+prefix and relative order of all existing counter keys) is strictly additive
+under the [Compatibility rule](#compatibility-rule). Every existing key keeps
+its name, type, relative order, and semantics (including `fast_path_hits`), so
 `boris-timings` retains `schemaVersion` `"1"` without breaking existing
 consumers.
 

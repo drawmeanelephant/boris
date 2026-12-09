@@ -484,14 +484,34 @@ When `{{toc}}` is present, after body render (Oliver + Aside stream):
 
 ### API used (Zig 0.17)
 
-1. `Io.Dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true })`
-   — unique temp basename (hex `u64`) in the **destination directory**.
-2. Stack-buffered file writer (`write_buffer_size` = 64 KiB): three `writeAll`s
-   then `flush`.
-3. `Io.File.Atomic.replace(io)` — same-directory rename into the final path
-   (Zig std: `Dir.rename` of temp → dest).
-4. `Atomic.deinit(io)` always: on failure deletes **only** this operation’s temp;
-   after successful replace, temp is already consumed.
+1. Standalone/direct `assemble.writePage*` calls write into their destination
+   directory via `Io.Dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true })`
+   (unique hex `u64` temp basename), stack-buffered segment writes
+   (`write_buffer_size` = 64 KiB) + `flush`, then `Io.File.Atomic.replace(io)`
+   (same-directory rename) with `Atomic.deinit(io)` cleanup on failure.
+2. Staged target publication (`compilePagesInner`) renders dirty pages into the
+   freshly created, private sibling staging tree (`{dist}.boris-stage`) with
+   exclusive direct file creation (`createFile(..., .{ .exclusive = true })`),
+   stack-buffered segment writes, `flush`, and `close` (deleting the partial
+   staged file and discarding the entire staging tree on any error before
+   commit), eliminating the redundant intra-stage rename.
+3. On incremental builds, a dirty page that passed pre-expansion freshness
+   verification (non-symlink parent path and file matching the prior manifest's
+   size and SHA-256) compares its newly assembled segment stream's length and
+   SHA-256 against the verified live file without concatenating in memory and
+   skips staging/commit when the bytes are identical.
+4. Target commit publishes the completed staging tree into the target root:
+   - When the target root did not exist prior to publication, the coordinator
+     re-checks symlink safety along the target path and commits the whole
+     staging tree with a single atomic directory rename (`renamePreserve` /
+     POSIX non-clobbering directory `rename`), falling back to per-file commit
+     if the target appeared concurrently or the filesystem rejects the
+     directory rename.
+   - When the target root already exists, `publishStageTree` walks the staging
+     tree directory by directory, validating and opening each destination
+     subdirectory once with no-follow semantics (`H-03`), renaming staged files
+     into their destination directories, and committing
+     `_boris/proof/artifacts.json` strictly last.
 
 ### Output path derivation
 

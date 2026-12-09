@@ -49,6 +49,14 @@
 //!   evidence-reuse state verification/recording).
 //! - `committed_files`: staged files committed into the target directory by
 //!   the staged payload transaction (including the deferred artifact inventory).
+//! - `staged_page_writes`: dirty HTML pages written into the target staging
+//!   directory during `render`.
+//! - `unchanged_page_reuses`: dirty HTML pages whose assembled bytes matched
+//!   the already-verified live target output (exact length and SHA-256) and
+//!   therefore skipped staging and commit.
+//! - `stage_renames`: filesystem rename operations executed to stage and
+//!   commit the target payload transaction (intra-stage atomic replaces plus
+//!   commit-time file or whole-tree directory renames into the live target).
 
 const std = @import("std");
 const Io = std.Io;
@@ -66,6 +74,7 @@ pub const Phase = enum {
     search,
     link_audit,
     inventory,
+    stage_commit,
     checks,
     claims,
     touches,
@@ -83,6 +92,9 @@ pub const Counter = enum {
     output_reads,
     output_hashes,
     committed_files,
+    staged_page_writes,
+    unchanged_page_reuses,
+    stage_renames,
 };
 
 const PhaseCount = @typeInfo(Phase).@"enum".field_names.len;
@@ -288,6 +300,9 @@ test "renderJson reports only started phases in canonical order" {
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"output_reads\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"output_hashes\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"committed_files\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"staged_page_writes\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"unchanged_page_reuses\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"stage_renames\"") != null);
 
     // Canonical phase order: scan precedes parse.
     const scan_pos = std.mem.indexOf(u8, bytes, "\"scan\"").?;
@@ -301,14 +316,20 @@ test "renderJson reports only started phases in canonical order" {
     const reads_pos = std.mem.indexOf(u8, bytes, "\"output_reads\"").?;
     const hashes_pos = std.mem.indexOf(u8, bytes, "\"output_hashes\"").?;
     const committed_pos = std.mem.indexOf(u8, bytes, "\"committed_files\"").?;
+    const staged_writes_pos = std.mem.indexOf(u8, bytes, "\"staged_page_writes\"").?;
+    const unchanged_reuses_pos = std.mem.indexOf(u8, bytes, "\"unchanged_page_reuses\"").?;
+    const stage_renames_pos = std.mem.indexOf(u8, bytes, "\"stage_renames\"").?;
     try std.testing.expect(fast_pos < dirty_pos);
     try std.testing.expect(dirty_pos < cached_pos);
     try std.testing.expect(cached_pos < reads_pos);
     try std.testing.expect(reads_pos < hashes_pos);
     try std.testing.expect(hashes_pos < committed_pos);
+    try std.testing.expect(committed_pos < staged_writes_pos);
+    try std.testing.expect(staged_writes_pos < unchanged_reuses_pos);
+    try std.testing.expect(unchanged_reuses_pos < stage_renames_pos);
 }
 
-test "renderJson places dependency_expand between fingerprint and render" {
+test "renderJson places dependency_expand between fingerprint and render and stage_commit between inventory and checks" {
     const gpa = std.testing.allocator;
     var recorder = Recorder.init(std.testing.io);
     recorder.start(.fingerprint);
@@ -317,14 +338,26 @@ test "renderJson places dependency_expand between fingerprint and render" {
     recorder.stop(.dependency_expand);
     recorder.start(.render);
     recorder.stop(.render);
+    recorder.start(.inventory);
+    recorder.stop(.inventory);
+    recorder.start(.stage_commit);
+    recorder.stop(.stage_commit);
+    recorder.start(.checks);
+    recorder.stop(.checks);
 
     const bytes = try recorder.renderJson(gpa, "html");
     defer gpa.free(bytes);
     const fp_pos = std.mem.indexOf(u8, bytes, "\"fingerprint\"").?;
     const expand_pos = std.mem.indexOf(u8, bytes, "\"dependency_expand\"").?;
     const render_pos = std.mem.indexOf(u8, bytes, "\"render\"").?;
+    const inv_pos = std.mem.indexOf(u8, bytes, "\"inventory\"").?;
+    const commit_pos = std.mem.indexOf(u8, bytes, "\"stage_commit\"").?;
+    const checks_pos = std.mem.indexOf(u8, bytes, "\"checks\"").?;
     try std.testing.expect(fp_pos < expand_pos);
     try std.testing.expect(expand_pos < render_pos);
+    try std.testing.expect(render_pos < inv_pos);
+    try std.testing.expect(inv_pos < commit_pos);
+    try std.testing.expect(commit_pos < checks_pos);
 }
 
 fn jsonFieldString(json: []const u8, field: []const u8) ![]const u8 {

@@ -497,7 +497,72 @@ pub const WritePageOptions = struct {
     /// When true, flush the temp file then return `error.TestInjectedWriteFailure`
     /// without calling `replace`. Used to prove prior output + temp cleanup.
     fail_before_publish: bool = false,
+    /// When true, the caller guarantees `out_dir` is a freshly created, private
+    /// staging tree discarded wholesale on error. Writes directly to `output_path`
+    /// with exclusive creation instead of an intra-stage temp+rename; the
+    /// surrounding stage commit still publishes into the live target atomically.
+    direct_stage: bool = false,
 };
+
+fn writeSegmentsToWriter(w: anytype, layout: Layout, slots: SlotValues) !void {
+    // Sequential writes of existing slices — no full-page mega-string.
+    var asset_i: usize = 0;
+    for (layout.segmentsSlice()) |seg| {
+        switch (seg) {
+            .static => |s| try w.writeAll(s),
+            .slot => |slot| try w.writeAll(slots.forSlot(slot)),
+            .asset_url => {
+                if (asset_i >= slots.asset_hrefs.len) return error.InvalidAssetUrl;
+                try w.writeAll(slots.asset_hrefs[asset_i]);
+                asset_i += 1;
+            },
+        }
+    }
+}
+
+/// Check whether the exact bytes that `writePageWithSlots` would emit match
+/// `(expected_size, expected_digest)` without concatenating the page in memory.
+pub fn matchesLayoutDigest(
+    layout: Layout,
+    slots: SlotValues,
+    expected_size: u64,
+    expected_digest: *const [32]u8,
+) LayoutError!bool {
+    var total_bytes: u64 = 0;
+    var asset_i: usize = 0;
+    for (layout.segmentsSlice()) |seg| {
+        const piece = switch (seg) {
+            .static => |s| s,
+            .slot => |slot| slots.forSlot(slot),
+            .asset_url => blk: {
+                if (asset_i >= slots.asset_hrefs.len) return error.InvalidAssetUrl;
+                const href = slots.asset_hrefs[asset_i];
+                asset_i += 1;
+                break :blk href;
+            },
+        };
+        total_bytes += piece.len;
+    }
+    if (total_bytes != expected_size) return false;
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    asset_i = 0;
+    for (layout.segmentsSlice()) |seg| {
+        const piece = switch (seg) {
+            .static => |s| s,
+            .slot => |slot| slots.forSlot(slot),
+            .asset_url => blk: {
+                const href = slots.asset_hrefs[asset_i];
+                asset_i += 1;
+                break :blk href;
+            },
+        };
+        if (piece.len > 0) hasher.update(piece);
+    }
+    var actual: [32]u8 = undefined;
+    hasher.final(&actual);
+    return std.mem.eql(u8, &actual, expected_digest);
+}
 
 /// Stream layout segments with no full-page concatenation, then publish.
 ///
@@ -555,6 +620,39 @@ pub fn writePageWithSlotsOpts(
     slots: SlotValues,
     options: WritePageOptions,
 ) !void {
+    if (options.direct_stage) {
+        var file = out_dir.createFile(io, output_path, .{
+            .exclusive = true,
+            .truncate = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                try ensureParentPath(io, out_dir, output_path);
+                break :blk try out_dir.createFile(io, output_path, .{
+                    .exclusive = true,
+                    .truncate = false,
+                });
+            },
+            else => return err,
+        };
+        var committed = false;
+        errdefer if (!committed) out_dir.deleteFile(io, output_path) catch {};
+
+        {
+            defer file.close(io);
+            var buf: [write_buffer_size]u8 = undefined;
+            var file_writer = file.writer(io, &buf);
+            const w = &file_writer.interface;
+            try writeSegmentsToWriter(w, layout, slots);
+            try w.flush();
+        }
+
+        if (options.fail_before_publish) {
+            return error.TestInjectedWriteFailure;
+        }
+        committed = true;
+        return;
+    }
+
     var atomic_file = try out_dir.createFileAtomic(io, output_path, .{
         .replace = true,
         .make_path = true,
@@ -565,19 +663,7 @@ pub fn writePageWithSlotsOpts(
     var file_writer = atomic_file.file.writer(io, &buf);
     const w = &file_writer.interface;
 
-    // Sequential writes of existing slices — no full-page mega-string.
-    var asset_i: usize = 0;
-    for (layout.segmentsSlice()) |seg| {
-        switch (seg) {
-            .static => |s| try w.writeAll(s),
-            .slot => |slot| try w.writeAll(slots.forSlot(slot)),
-            .asset_url => {
-                if (asset_i >= slots.asset_hrefs.len) return error.InvalidAssetUrl;
-                try w.writeAll(slots.asset_hrefs[asset_i]);
-                asset_i += 1;
-            },
-        }
-    }
+    try writeSegmentsToWriter(w, layout, slots);
     try w.flush();
 
     if (options.fail_before_publish) {
@@ -1228,4 +1314,87 @@ test "no mega-string helper exists for page assembly" {
     const layout = try Layout.split("a{{content}}b");
     try std.testing.expectEqualStrings("a", layout.prefix);
     try std.testing.expectEqualStrings("b", layout.suffix);
+}
+
+test "direct_stage matches atomic bytes, rejects collisions, and cleans up on failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const atomic_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/atomic", .{tmp.sub_path});
+    defer gpa.free(atomic_rel);
+    const stage_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/stage", .{tmp.sub_path});
+    defer gpa.free(stage_rel);
+    try cwd.createDirPath(io, atomic_rel);
+    try cwd.createDirPath(io, stage_rel);
+    var atomic_dir = try cwd.openDir(io, atomic_rel, .{ .iterate = true });
+    defer atomic_dir.close(io);
+    var stage_dir = try cwd.openDir(io, stage_rel, .{ .iterate = true });
+    defer stage_dir.close(io);
+
+    const layout = try Layout.split("<link href=\"{{asset-url assets/a.css}}\"><main>{{title}}:{{content}}</main>");
+    const slots: SlotValues = .{
+        .title = "Title",
+        .content = "<p>Body</p>",
+        .asset_hrefs = &.{"../assets/a.css"},
+    };
+
+    try writePageWithSlotsOpts(io, atomic_dir, "nested/page.html", layout, slots, .{});
+    try writePageWithSlotsOpts(io, stage_dir, "nested/page.html", layout, slots, .{ .direct_stage = true });
+
+    const expected = try readAllFile(io, atomic_dir, "nested/page.html", gpa);
+    defer gpa.free(expected);
+    const actual = try readAllFile(io, stage_dir, "nested/page.html", gpa);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+
+    // Exclusive creation refuses accidental duplicate staging in the same tree.
+    try std.testing.expectError(
+        error.PathAlreadyExists,
+        writePageWithSlotsOpts(io, stage_dir, "nested/page.html", layout, slots, .{ .direct_stage = true }),
+    );
+
+    // Failure before publish deletes the staged file cleanly without hex temps.
+    try std.testing.expectError(
+        error.TestInjectedWriteFailure,
+        writePageWithSlotsOpts(io, stage_dir, "nested/fail.html", layout, slots, .{
+            .direct_stage = true,
+            .fail_before_publish = true,
+        }),
+    );
+    try std.testing.expectError(error.FileNotFound, stage_dir.access(io, "nested/fail.html", .{}));
+    try std.testing.expectEqual(@as(usize, 0), try countHexTempNames(io, stage_dir));
+}
+
+test "matchesLayoutDigest verifies exact size and SHA-256 without concatenation" {
+    const gpa = std.testing.allocator;
+    const layout = try Layout.split("<link href=\"{{asset-url assets/a.css}}\"><main>{{title}}:{{content}}</main>");
+    const slots: SlotValues = .{
+        .title = "Hello",
+        .content = "<p>World</p>",
+        .asset_hrefs = &.{"assets/a.css"},
+    };
+    const expected = try renderPageAlloc(gpa, layout, slots);
+    defer gpa.free(expected);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(expected, &digest, .{});
+
+    try std.testing.expect(try matchesLayoutDigest(layout, slots, expected.len, &digest));
+    try std.testing.expect(!try matchesLayoutDigest(layout, slots, expected.len + 1, &digest));
+
+    const same_len_diff: SlotValues = .{
+        .title = "Hello",
+        .content = "<p>Wxrld</p>",
+        .asset_hrefs = &.{"assets/a.css"},
+    };
+    try std.testing.expect(!try matchesLayoutDigest(layout, same_len_diff, expected.len, &digest));
+
+    const missing_asset: SlotValues = .{
+        .title = "Hello",
+        .content = "<p>World</p>",
+        .asset_hrefs = &.{},
+    };
+    try std.testing.expectError(error.InvalidAssetUrl, matchesLayoutDigest(layout, missing_asset, expected.len, &digest));
 }

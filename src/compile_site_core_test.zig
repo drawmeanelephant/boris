@@ -1760,7 +1760,11 @@ test "--timings validate keeps dirty_pages and cached_page_skips at zero" {
         .output_reads,
         .output_hashes,
         .committed_files,
+        .staged_page_writes,
+        .unchanged_page_reuses,
+        .stage_renames,
     }) |counter| {
         try std.testing.expectEqual(@as(u64, 0), recorder.counters[@backingInt(counter)]);
     }
+    try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.stage_commit)]);
 }
