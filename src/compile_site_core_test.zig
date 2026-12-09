@@ -879,8 +879,8 @@ test "--timings recorder observes HTML publication phases" {
             recorder.phase_ns[@backingInt(phase)] > 0,
         );
     }
-    // One page: load/parse read, shared-state read, render read.
-    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.page_reads)] >= 3);
+    // One page: single load/parse read reused across dependency, heading, fingerprint, and render phases.
+    try std.testing.expectEqual(@as(u64, 1), recorder.counters[@backingInt(timings.Counter.page_reads)]);
     try std.testing.expect(recorder.counters[@backingInt(timings.Counter.hash_bytes)] > 0);
 }
 
@@ -960,15 +960,28 @@ test "--timings zero-page site publishes successfully with honest zero counters 
         .timings = &recorder,
     });
 
-    // Empty sites stay successful (rendered-search.md), so every counter is
-    // legitimately zero: no page was read, fingerprinted, rendered, or audited.
+    // Empty sites stay successful (rendered-search.md), so every page-scoped
+    // counter is legitimately zero: no page was read, fingerprinted, rendered,
+    // skipped, or audited. Non-page artifacts (search index + inventory) are
+    // still committed and verified.
     try std.testing.expectEqual(@as(usize, 0), stats.pages_attempted);
-    inline for (@typeInfo(timings.Counter).@"enum".field_names) |field| {
+    for ([_]timings.Counter{
+        .page_reads,
+        .include_reads,
+        .hash_bytes,
+        .link_resolutions,
+        .fast_path_hits,
+        .dirty_pages,
+        .cached_page_skips,
+    }) |counter| {
         try std.testing.expectEqual(
             @as(u64, 0),
-            recorder.counters[@backingInt(@field(timings.Counter, field))],
+            recorder.counters[@backingInt(counter)],
         );
     }
+    try std.testing.expectEqual(@as(u64, 2), recorder.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.output_reads)] > 0);
+    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.output_hashes)] > 0);
 
     // The target still publishes its non-page artifacts.
     var dist_dir = try cwd.openDir(io, dist, .{});
@@ -1427,4 +1440,327 @@ test "flush-before-reset: compile defers free_all only after writePage" {
     try std.testing.expect(std.mem.endsWith(u8, got, "T"));
     // Oliver emits header ids: <h1 id="...">
     try std.testing.expect(std.mem.indexOf(u8, got, "<h1") != null);
+}
+
+test "--timings page_reads counts single read per page across single-target, heading harvest, parallel, embedded sink, and split APIs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-reads", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const layout_src = "<html><body>{{content}}</body></html>";
+    const include_src = "Shared fragment text.\n";
+    const index_src =
+        \\---
+        \\title: Home
+        \\---
+        \\# Home
+        \\
+        \\{{include includes/shared.md}}
+        \\See [Guide](guides/note.md#details) and [[custom/note#details]].
+        \\
+    ;
+    const note_src =
+        \\---
+        \\id: custom/note
+        \\title: Note
+        \\parent: index
+        \\---
+        \\# Note
+        \\
+        \\## Details
+        \\
+        \\Detail body.
+        \\
+    ;
+    const about_src =
+        \\---
+        \\title: About
+        \\---
+        \\# About
+        \\
+        \\{{include includes/shared.md}}
+        \\Back to [Home](index.md).
+        \\
+    ;
+
+    try writeTreeFile(io, work, "layouts/main.html", layout_src);
+    try writeTreeFile(io, work, "content/includes/shared.md", include_src);
+    try writeTreeFile(io, work, "content/index.md", index_src);
+    try writeTreeFile(io, work, "content/guides/note.md", note_src);
+    try writeTreeFile(io, work, "content/about.md", about_src);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist_seq = try std.fmt.allocPrint(gpa, "{s}/dist-seq", .{work});
+    defer gpa.free(dist_seq);
+    const dist_par = try std.fmt.allocPrint(gpa, "{s}/dist-par", .{work});
+    defer gpa.free(dist_par);
+    const dist_split = try std.fmt.allocPrint(gpa, "{s}/dist-split", .{work});
+    defer gpa.free(dist_split);
+    const dist_standalone = try std.fmt.allocPrint(gpa, "{s}/dist-standalone", .{work});
+    defer gpa.free(dist_standalone);
+
+    // 1. Cold single-target with heading harvest miss + doclinks + shared include: N reads.
+    var seq_rec = timings.Recorder.init(io);
+    const seq_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist_seq,
+        .layout_path = layout_path,
+        .jobs = 1,
+        .quiet = true,
+        .timings = &seq_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 3), seq_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 3), seq_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(u64, 1), seq_rec.counters[@backingInt(timings.Counter.include_reads)]);
+
+    // 2. Parallel build (--jobs 4): same N reads and byte-identical HTML outputs.
+    var par_rec = timings.Recorder.init(io);
+    const par_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist_par,
+        .layout_path = layout_path,
+        .jobs = 4,
+        .quiet = true,
+        .timings = &par_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 3), par_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 3), par_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(u64, 1), par_rec.counters[@backingInt(timings.Counter.include_reads)]);
+
+    var seq_dir = try cwd.openDir(io, dist_seq, .{});
+    defer seq_dir.close(io);
+    var par_dir = try cwd.openDir(io, dist_par, .{});
+    defer par_dir.close(io);
+    for ([_][]const u8{ "index.html", "custom/note.html", "about.html" }) |rel| {
+        const a = try readAllFile(io, seq_dir, rel, gpa);
+        defer gpa.free(a);
+        const b = try readAllFile(io, par_dir, rel, gpa);
+        defer gpa.free(b);
+        try std.testing.expectEqualStrings(a, b);
+    }
+
+    // 3. Embedded sink path: N reads (no uncounted reread during render).
+    {
+        const mem_files = [_]source_provider.File{
+            .{ .path = "layouts/main.html", .bytes = layout_src },
+            .{ .path = "includes/shared.md", .bytes = include_src },
+            .{ .path = "index.md", .bytes = index_src },
+            .{ .path = "guides/note.md", .bytes = note_src },
+            .{ .path = "about.md", .bytes = about_src },
+        };
+        var mem = try source_provider.Memory.init(gpa, &mem_files, .markdown);
+        defer mem.deinit();
+        var sink = artifact_sink.Memory.init(gpa);
+        defer sink.deinit();
+        var sink_rec = timings.Recorder.init(io);
+        const sink_stats = try compile.compileHtmlToSink(io, gpa, .{
+            .content_root = "",
+            .dist_dir = "",
+            .layout_path = "layouts/main.html",
+            .sources = .{ .memory = &mem },
+            .sink = .{ .memory = &sink },
+            .quiet = true,
+            .timings = &sink_rec,
+        });
+        try std.testing.expectEqual(@as(usize, 3), sink_stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 3), sink_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 4. Split public API (loadAndPromoteFormat + compilePages): 2N reads
+    // (1N load + 1N shared-state fallback; 0 in dep index, heading harvest, render).
+    {
+        var layout_arena = std.heap.ArenaAllocator.init(gpa);
+        defer layout_arena.deinit();
+        const layout = try compile.loadLayoutOnce(io, cwd, layout_path, layout_arena.allocator());
+        var retain_arena = std.heap.ArenaAllocator.init(gpa);
+        defer retain_arena.deinit();
+        var db = PageDb.init(gpa, retain_arena.allocator());
+        defer db.deinit();
+        var split_rec = timings.Recorder.init(io);
+        try compile.loadAndPromoteFormat(io, gpa, &db, content, .markdown, &split_rec, null);
+        _ = try compile.compilePages(io, gpa, &db, layout, .{
+            .content_root = content,
+            .dist_dir = dist_split,
+            .layout_path = layout_path,
+            .quiet = true,
+            .timings = &split_rec,
+        });
+        try std.testing.expectEqual(@as(u64, 6), split_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 5. Standalone renderAndPublishPage without preloaded source_bytes counts its fallback read.
+    {
+        var layout_arena = std.heap.ArenaAllocator.init(gpa);
+        defer layout_arena.deinit();
+        const layout = try compile.loadLayoutOnce(io, cwd, layout_path, layout_arena.allocator());
+        var retain_arena = std.heap.ArenaAllocator.init(gpa);
+        defer retain_arena.deinit();
+        var db = PageDb.init(gpa, retain_arena.allocator());
+        defer db.deinit();
+        try loadAndPromote(io, gpa, &db, content);
+        var site = try compile.freezeSiteFromPageDb(gpa, &db, true, false, null, null);
+        defer site.deinit();
+        try cwd.createDirPath(io, dist_standalone);
+        var content_dir = try cwd.openDir(io, content, .{});
+        defer content_dir.close(io);
+        var dist_dir = try cwd.openDir(io, dist_standalone, .{});
+        defer dist_dir.close(io);
+        var doc_arena = std.heap.ArenaAllocator.init(gpa);
+        defer doc_arena.deinit();
+        var solo_rec = timings.Recorder.init(io);
+        try compile.renderAndPublishPage(io, gpa, content_dir, dist_dir, &db.items()[0], layout, &doc_arena, .{
+            .content_root = content,
+            .dist_dir = dist_standalone,
+            .layout_path = layout_path,
+            .quiet = true,
+            .timings = &solo_rec,
+        }, 0, .{ .site = &site });
+        try std.testing.expectEqual(@as(u64, 1), solo_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+}
+
+test "representative fixture output is byte-identical across sequential, parallel, and incremental builds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-fixture-det", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    try writeTreeFile(io, work, "layouts/main.html", "<html><head><title>{{title}}</title></head><body>{{nav}}{{breadcrumb}}<main>{{content}}</main></body></html>");
+
+    const dist_seq = try std.fmt.allocPrint(gpa, "{s}/dist-seq", .{work});
+    defer gpa.free(dist_seq);
+    const dist_par = try std.fmt.allocPrint(gpa, "{s}/dist-par", .{work});
+    defer gpa.free(dist_par);
+    const dist_inc = try std.fmt.allocPrint(gpa, "{s}/dist-inc", .{work});
+    defer gpa.free(dist_inc);
+
+    const fixture_content = "docs/contracts/fixtures/documentation-intelligence/content";
+    const expected_pages = [_][]const u8{
+        "index.html",
+        "guides.html",
+        "guides/start.html",
+        "guides/reference.html",
+        "guides/exit-codes.html",
+    };
+
+    var rec_seq = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = fixture_content,
+        .dist_dir = dist_seq,
+        .layout_path = layout_path,
+        .jobs = 1,
+        .quiet = true,
+        .timings = &rec_seq,
+    });
+    try std.testing.expectEqual(@as(u64, 5), rec_seq.counters[@backingInt(timings.Counter.page_reads)]);
+
+    var rec_par = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = fixture_content,
+        .dist_dir = dist_par,
+        .layout_path = layout_path,
+        .jobs = 4,
+        .quiet = true,
+        .timings = &rec_par,
+    });
+    try std.testing.expectEqual(@as(u64, 5), rec_par.counters[@backingInt(timings.Counter.page_reads)]);
+
+    var rec_inc_cold = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = fixture_content,
+        .dist_dir = dist_inc,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .timings = &rec_inc_cold,
+    });
+    try std.testing.expectEqual(@as(u64, 5), rec_inc_cold.counters[@backingInt(timings.Counter.page_reads)]);
+
+    var rec_inc_warm = timings.Recorder.init(io);
+    const warm_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = fixture_content,
+        .dist_dir = dist_inc,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .timings = &rec_inc_warm,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 5), rec_inc_warm.counters[@backingInt(timings.Counter.page_reads)]);
+
+    var seq_dir = try cwd.openDir(io, dist_seq, .{});
+    defer seq_dir.close(io);
+    var par_dir = try cwd.openDir(io, dist_par, .{});
+    defer par_dir.close(io);
+    var inc_dir = try cwd.openDir(io, dist_inc, .{});
+    defer inc_dir.close(io);
+    for (expected_pages) |rel| {
+        const s = try readAllFile(io, seq_dir, rel, gpa);
+        defer gpa.free(s);
+        const p = try readAllFile(io, par_dir, rel, gpa);
+        defer gpa.free(p);
+        const inc = try readAllFile(io, inc_dir, rel, gpa);
+        defer gpa.free(inc);
+        try std.testing.expectEqualStrings(s, p);
+        try std.testing.expectEqualStrings(s, inc);
+    }
+}
+
+test "--timings validate keeps dirty_pages and cached_page_skips at zero" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-timings-validate", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Child\nparent: page-0\n---\n\n# Child\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    var recorder = timings.Recorder.init(io);
+    try compile.validateHtmlSiteMulti(io, gpa, &.{.{ .name = "default", .output_dir = dist }}, .{
+        .content_root = content,
+        .layout_path = layout_path,
+        .quiet = true,
+        .timings = &recorder,
+    });
+
+    try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.fingerprint)]);
+    try std.testing.expect(!recorder.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expect(recorder.ever_started[@backingInt(timings.Phase.render)]);
+    try std.testing.expect(recorder.ever_started[@backingInt(timings.Phase.link_audit)]);
+    try std.testing.expect(recorder.counters[@backingInt(timings.Counter.page_reads)] > 0);
+    for ([_]timings.Counter{
+        .dirty_pages,
+        .cached_page_skips,
+        .output_reads,
+        .output_hashes,
+        .committed_files,
+    }) |counter| {
+        try std.testing.expectEqual(@as(u64, 0), recorder.counters[@backingInt(counter)]);
+    }
 }

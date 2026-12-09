@@ -660,6 +660,11 @@ fn expectStringArray(value: std.json.Value, expected: []const []const u8) !void 
     }
 }
 
+pub const CounterHooks = struct {
+    output_reads: ?*u64 = null,
+    output_hashes: ?*u64 = null,
+};
+
 pub fn collect(
     io: Io,
     gpa: std.mem.Allocator,
@@ -667,6 +672,18 @@ pub fn collect(
     live_dir: Io.Dir,
     target: []const u8,
     specs: []const Spec,
+) !Inventory {
+    return collectCounted(io, gpa, staged_dir, live_dir, target, specs, .{});
+}
+
+pub fn collectCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    staged_dir: Io.Dir,
+    live_dir: Io.Dir,
+    target: []const u8,
+    specs: []const Spec,
+    hooks: CounterHooks,
 ) !Inventory {
     if (target.len == 0) return error.InvalidTarget;
 
@@ -683,8 +700,10 @@ pub fn collect(
         if (spec.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
 
         const bytes = try readOverlay(io, staged_dir, live_dir, gpa, spec);
+        if (hooks.output_reads) |c| c.* += 1;
         defer gpa.free(bytes);
         const digest = cache.hexDigest(cache.hashBytes(bytes));
+        if (hooks.output_hashes) |c| c.* += 1;
         records[filled] = .{
             .path = spec.path,
             .kind = spec.kind,
@@ -854,7 +873,19 @@ pub fn writeOverlay(
     target: []const u8,
     specs: []const Spec,
 ) !void {
-    var inventory = try collect(io, gpa, staged_dir, live_dir, target, specs);
+    return writeOverlayCounted(io, gpa, staged_dir, live_dir, target, specs, .{});
+}
+
+pub fn writeOverlayCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    staged_dir: Io.Dir,
+    live_dir: Io.Dir,
+    target: []const u8,
+    specs: []const Spec,
+    hooks: CounterHooks,
+) !void {
+    var inventory = try collectCounted(io, gpa, staged_dir, live_dir, target, specs, hooks);
     defer inventory.deinit();
     const bytes = try render(gpa, &inventory);
     defer gpa.free(bytes);

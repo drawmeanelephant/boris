@@ -304,6 +304,7 @@ test "standard-site base-path build records limited and reports missing head slo
     var collector = diag.Collector.init(gpa, io);
     defer collector.deinit();
 
+    var first_rec = timings.Recorder.init(io);
     const stats = try compilePages(io, gpa, &db, layout, .{
         .content_root = content,
         .dist_dir = dist,
@@ -311,8 +312,24 @@ test "standard-site base-path build records limited and reports missing head slo
         .quiet = true,
         .standard_site_verification = &vctx,
         .diagnostics = &collector,
+        .timings = &first_rec,
     });
     try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 19), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 15), first_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+
+    var second_rec = timings.Recorder.init(io);
+    const stats_second = try compilePages(io, gpa, &db, layout, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .quiet = true,
+        .standard_site_verification = &vctx,
+        .timings = &second_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 1), stats_second.pages_written);
+    try std.testing.expectEqual(@as(u64, 22), second_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 15), second_rec.counters[@backingInt(timings.Counter.output_hashes)]);
 
     // The base-path limitation is explicit: no plausible public well-known
     // file, the exact bytes preserved as a sideband artifact, and the

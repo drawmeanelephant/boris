@@ -51,6 +51,42 @@ pub const Options = struct {
     sink: ?artifact_sink.Sink = null,
 };
 
+/// GPA-owned immutable page source buffers retained across `pipeline.compile`.
+///
+/// Positional invariant: populated only when `compile` succeeds (`result.ok`),
+/// and reordered after `graph.freeze` so `items.items.len == result.pages.items.len`
+/// and `items.items[i]` holds the raw source bytes for frozen
+/// `result.pages.items[i]` (indexed by `page.index`). On failure, `items`
+/// remains empty.
+///
+/// Ownership is explicit and decoupled from `Result`: the caller initializes
+/// `RetainedSources.init(gpa)` and owns `defer retained.deinit()`, so downstream
+/// projections reuse already-read sources and release them as soon as emission
+/// finishes instead of pinning raw source bytes inside `Result`.
+pub const RetainedSources = struct {
+    gpa: std.mem.Allocator,
+    items: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) RetainedSources {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn clear(self: *RetainedSources) void {
+        for (self.items.items) |buf| self.gpa.free(buf);
+        self.items.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *RetainedSources) void {
+        for (self.items.items) |buf| self.gpa.free(buf);
+        self.items.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    pub fn slice(self: *const RetainedSources) []const []const u8 {
+        return self.items.items;
+    }
+};
+
 /// Shared load options for IR and RAG (no output paths).
 pub const CompileOptions = struct {
     content_root: []const u8 = "content",
@@ -64,6 +100,11 @@ pub const CompileOptions = struct {
     /// model. Default false so publication and analysis compiles do not pay
     /// for a second metadata copy they never emit.
     collect_source_model: bool = false,
+    /// Optional caller-owned container to receive already-read raw page source
+    /// bytes aligned 1:1 with frozen `result.pages.items` on success. Default
+    /// null so IR/graph/scan/RSS callers release source bytes before `compile`
+    /// returns.
+    retained_sources: ?*RetainedSources = null,
 };
 
 pub const PageEntry = graph_mod.Node;
@@ -190,12 +231,29 @@ fn reverseBucketLess(_: void, a: ReverseBucket, b: ReverseBucket) bool {
     return endpointLess(a.target, b.target);
 }
 
-fn findPage(nodes: []const PageEntry, id: []const u8) bool {
-    for (nodes) |node| {
-        if (std.mem.eql(u8, node.id, id)) return true;
+const PageIndex = struct {
+    map: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn build(allocator: std.mem.Allocator, nodes: []const PageEntry) !PageIndex {
+        var index: PageIndex = .{};
+        errdefer index.map.deinit(allocator);
+        try index.map.ensureTotalCapacity(allocator, @intCast(nodes.len));
+        for (nodes) |node| {
+            const gop = index.map.getOrPutAssumeCapacity(node.id);
+            if (!gop.found_existing) gop.value_ptr.* = {};
+        }
+        return index;
     }
-    return false;
-}
+
+    fn deinit(self: *PageIndex, allocator: std.mem.Allocator) void {
+        self.map.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn contains(self: *const PageIndex, id: []const u8) bool {
+        return self.map.contains(id);
+    }
+};
 
 const DependencyResolver = struct {
     gpa: std.mem.Allocator,
@@ -205,6 +263,10 @@ const DependencyResolver = struct {
     edges: *std.ArrayList(DependencyEdge),
     diagnostics: *std.ArrayList(diag.Diagnostic),
     scanned_sources: std.StringHashMapUnmanaged(void) = .empty,
+    /// Lazily built once per resolver (#1212). Replaces the per-hit linear
+    /// page scan in `scanWiki` with O(1) membership lookups while skipping
+    /// allocation when a pass sees no wiki-links.
+    page_index: ?PageIndex = null,
     /// Lazily built once per resolver (#731). Rebuilding the same source→node
     /// map for every page made dependency resolution O(pages × nodes); with
     /// the map shared, the whole pass stays linear like every other consumer
@@ -213,7 +275,15 @@ const DependencyResolver = struct {
 
     fn deinit(self: *DependencyResolver) void {
         self.scanned_sources.deinit(self.gpa);
+        if (self.page_index) |*idx| idx.deinit(self.gpa);
         if (self.doclink_source_map) |*m| m.deinit(self.gpa);
+    }
+
+    fn pageIndex(self: *DependencyResolver) !*const PageIndex {
+        if (self.page_index == null) {
+            self.page_index = try PageIndex.build(self.gpa, self.nodes);
+        }
+        return &self.page_index.?;
     }
 
     fn doclinkMap(self: *DependencyResolver) !*const doclink.SourceNodeMap {
@@ -244,8 +314,10 @@ const DependencyResolver = struct {
             },
         };
 
+        if (hits.items.len == 0) return;
+        const page_index = try self.pageIndex();
         for (hits.items) |hit| {
-            if (!findPage(self.nodes, hit.entity_id)) {
+            if (!page_index.contains(hit.entity_id)) {
                 fail.set(hit.line, hit.column, hit.entity_id, locus);
                 if (wikilink.nearestNodeIdInNodes(self.gpa, self.nodes, hit.entity_id)) |s| fail.setHint(s);
                 try self.diagnostics.append(self.gpa, try wikilink.makeDiagnostic(
@@ -345,13 +417,13 @@ const DependencyResolver = struct {
         if (include_html_links) {
             var references: std.ArrayList([]const u8) = .empty;
             defer references.deinit(self.gpa);
-            const rewritten = try doclink.rewriteWithSourceMap(self.gpa, body, .{
-                .nodes = self.nodes,
-                .source_path = page.source_path,
-                .output_path = page.id,
-                .reference_ids = &references,
-            }, try self.doclinkMap());
-            self.gpa.free(rewritten);
+            try doclink.collectReferencesWithSourceMap(
+                self.gpa,
+                body,
+                page.source_path,
+                try self.doclinkMap(),
+                &references,
+            );
             for (references.items) |id| {
                 try self.appendEdge(from, .{ .type = .page, .value = id }, "html-link");
             }
@@ -368,8 +440,13 @@ fn resolveDependencies(
     retain: std.mem.Allocator,
     sources: source_provider.Provider,
     input_format: identity.InputFormat,
+    preloaded_sources: ?[]const []const u8,
+    recorder: ?*timings.Recorder,
     result: *Result,
 ) !void {
+    if (preloaded_sources) |preloaded| {
+        std.debug.assert(preloaded.len == result.pages.items.len);
+    }
     var resolver: DependencyResolver = .{
         .gpa = gpa,
         .retain = retain,
@@ -380,21 +457,29 @@ fn resolveDependencies(
     };
     defer resolver.deinit();
 
-    for (result.pages.items) |page| {
-        const source = sources.readPage(page.source_path, gpa) catch |err| {
-            try result.diagnostics.append(gpa, .{
-                .severity = .error_,
-                .code = .EIO,
-                .message = try std.fmt.allocPrint(retain, "failed to read \"{s}\" while resolving dependencies: {s}", .{ page.source_path, @errorName(err) }),
-                .remediation = try retain.dupe(u8, "Ensure the page source is readable"),
-                .source_path = page.source_path,
-                .line = 1,
-                .column = 1,
-            });
-            result.failure = .io;
-            continue;
+    for (result.pages.items, 0..) |page, page_idx| {
+        var owned_source: ?[]u8 = null;
+        defer if (owned_source) |buf| gpa.free(buf);
+        const source: []const u8 = if (preloaded_sources) |preloaded|
+            preloaded[page_idx]
+        else blk: {
+            const loaded = sources.readPage(page.source_path, gpa) catch |err| {
+                try result.diagnostics.append(gpa, .{
+                    .severity = .error_,
+                    .code = .EIO,
+                    .message = try std.fmt.allocPrint(retain, "failed to read \"{s}\" while resolving dependencies: {s}", .{ page.source_path, @errorName(err) }),
+                    .remediation = try retain.dupe(u8, "Ensure the page source is readable"),
+                    .source_path = page.source_path,
+                    .line = 1,
+                    .column = 1,
+                });
+                result.failure = .io;
+                continue;
+            };
+            if (recorder) |t| t.bump(.page_reads, 1);
+            owned_source = loaded;
+            break :blk loaded;
         };
-        defer gpa.free(source);
         if (page.body_offset > source.len) return error.InvalidBodyOffset;
         if (input_format == .textile) {
             const adapted = try textile.toMarkdown(source[page.body_offset..], gpa);
@@ -415,6 +500,19 @@ fn resolveDependencies(
     }
 }
 
+pub const PopulateDependencyOptions = struct {
+    quiet: bool = false,
+    input_format: identity.InputFormat = .markdown,
+    /// Optional preloaded immutable source bytes matching `nodes` positionally
+    /// 1:1 (`preloaded[i]` must hold the raw source bytes for `nodes[i]`).
+    /// Callers constructing `nodes` from `PageDb.items()` must preserve `PageDb`
+    /// scan order rather than frozen `id` order; debug builds assert equal lengths.
+    /// When set, dependency indexing reuses them instead of rereading pages from disk.
+    preloaded_sources: ?[]const []const u8 = null,
+    recorder: ?*timings.Recorder = null,
+    sink: ?*diag.Collector = null,
+};
+
 /// resolver used by IR 0.2. Page endpoints are keyed by entity id and source
 /// endpoints by content-root-relative path, matching `getAffectedPages`.
 /// Layout/asset dependencies remain HTML-internal and are added by that path.
@@ -428,7 +526,11 @@ pub fn populateDependencyIndex(
     index: *dependency.DependencyIndex,
     sink: ?*diag.Collector,
 ) !void {
-    return populateDependencyIndexFormat(io, gpa, retain, content_root, nodes, quiet, .markdown, index, sink);
+    return populateDependencyIndexWithOptions(io, gpa, retain, content_root, nodes, index, .{
+        .quiet = quiet,
+        .input_format = .markdown,
+        .sink = sink,
+    });
 }
 
 /// Mode-aware dependency population used by explicit Textile builds. The
@@ -444,6 +546,29 @@ pub fn populateDependencyIndexFormat(
     index: *dependency.DependencyIndex,
     sink: ?*diag.Collector,
 ) !void {
+    return populateDependencyIndexWithOptions(io, gpa, retain, content_root, nodes, index, .{
+        .quiet = quiet,
+        .input_format = input_format,
+        .sink = sink,
+    });
+}
+
+/// Populate `index` with direct parent, wiki-link, documentation-link, and
+/// include edges for `nodes`. When `options.preloaded_sources` is non-null, it
+/// must match `nodes` positionally 1:1 (`preloaded[i]` is the raw source for
+/// `nodes[i]`, matching `PageDb.items()` order when called from `compile.zig`).
+pub fn populateDependencyIndexWithOptions(
+    io: Io,
+    gpa: std.mem.Allocator,
+    retain: std.mem.Allocator,
+    content_root: []const u8,
+    nodes: []const graph_mod.Node,
+    index: *dependency.DependencyIndex,
+    options: PopulateDependencyOptions,
+) !void {
+    if (options.preloaded_sources) |preloaded| {
+        std.debug.assert(preloaded.len == nodes.len);
+    }
     var content_dir = try Io.Dir.cwd().openDir(io, content_root, .{});
     defer content_dir.close(io);
 
@@ -455,7 +580,7 @@ pub fn populateDependencyIndexFormat(
     var dir_adapter = source_provider.Dir{
         .io = io,
         .dir = content_dir,
-        .input_format = input_format,
+        .input_format = options.input_format,
         .owns_dir = false,
     };
     var resolver: DependencyResolver = .{
@@ -468,19 +593,27 @@ pub fn populateDependencyIndexFormat(
     };
     defer resolver.deinit();
 
-    for (nodes) |page| {
-        const source = dir_adapter.readPage(page.source_path, gpa) catch |err| {
-            std.debug.print("error: EIO: failed to read {s}: {s}\n", .{ page.source_path, @errorName(err) });
-            return err;
+    for (nodes, 0..) |page, page_idx| {
+        var owned_source: ?[]u8 = null;
+        defer if (owned_source) |buf| gpa.free(buf);
+        const source: []const u8 = if (options.preloaded_sources) |preloaded|
+            preloaded[page_idx]
+        else blk: {
+            const loaded = dir_adapter.readPage(page.source_path, gpa) catch |err| {
+                std.debug.print("error: EIO: failed to read {s}: {s}\n", .{ page.source_path, @errorName(err) });
+                return err;
+            };
+            if (options.recorder) |t| t.bump(.page_reads, 1);
+            owned_source = loaded;
+            break :blk loaded;
         };
-        defer gpa.free(source);
         if (page.body_offset > source.len) return error.InvalidBodyOffset;
-        if (input_format == .textile) {
+        if (options.input_format == .textile) {
             const adapted = try textile.toMarkdown(source[page.body_offset..], gpa);
             if (!adapted.isOk()) return error.InvalidTextile;
             defer gpa.free(adapted.markdown);
             try resolver.scanPageWithHtmlLinks(page, adapted.markdown, true, 0);
-        } else if (input_format == .cook) {
+        } else if (options.input_format == .cook) {
             const adapted = try cooklang_seam.toMarkdown(source[page.body_offset..], gpa);
             defer adapted.deinit(gpa);
             if (!adapted.isOk()) return error.InvalidCooklang;
@@ -503,9 +636,9 @@ pub fn populateDependencyIndexFormat(
         // output, and sub-error diagnostics — never the explanation for a
         // nonzero exit.
         diag.sortDiagnostics(diagnostics.items);
-        if (sink) |s| for (diagnostics.items) |d| s.append(d);
+        if (options.sink) |s| for (diagnostics.items) |d| s.append(d);
         for (diagnostics.items) |d| {
-            if (quiet and d.severity != .error_) continue;
+            if (options.quiet and d.severity != .error_) continue;
             diag.printText(d, gpa);
         }
         for (diagnostics.items) |d| switch (d.code) {
@@ -820,6 +953,8 @@ fn promoteSourcePage(
 }
 
 pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result {
+    if (options.retained_sources) |rs| rs.clear();
+
     var result: Result = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
         .pages = .empty,
@@ -958,11 +1093,20 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
     // --- 2–3. Read, parse, promote durable metadata only --------------------
     var db = page_mod.PageDb.init(gpa, retain);
     defer db.deinit();
+    // Retain promoted page sources across `resolveDependencies`, and transfer
+    // them (in frozen `result.pages` order) to `options.retained_sources` when
+    // requested; otherwise release them before returning `Result`.
+    const source_gpa = if (options.retained_sources) |rs| rs.gpa else gpa;
+    var page_sources: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (page_sources.items) |s| source_gpa.free(s);
+        page_sources.deinit(source_gpa);
+    }
 
-    // Per-file scratch: freed after each promote so no parser slice can leak.
+    // Per-file scratch: freed after each promote unless handed to `page_sources`.
     if (options.timings) |t| t.start(.parse);
     for (scan_list.items()) |disc| {
-        const source = sources.readPage(disc.source_path, gpa) catch |err| {
+        const source = sources.readPage(disc.source_path, source_gpa) catch |err| {
             try result.diagnostics.append(gpa, .{
                 .severity = .error_,
                 .code = .EIO,
@@ -976,7 +1120,9 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
             result.failure = .io;
             continue;
         };
-        defer gpa.free(source);
+        if (options.timings) |t| t.bump(.page_reads, 1);
+        var keep_source = false;
+        defer if (!keep_source) source_gpa.free(source);
 
         const parsed = parser.parse(source);
         if (options.collect_source_model) {
@@ -1117,7 +1263,8 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
 
         // Promote copies all durable strings into retain before source free.
         try db.promote(disc, final_id, parsed.doc.meta.id != null, parsed.doc.meta, parsed.doc.body_offset, recipe);
-        if (options.timings) |t| t.bump(.page_reads, 1);
+        try page_sources.append(source_gpa, source);
+        keep_source = true;
     }
     if (options.timings) |t| t.stop(.parse);
 
@@ -1159,7 +1306,7 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
     if (options.timings) |t| t.stop(.graph_validate);
     if (err_count == 0) {
         if (options.timings) |t| t.start(.dependency_resolve);
-        try resolveDependencies(gpa, retain, sources, options.input_format, &result);
+        try resolveDependencies(gpa, retain, sources, options.input_format, page_sources.items, options.timings, &result);
         diag.sortDiagnostics(result.diagnostics.items);
         err_count = diag.countErrors(result.diagnostics.items);
         if (options.timings) |t| t.stop(.dependency_resolve);
@@ -1175,12 +1322,34 @@ pub fn compile(io: Io, gpa: std.mem.Allocator, options: CompileOptions) !Result 
         return result;
     }
 
+    // Capture pre-freeze id -> source mapping before `graph_mod.freeze` sorts
+    // `result.pages.items` by entity id in place. Validation succeeded above,
+    // so every entity id is unique.
+    var source_by_id: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer source_by_id.deinit(gpa);
+    if (options.retained_sources != null) {
+        try source_by_id.ensureTotalCapacity(gpa, @intCast(result.pages.items.len));
+        for (result.pages.items, page_sources.items) |page, src| {
+            source_by_id.putAssumeCapacityNoClobber(page.id, src);
+        }
+    }
+
     // --- 6. Freeze only after clean validation ------------------------------
     // TODO: wire layout_path when CompileOptions gains one; layouts not on IR options yet.
     const frozen = try graph_mod.freeze(gpa, result.pages.items, null);
     defer gpa.free(frozen.edges);
     try freezeDependencyIndex(gpa, &result);
     result.graph_frozen = frozen.frozen;
+
+    if (options.retained_sources) |rs| {
+        try rs.items.ensureTotalCapacity(source_gpa, result.pages.items.len);
+        for (result.pages.items) |page| {
+            rs.items.appendAssumeCapacity(source_by_id.get(page.id).?);
+        }
+        // Ownership of every source slice moved to `rs.items`; clear
+        // `page_sources` so its defer only releases the temporary slice header.
+        page_sources.clearRetainingCapacity();
+    }
     return result;
 }
 
@@ -1794,6 +1963,230 @@ test "Feature 9 IR: wiki fragment still emits page reference edge only" {
     try std.testing.expectEqual(@as(usize, 1), ref_count);
 }
 
+test "wiki-link target index: dense complete digraph resolves deterministically" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try outRel(gpa, &tmp, "content");
+    defer gpa.free(content);
+    const out_a = try outRel(gpa, &tmp, "out-a");
+    defer gpa.free(out_a);
+    const out_b = try outRel(gpa, &tmp, "out-b");
+    defer gpa.free(out_b);
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, content);
+    var dir = try cwd.openDir(io, content, .{});
+    defer dir.close(io);
+
+    const page_count: usize = 24;
+    for (0..page_count) |i| {
+        var id_buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "page-{d:0>3}", .{i});
+        var path_buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "page-{d:0>3}.md", .{i});
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        try body.appendSlice(gpa, "---\nid: ");
+        try body.appendSlice(gpa, id);
+        try body.appendSlice(gpa, "\ntitle: Page ");
+        try body.appendSlice(gpa, id);
+        try body.appendSlice(gpa, "\n---\n\n# Page\n\n");
+        var target_buf: [32]u8 = undefined;
+        for (0..page_count) |j| {
+            if (i == j) continue;
+            const target = try std.fmt.bufPrint(&target_buf, "page-{d:0>3}", .{j});
+            try body.appendSlice(gpa, "- [[");
+            try body.appendSlice(gpa, target);
+            try body.appendSlice(gpa, "]]\n");
+        }
+        try dir.writeFile(io, .{ .sub_path = path, .data = body.items });
+    }
+
+    var ra = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = out_a,
+        .quiet = true,
+    });
+    defer ra.deinit();
+    var rb = try run(io, gpa, .{
+        .content_root = content,
+        .out_dir = out_b,
+        .quiet = true,
+    });
+    defer rb.deinit();
+
+    try std.testing.expect(ra.ok and rb.ok);
+    try std.testing.expect(ra.graph_frozen and ra.published_graph_ir);
+    for (ra.diagnostics.items) |d| {
+        try std.testing.expect(d.code != .EREFERENCEMISSING);
+    }
+
+    var ref_edges: usize = 0;
+    for (ra.edges.items) |e| {
+        if (std.mem.eql(u8, e.kind, "reference")) ref_edges += 1;
+    }
+    try std.testing.expectEqual(page_count * (page_count - 1), ref_edges);
+    try std.testing.expectEqual(page_count, ra.reverse_index.items.len);
+
+    const graph_a = try readOutFile(io, gpa, out_a, "graph.json");
+    defer gpa.free(graph_a);
+    const graph_b = try readOutFile(io, gpa, out_b, "graph.json");
+    defer gpa.free(graph_b);
+    try std.testing.expectEqualStrings(graph_a, graph_b);
+}
+
+test "wiki-link target index: missing targets preserve diagnostic order and hints" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const files = [_]source_provider.File{
+        .{
+            .path = "guides/intro.md",
+            .bytes = "---\ntitle: Intro\n---\n\n# Intro\n",
+        },
+        .{
+            .path = "a.md",
+            .bytes = "---\ntitle: A\n---\nSee [[guides/intro]] and [[no-such-page]].\nAlso [[guides/intr]].\n",
+        },
+        .{
+            .path = "b.md",
+            .bytes = "---\ntitle: B\n---\n{{include includes/frag.md}}\nBroken [[guides/intrx]] then [[guides/intry]].\n",
+        },
+        .{
+            .path = "includes/frag.md",
+            .bytes = "Include ref [[guides/intrz]].\n",
+        },
+    };
+    var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+    defer mem.deinit();
+
+    var result = try compile(io, gpa, .{
+        .content_root = "memory://missing-wiki",
+        .quiet = true,
+        .sources = .{ .memory = &mem },
+    });
+    defer result.deinit();
+
+    try std.testing.expect(!result.ok);
+    try std.testing.expect(!result.graph_frozen);
+    try std.testing.expectEqual(@as(usize, 5), result.diagnostics.items.len);
+
+    const Expected = struct {
+        path: []const u8,
+        line: u32,
+        column: u32,
+        id: []const u8,
+        expect_hint: bool,
+    };
+    const expected = [_]Expected{
+        .{ .path = "a.md", .line = 4, .column = 26, .id = "no-such-page", .expect_hint = false },
+        .{ .path = "a.md", .line = 5, .column = 6, .id = "guides/intr", .expect_hint = true },
+        .{ .path = "b.md", .line = 5, .column = 8, .id = "guides/intrx", .expect_hint = true },
+        .{ .path = "b.md", .line = 5, .column = 30, .id = "guides/intry", .expect_hint = true },
+        .{ .path = "includes/frag.md", .line = 1, .column = 13, .id = "guides/intrz", .expect_hint = true },
+    };
+
+    for (expected, result.diagnostics.items) |exp, got| {
+        try std.testing.expectEqual(diag.Code.EREFERENCEMISSING, got.code);
+        try std.testing.expectEqualStrings(exp.path, got.source_path);
+        try std.testing.expectEqual(exp.line, got.line.?);
+        try std.testing.expectEqual(exp.column, got.column.?);
+        try std.testing.expectEqualStrings(exp.id, got.id);
+        const has_hint = std.mem.indexOf(u8, got.message, "(did you mean \"guides/intro\"?)") != null;
+        try std.testing.expectEqual(exp.expect_hint, has_hint);
+    }
+}
+
+test "wiki-link target index: duplicate ids preserve first-wins membership and diagnostic order" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const first_id = try gpa.dupe(u8, "shared");
+    defer gpa.free(first_id);
+    const second_id = try gpa.dupe(u8, "shared");
+    defer gpa.free(second_id);
+
+    const dup_nodes = [_]PageEntry{
+        .{ .id = first_id, .source_path = "a.md" },
+        .{ .id = second_id, .source_path = "b.md" },
+        .{ .id = "index", .source_path = "index.md" },
+    };
+
+    var page_index = try PageIndex.build(gpa, &dup_nodes);
+    defer page_index.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), page_index.map.count());
+    try std.testing.expect(page_index.contains("shared"));
+    try std.testing.expect(page_index.contains("index"));
+    try std.testing.expect(!page_index.contains("missing"));
+    try std.testing.expectEqual(first_id.ptr, page_index.map.getKey("shared").?.ptr);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try outRel(gpa, &tmp, "dup-dep-content");
+    defer gpa.free(content);
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, content);
+    var dir = try cwd.openDir(io, content, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "a.md", .data = "# A\n" });
+    try dir.writeFile(io, .{ .sub_path = "b.md", .data = "# B\n" });
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = "See [[shared]] and [[shared]].\n" });
+
+    var dep_index = dependency.DependencyIndex.init(gpa);
+    defer dep_index.deinit();
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    try populateDependencyIndex(io, gpa, retain_arena.allocator(), content, &dup_nodes, true, &dep_index, null);
+
+    const deps = dep_index.forward.get("index") orelse return error.TestUnexpectedResult;
+    var ref_to_shared: usize = 0;
+    for (deps.items) |dep| {
+        if (dep.kind == .reference and std.mem.eql(u8, dep.path, "shared")) ref_to_shared += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), ref_to_shared);
+
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = "See [[sharex]] and [[shared]] and [[sharez]].\n" });
+    const prev_suppressed = diag.text_suppressed.swap(true, .acq_rel);
+    defer _ = diag.text_suppressed.swap(prev_suppressed, .acq_rel);
+    var collector = diag.Collector.init(gpa, io);
+    defer collector.deinit();
+    var err_index = dependency.DependencyIndex.init(gpa);
+    defer err_index.deinit();
+    try std.testing.expectError(
+        error.ReferenceFailed,
+        populateDependencyIndex(io, gpa, retain_arena.allocator(), content, &dup_nodes, true, &err_index, &collector),
+    );
+    try std.testing.expectEqual(@as(usize, 2), collector.list.items.len);
+    try std.testing.expectEqualStrings("sharex", collector.list.items[0].id);
+    try std.testing.expectEqual(@as(u32, 5), collector.list.items[0].column.?);
+    try std.testing.expect(std.mem.indexOf(u8, collector.list.items[0].message, "(did you mean \"shared\"?)") != null);
+    try std.testing.expectEqualStrings("sharez", collector.list.items[1].id);
+    try std.testing.expectEqual(@as(u32, 35), collector.list.items[1].column.?);
+    try std.testing.expect(std.mem.indexOf(u8, collector.list.items[1].message, "(did you mean \"shared\"?)") != null);
+
+    const files = [_]source_provider.File{
+        .{ .path = "alpha.md", .bytes = "---\nid: shared\ntitle: Alpha\n---\n# Alpha\n" },
+        .{ .path = "beta.md", .bytes = "---\nid: shared\ntitle: Beta\n---\n# Beta\n" },
+        .{ .path = "index.md", .bytes = "---\ntitle: Home\n---\nSee [[shared]].\n" },
+    };
+    var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+    defer mem.deinit();
+    var compiled = try compile(io, gpa, .{
+        .content_root = "memory://dup-wiki",
+        .quiet = true,
+        .sources = .{ .memory = &mem },
+    });
+    defer compiled.deinit();
+    try std.testing.expect(!compiled.ok);
+    try std.testing.expect(!compiled.graph_frozen);
+    try std.testing.expectEqual(@as(usize, 1), compiled.diagnostics.items.len);
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, compiled.diagnostics.items[0].code);
+    try std.testing.expectEqualStrings("beta.md", compiled.diagnostics.items[0].source_path);
+    try std.testing.expect(std.mem.indexOf(u8, compiled.diagnostics.items[0].message, "alpha.md") != null);
+}
+
 test "duplicate id fails and does not publish graph-dependent IR" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2269,4 +2662,226 @@ test "source model render preserves malformed-source key evidence and partial me
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"code\": \"EFRONTMATTER\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"sourcePath\": \"guides/bad.md\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"line\": 5") != null);
+}
+
+test "populateDependencyIndexWithOptions reuses preloaded sources and counts fallback reads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try outRel(gpa, &tmp, "content");
+    defer gpa.free(content);
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, content);
+    var dir = try cwd.openDir(io, content, .{});
+    defer dir.close(io);
+    try dir.createDirPath(io, "includes");
+
+    const index_src = "---\ntitle: Home\n---\n[Guide](guide.md) [[custom/guide]]\n{{include includes/frag.md}}\n";
+    const guide_src = "---\nid: custom/guide\ntitle: Guide\nparent: index\n---\n# Guide\n";
+    try dir.writeFile(io, .{ .sub_path = "includes/frag.md", .data = "Included body.\n" });
+
+    const index_body_offset = parser.parse(index_src).doc.body_offset;
+    const guide_body_offset = parser.parse(guide_src).doc.body_offset;
+    const nodes = [_]graph_mod.Node{
+        .{ .id = "custom/guide", .source_path = "guide.md", .parent = "index", .body_offset = guide_body_offset },
+        .{ .id = "index", .source_path = "index.md", .body_offset = index_body_offset },
+    };
+    const preloaded = [_][]const u8{ guide_src, index_src };
+
+    // Preloaded path succeeds even before page files exist on disk, proving no
+    // page disk reads occur and `page_reads` stays zero.
+    var preloaded_index = dependency.DependencyIndex.init(gpa);
+    defer preloaded_index.deinit();
+    var preloaded_arena = std.heap.ArenaAllocator.init(gpa);
+    defer preloaded_arena.deinit();
+    var preloaded_rec = timings.Recorder.init(io);
+    try populateDependencyIndexWithOptions(io, gpa, preloaded_arena.allocator(), content, &nodes, &preloaded_index, .{
+        .quiet = true,
+        .preloaded_sources = &preloaded,
+        .recorder = &preloaded_rec,
+    });
+    try std.testing.expectEqual(@as(u64, 0), preloaded_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    // Standalone fallback reads every page from disk and bumps `page_reads`.
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = index_src });
+    try dir.writeFile(io, .{ .sub_path = "guide.md", .data = guide_src });
+
+    var fallback_index = dependency.DependencyIndex.init(gpa);
+    defer fallback_index.deinit();
+    var fallback_arena = std.heap.ArenaAllocator.init(gpa);
+    defer fallback_arena.deinit();
+    var fallback_rec = timings.Recorder.init(io);
+    try populateDependencyIndexWithOptions(io, gpa, fallback_arena.allocator(), content, &nodes, &fallback_index, .{
+        .quiet = true,
+        .recorder = &fallback_rec,
+    });
+    try std.testing.expectEqual(@as(u64, 2), fallback_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    // Preloaded and fallback dependency indexes record identical edges.
+    for ([_][]const u8{ "index", "custom/guide" }) |from_id| {
+        const pre_deps = preloaded_index.forward.get(from_id) orelse return error.TestUnexpectedResult;
+        const fb_deps = fallback_index.forward.get(from_id) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(fb_deps.items.len, pre_deps.items.len);
+        for (fb_deps.items, pre_deps.items) |fb_dep, pre_dep| {
+            try std.testing.expectEqual(fb_dep.kind, pre_dep.kind);
+            try std.testing.expectEqualStrings(fb_dep.path, pre_dep.path);
+        }
+    }
+}
+
+test "IR compile counts page reads on parse and UTF-8 failures and resolveDependencies counts fallback reads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Parse failure + UTF-8 body failure + valid page: all 3 reads counted.
+    {
+        const files = [_]source_provider.File{
+            .{ .path = "bad-frontmatter.md", .bytes = "---\nunknown_key: oops\n---\n# Bad\n" },
+            .{ .path = "bad-utf8.md", .bytes = "---\ntitle: Bad UTF-8\n---\n\xff\xfe\n" },
+            .{ .path = "good.md", .bytes = "---\ntitle: Good\n---\n# Good\n" },
+        };
+        var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+        defer mem.deinit();
+        var recorder = timings.Recorder.init(io);
+        var result = try compile(io, gpa, .{
+            .content_root = "memory://bundle",
+            .quiet = true,
+            .timings = &recorder,
+            .sources = .{ .memory = &mem },
+        });
+        defer result.deinit();
+        try std.testing.expect(!result.ok);
+        try std.testing.expectEqual(@as(u64, 3), recorder.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 2. resolveDependencies fallback path counts reads; preloaded path reads zero pages.
+    {
+        const index_src = "---\ntitle: Home\n---\nSee [[guide]].\n{{include includes/tip.md}}\n";
+        const guide_src = "---\ntitle: Guide\n---\n# Guide\n";
+        const include_only = [_]source_provider.File{
+            .{ .path = "includes/tip.md", .bytes = "Tip [[guide]].\n" },
+        };
+        var inc_mem = try source_provider.Memory.init(gpa, &include_only, .markdown);
+        defer inc_mem.deinit();
+
+        var pre_res: Result = .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .pages = .empty,
+            .edges = .empty,
+            .reverse_index = .empty,
+            .diagnostics = .empty,
+            .source_pages = .empty,
+            .content_root = "",
+            .input_format = .markdown,
+            .out_dir = "",
+            .ok = true,
+        };
+        defer pre_res.deinit();
+        try pre_res.pages.append(gpa, .{ .id = "guide", .source_path = "guide.md", .body_offset = parser.parse(guide_src).doc.body_offset });
+        try pre_res.pages.append(gpa, .{ .id = "index", .source_path = "index.md", .body_offset = parser.parse(index_src).doc.body_offset });
+
+        const preloaded = [_][]const u8{ guide_src, index_src };
+        var pre_rec = timings.Recorder.init(io);
+        try resolveDependencies(gpa, pre_res.arena.allocator(), .{ .memory = &inc_mem }, .markdown, &preloaded, &pre_rec, &pre_res);
+        try std.testing.expectEqual(@as(usize, 0), pre_res.errorCount());
+        try std.testing.expectEqual(@as(u64, 0), pre_rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(@as(usize, 3), pre_res.edges.items.len);
+
+        const full_files = [_]source_provider.File{
+            .{ .path = "guide.md", .bytes = guide_src },
+            .{ .path = "index.md", .bytes = index_src },
+            .{ .path = "includes/tip.md", .bytes = "Tip [[guide]].\n" },
+        };
+        var full_mem = try source_provider.Memory.init(gpa, &full_files, .markdown);
+        defer full_mem.deinit();
+
+        var fb_res: Result = .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .pages = .empty,
+            .edges = .empty,
+            .reverse_index = .empty,
+            .diagnostics = .empty,
+            .source_pages = .empty,
+            .content_root = "",
+            .input_format = .markdown,
+            .out_dir = "",
+            .ok = true,
+        };
+        defer fb_res.deinit();
+        try fb_res.pages.append(gpa, .{ .id = "guide", .source_path = "guide.md", .body_offset = parser.parse(guide_src).doc.body_offset });
+        try fb_res.pages.append(gpa, .{ .id = "index", .source_path = "index.md", .body_offset = parser.parse(index_src).doc.body_offset });
+
+        var fb_rec = timings.Recorder.init(io);
+        try resolveDependencies(gpa, fb_res.arena.allocator(), .{ .memory = &full_mem }, .markdown, null, &fb_rec, &fb_res);
+        try std.testing.expectEqual(@as(usize, 0), fb_res.errorCount());
+        try std.testing.expectEqual(@as(u64, 2), fb_rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(pre_res.edges.items.len, fb_res.edges.items.len);
+    }
+}
+
+test "RetainedSources aligns with frozen pages across id overrides and clears on failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const a_src = "---\nid: z-last\ntitle: Last\n---\nBody for z-last.\n";
+    const m_src = "---\nid: a-first\ntitle: First\n---\nBody for a-first.\n";
+    const z_src = "---\nid: m-mid\ntitle: Mid\nparent: a-first\n---\nBody for m-mid.\n";
+    const files = [_]source_provider.File{
+        .{ .path = "a.md", .bytes = a_src },
+        .{ .path = "m.md", .bytes = m_src },
+        .{ .path = "z.md", .bytes = z_src },
+    };
+    var mem = try source_provider.Memory.init(gpa, &files, .markdown);
+    defer mem.deinit();
+
+    var retained = RetainedSources.init(gpa);
+    defer retained.deinit();
+    var rec = timings.Recorder.init(io);
+    var result = try compile(io, gpa, .{
+        .content_root = "memory://id-order",
+        .quiet = true,
+        .timings = &rec,
+        .sources = .{ .memory = &mem },
+        .retained_sources = &retained,
+    });
+    defer result.deinit();
+
+    try std.testing.expect(result.ok);
+    try std.testing.expectEqual(@as(u64, 3), rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(usize, 3), result.pages.items.len);
+    try std.testing.expectEqual(@as(usize, 3), retained.slice().len);
+
+    // Frozen order is by entity id (`a-first`, `m-mid`, `z-last`), which inverts
+    // scan order (`a.md`, `m.md`, `z.md`). Retained sources must follow frozen order.
+    try std.testing.expectEqualStrings("a-first", result.pages.items[0].id);
+    try std.testing.expectEqual(@as(u32, 0), result.pages.items[0].index);
+    try std.testing.expectEqualStrings(m_src, retained.slice()[0]);
+
+    try std.testing.expectEqualStrings("m-mid", result.pages.items[1].id);
+    try std.testing.expectEqual(@as(u32, 1), result.pages.items[1].index);
+    try std.testing.expectEqualStrings(z_src, retained.slice()[1]);
+
+    try std.testing.expectEqualStrings("z-last", result.pages.items[2].id);
+    try std.testing.expectEqual(@as(u32, 2), result.pages.items[2].index);
+    try std.testing.expectEqualStrings(a_src, retained.slice()[2]);
+
+    // Reusing `retained` on a failing compile clears prior buffers and leaves it empty.
+    const bad_files = [_]source_provider.File{
+        .{ .path = "bad.md", .bytes = "---\nunknown_key: nope\n---\n# Bad\n" },
+    };
+    var bad_mem = try source_provider.Memory.init(gpa, &bad_files, .markdown);
+    defer bad_mem.deinit();
+    var bad_rec = timings.Recorder.init(io);
+    var bad_result = try compile(io, gpa, .{
+        .content_root = "memory://bad",
+        .quiet = true,
+        .timings = &bad_rec,
+        .sources = .{ .memory = &bad_mem },
+        .retained_sources = &retained,
+    });
+    defer bad_result.deinit();
+    try std.testing.expect(!bad_result.ok);
+    try std.testing.expectEqual(@as(u64, 1), bad_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expectEqual(@as(usize, 0), retained.slice().len);
 }

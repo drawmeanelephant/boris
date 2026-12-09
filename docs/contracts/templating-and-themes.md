@@ -271,9 +271,10 @@ apply to the whole target; rules do not create per-page asset namespaces.
 
 ### 4.4 Cache and watch
 
-HTML cache format is `boris-cache-v4-table-viewport`. Each page entry records
+HTML cache format is `boris-cache-v6-content-digest`. Each page entry records
 `selected_layout`. Fingerprints hash the effective selected layout path and
-bytes (plus theme material for that layout), not the full rule table. Watch
+once-per-build fixed-size digests of its layout bytes and theme material, not
+the full rule table. Watch
 observes every declared layout path; a changed layout rebuilds only targets
 that declare it. With no `--layout-rule`, behavior matches one-layout-per-target
 prior to this slice.
@@ -585,7 +586,7 @@ Node, a bundler, or network access.
 
 - `--layout-rule TARGET SELECTOR LAYOUT_PATH` with `id:` / `glob:` / `role:`.
 - Deterministic precedence, one theme root per target, cache format
-  `boris-cache-v4-table-viewport` with per-page `selected_layout`.
+  `boris-cache-v6-content-digest` with per-page `selected_layout`.
 - Fixtures: `docs/contracts/fixtures/layout-rules/`; pure selector module
   `src/layout_select.zig`. No IR schema change; no DaisyUI/Node/CSS pipeline.
 

@@ -14,18 +14,41 @@
 //! - `scan` / `parse` / `graph_validate` / `dependency_resolve` are the shared
 //!   compiler-core phases (IR, RAG, context, llms, RSS, validate, and the HTML
 //!   path's load/freeze/dependency work).
-//! - `heading_harvest` through `proof_pack` are the HTML publication pipeline
-//!   phases. Non-HTML modes never record them.
+//! - `fingerprint` / `dependency_expand` / `render` / `heading_harvest` through
+//!   `proof_pack` are the HTML publication pipeline phases. Non-HTML modes
+//!   never record them; `dependency_expand` runs in every incremental HTML
+//!   build to attribute reverse-dependency expansion.
 //!
 //! Counter semantics:
-//! - `page_reads`: number of page source file reads (load, shared state,
-//!   heading harvest, render).
+//! - `page_reads`: number of page source file reads (load, dependency/shared
+//!   fallback, standalone render fallback).
 //! - `include_reads`: number of transitive include file reads; memoization
 //!   (#760) counts each unique fragment once per build, not per consumer page.
 //! - `hash_bytes`: payload bytes fed into page fingerprints.
 //! - `link_resolutions`: local references resolved by the output link audit.
-//! - `fast_path_hits`: heading-harvest cache-key hits, incremental cached-page
-//!   skips, and common route resolutions completed in caller-owned scratch.
+//! - `fast_path_hits`: heading-harvest cache-key hits, pre-expansion
+//!   fingerprint freshness hits, and common route resolutions completed in
+//!   caller-owned scratch. Do not treat this aggregate counter as a dirty-page
+//!   or final cached-page count; use `dirty_pages` and `cached_page_skips`.
+//! - `dirty_pages`: HTML publication pages marked dirty and sent to render
+//!   after fingerprinting and any incremental reverse-dependency expansion
+//!   (`0` in validation-only and non-HTML runs).
+//! - `cached_page_skips`: HTML publication pages whose HTML render was skipped
+//!   because their cached output remained fresh after fingerprinting and
+//!   expansion (`0` in validation-only and non-HTML runs).
+//! - `output_reads`: completed reads of generated, staged, or committed
+//!   target-tree output and cache/ownership files during HTML publication and
+//!   verification (ownership markers, incremental cache metadata, freshness
+//!   checks, cache manifest hashing, search indexing, link audit, artifact
+//!   inventory, committed-inventory prior-ownership lookups, evidence-reuse
+//!   state load/verification, publication checks/claims/touches/proof-pack
+//!   inputs and staged pair read-backs, and evidence-state recording).
+//! - `output_hashes`: SHA-256 hashes computed over generated, staged, or
+//!   committed output files across those passes (including checks, claims,
+//!   touches, proof-pack inputs, generated Proof Pack JSON digest, and
+//!   evidence-reuse state verification/recording).
+//! - `committed_files`: staged files committed into the target directory by
+//!   the staged payload transaction (including the deferred artifact inventory).
 
 const std = @import("std");
 const Io = std.Io;
@@ -37,6 +60,7 @@ pub const Phase = enum {
     graph_validate,
     dependency_resolve,
     fingerprint,
+    dependency_expand,
     render,
     heading_harvest,
     search,
@@ -54,6 +78,11 @@ pub const Counter = enum {
     hash_bytes,
     link_resolutions,
     fast_path_hits,
+    dirty_pages,
+    cached_page_skips,
+    output_reads,
+    output_hashes,
+    committed_files,
 };
 
 const PhaseCount = @typeInfo(Phase).@"enum".field_names.len;
@@ -247,16 +276,55 @@ test "renderJson reports only started phases in canonical order" {
     const bytes = try recorder.renderJson(gpa, "ir");
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("boris-timings", try jsonFieldString(bytes, "format"));
+    try std.testing.expectEqualStrings("1", try jsonFieldString(bytes, "schemaVersion"));
     try std.testing.expectEqualStrings("ir", try jsonFieldString(bytes, "mode"));
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"scan\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"dependency_expand\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"render\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"page_reads\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"fast_path_hits\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"dirty_pages\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"cached_page_skips\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"output_reads\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"output_hashes\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"committed_files\"") != null);
 
     // Canonical phase order: scan precedes parse.
     const scan_pos = std.mem.indexOf(u8, bytes, "\"scan\"").?;
     const parse_pos = std.mem.indexOf(u8, bytes, "\"parse\"").?;
     try std.testing.expect(scan_pos < parse_pos);
+
+    // Canonical counter order: additive counters follow fast_path_hits.
+    const fast_pos = std.mem.indexOf(u8, bytes, "\"fast_path_hits\"").?;
+    const dirty_pos = std.mem.indexOf(u8, bytes, "\"dirty_pages\"").?;
+    const cached_pos = std.mem.indexOf(u8, bytes, "\"cached_page_skips\"").?;
+    const reads_pos = std.mem.indexOf(u8, bytes, "\"output_reads\"").?;
+    const hashes_pos = std.mem.indexOf(u8, bytes, "\"output_hashes\"").?;
+    const committed_pos = std.mem.indexOf(u8, bytes, "\"committed_files\"").?;
+    try std.testing.expect(fast_pos < dirty_pos);
+    try std.testing.expect(dirty_pos < cached_pos);
+    try std.testing.expect(cached_pos < reads_pos);
+    try std.testing.expect(reads_pos < hashes_pos);
+    try std.testing.expect(hashes_pos < committed_pos);
+}
+
+test "renderJson places dependency_expand between fingerprint and render" {
+    const gpa = std.testing.allocator;
+    var recorder = Recorder.init(std.testing.io);
+    recorder.start(.fingerprint);
+    recorder.stop(.fingerprint);
+    recorder.start(.dependency_expand);
+    recorder.stop(.dependency_expand);
+    recorder.start(.render);
+    recorder.stop(.render);
+
+    const bytes = try recorder.renderJson(gpa, "html");
+    defer gpa.free(bytes);
+    const fp_pos = std.mem.indexOf(u8, bytes, "\"fingerprint\"").?;
+    const expand_pos = std.mem.indexOf(u8, bytes, "\"dependency_expand\"").?;
+    const render_pos = std.mem.indexOf(u8, bytes, "\"render\"").?;
+    try std.testing.expect(fp_pos < expand_pos);
+    try std.testing.expect(expand_pos < render_pos);
 }
 
 fn jsonFieldString(json: []const u8, field: []const u8) ![]const u8 {

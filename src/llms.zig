@@ -22,7 +22,6 @@ const timings = @import("timings.zig");
 const pipeline = @import("pipeline.zig");
 const structured_out = @import("structured_out.zig");
 const target_mod = @import("target.zig");
-const source_io = @import("source_io.zig");
 const graph = @import("graph.zig");
 
 pub const format = "llms.txt";
@@ -290,22 +289,19 @@ fn publish(io: Io, gpa: std.mem.Allocator, path: []const u8, data: []const u8) !
 pub fn run(io: Io, gpa: std.mem.Allocator, opts: Options) !Result {
     if (std.fs.path.isAbsolute(opts.content_root) or std.fs.path.isAbsolute(opts.out_path)) return error.AbsolutePath;
     try target_mod.validateExportPath(io, gpa, opts.content_root, opts.out_path);
+    var retained_sources = pipeline.RetainedSources.init(gpa);
+    defer retained_sources.deinit();
     var result = Result{ .compile = try pipeline.compile(io, gpa, .{
         .content_root = opts.content_root,
         .quiet = opts.quiet,
         .input_format = opts.input_format,
         .timings = opts.timings,
+        .retained_sources = &retained_sources,
     }) };
     errdefer result.deinit();
     if (!result.compile.ok) return result;
-    const arena = result.compile.arena.allocator();
-    var content_dir = try Io.Dir.cwd().openDir(io, opts.content_root, .{});
-    defer content_dir.close(io);
-    const sources = try gpa.alloc([]const u8, result.compile.pages.items.len);
-    defer {
-        gpa.free(sources);
-    }
-    for (result.compile.pages.items, 0..) |page, index| sources[index] = try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
+    const sources = retained_sources.slice();
+    std.debug.assert(sources.len == result.compile.pages.items.len);
     const output = try render(gpa, &result.compile, sources, opts.publication_location);
     defer gpa.free(output);
     try publish(io, gpa, opts.out_path, output);
@@ -559,4 +555,42 @@ test "location-aware llms export uses the normalized public base path" {
         defer gpa.free(legacy_directory_url);
         try std.testing.expect(std.mem.indexOf(u8, output, legacy_directory_url) == null);
     }
+}
+
+test "llms export reuses compile sources with page_reads == N and aligns id overrides" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/llms-reads", .{tmp.sub_path});
+    defer gpa.free(base);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{base});
+    defer gpa.free(content);
+    const out = try std.fmt.allocPrint(gpa, "{s}/llms.txt", .{base});
+    defer gpa.free(out);
+
+    try Io.Dir.cwd().createDirPath(io, content);
+    var content_dir = try Io.Dir.cwd().openDir(io, content, .{});
+    defer content_dir.close(io);
+    try content_dir.writeFile(io, .{ .sub_path = "a.md", .data = "---\nid: z-last\ntitle: Last\n---\nSummary for Z-LAST.\n" });
+    try content_dir.writeFile(io, .{ .sub_path = "m.md", .data = "---\nid: a-first\ntitle: First\n---\nSummary for A-FIRST.\n" });
+    try content_dir.writeFile(io, .{ .sub_path = "z.md", .data = "---\nid: m-mid\ntitle: Mid\nparent: a-first\n---\nSummary for M-MID.\n" });
+
+    var rec = timings.Recorder.init(io);
+    var result = try run(io, gpa, .{
+        .content_root = content,
+        .out_path = out,
+        .quiet = true,
+        .timings = &rec,
+    });
+    defer result.deinit();
+    try std.testing.expect(result.ok());
+    try std.testing.expectEqual(@as(u64, 3), rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    const actual = try readFileAlloc(io, Io.Dir.cwd(), out, gpa);
+    defer gpa.free(actual);
+    try std.testing.expect(std.mem.indexOf(u8, actual, "- [First](/a-first.html): Summary for A-FIRST.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, actual, "  - [Mid](/m-mid.html): Summary for M-MID.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, actual, "- [Last](/z-last.html): Summary for Z-LAST.") != null);
 }

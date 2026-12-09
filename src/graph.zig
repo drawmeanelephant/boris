@@ -108,6 +108,27 @@ fn buildIdIndex(list_gpa: std.mem.Allocator, nodes: []const Node) !std.StringHas
     return map;
 }
 
+const AsciiFoldContext = struct {
+    pub fn hash(_: @This(), key: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        var buf: [256]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < key.len) {
+            const chunk = @min(buf.len, key.len - offset);
+            for (key[offset .. offset + chunk], 0..) |c, i| {
+                buf[i] = std.ascii.toLower(c);
+            }
+            hasher.update(buf[0..chunk]);
+            offset += chunk;
+        }
+        return hasher.final();
+    }
+
+    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
 /// Detect duplicate ids among provisional nodes (by id string).
 ///
 /// - Byte-exact duplicates → `EDUPLICATEID` (later occurrence, source_path order).
@@ -133,32 +154,38 @@ pub fn diagnoseDuplicateIds(
         }
     }.less);
 
-    // O(n) exact-id first-wins via hashmap; case collisions still need a scan of
-    // prior ids in source_path order (bounded; case-fold compare is cheap vs n² eql).
+    // O(n) exact-id and ASCII-fold first-wins indexes. Byte-equal pairs hit
+    // `first_by_id` first, so any `first_by_fold` hit reached when
+    // `earlier_exact == null` matches `identity.pathsDifferOnlyInCase`.
     var first_by_id: std.StringHashMapUnmanaged(usize) = .empty;
     defer first_by_id.deinit(list_gpa);
     try first_by_id.ensureTotalCapacity(list_gpa, @intCast(nodes.len));
 
-    for (order.items, 0..) |ni, pos| {
+    var first_by_fold: std.HashMapUnmanaged(
+        []const u8,
+        usize,
+        AsciiFoldContext,
+        std.hash_map.default_max_load_percentage,
+    ) = .empty;
+    defer first_by_fold.deinit(list_gpa);
+    try first_by_fold.ensureTotalCapacity(list_gpa, @intCast(nodes.len));
+
+    for (order.items) |ni| {
         const n = nodes[ni];
         var earlier_exact: ?usize = null;
         var earlier_case: ?usize = null;
 
-        const gop = try first_by_id.getOrPut(list_gpa, n.id);
+        const gop = first_by_id.getOrPutAssumeCapacity(n.id);
         if (gop.found_existing) {
             earlier_exact = gop.value_ptr.*;
         } else {
             gop.value_ptr.* = ni;
-        }
-
-        if (earlier_exact == null) {
-            var j: usize = 0;
-            while (j < pos) : (j += 1) {
-                const oj = order.items[j];
-                if (identity.pathsDifferOnlyInCase(nodes[oj].id, n.id)) {
-                    earlier_case = oj;
-                    break;
-                }
+            const fgop = first_by_fold.getOrPutAssumeCapacity(n.id);
+            if (fgop.found_existing) {
+                earlier_case = fgop.value_ptr.*;
+                std.debug.assert(identity.pathsDifferOnlyInCase(nodes[fgop.value_ptr.*].id, n.id));
+            } else {
+                fgop.value_ptr.* = ni;
             }
         }
         if (earlier_exact) |ei| {
@@ -1080,6 +1107,116 @@ test "diagnoseDuplicateIds byte-exact still EDUPLICATEID" {
     try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
     try std.testing.expectEqual(@as(usize, 1), diags.items.len);
     try std.testing.expect(diags.items[0].code == .EDUPLICATEID);
+}
+
+test "diagnoseDuplicateIds first-wins across mixed case and exact dups" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const retain = arena.allocator();
+    var nodes = [_]Node{
+        .{ .id = "GUIDES/INTRO", .source_path = "e.md" },
+        .{ .id = "Guides/Intro", .source_path = "d.md" },
+        .{ .id = "guides/intro", .source_path = "c.md" },
+        .{ .id = "GUIDES/INTRO", .source_path = "b.md" },
+        .{ .id = "Guides/Intro", .source_path = "a.md" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 4), diags.items.len);
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+    try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"GUIDES/INTRO\" (b.md) and \"Guides/Intro\" (a.md)",
+        diags.items[0].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[1].code);
+    try std.testing.expectEqualStrings("c.md", diags.items[1].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"guides/intro\" (c.md) and \"Guides/Intro\" (a.md)",
+        diags.items[1].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[2].code);
+    try std.testing.expectEqualStrings("d.md", diags.items[2].source_path);
+    try std.testing.expectEqualStrings(
+        "duplicate id \"Guides/Intro\" (also a.md)",
+        diags.items[2].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[3].code);
+    try std.testing.expectEqualStrings("e.md", diags.items[3].source_path);
+    try std.testing.expectEqualStrings(
+        "duplicate id \"GUIDES/INTRO\" (also b.md)",
+        diags.items[3].message,
+    );
+}
+
+test "diagnoseDuplicateIds Unicode and ASCII-only case-fold behavior" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const retain = arena.allocator();
+    var nodes = [_]Node{
+        .{ .id = "naïve/ångström", .source_path = "h.md" },
+        .{ .id = "naïve/Ångström", .source_path = "g.md" },
+        .{ .id = "GUIDES/日本語", .source_path = "f.md" },
+        .{ .id = "guides/日本語", .source_path = "e.md" },
+        .{ .id = "café", .source_path = "d.md" },
+        .{ .id = "cafÉ", .source_path = "c.md" },
+        .{ .id = "CAFé", .source_path = "b.md" },
+        .{ .id = "café", .source_path = "a.md" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 3), diags.items.len);
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+    try std.testing.expectEqualStrings("b.md", diags.items[0].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"CAFé\" (b.md) and \"café\" (a.md)",
+        diags.items[0].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EDUPLICATEID, diags.items[1].code);
+    try std.testing.expectEqualStrings("d.md", diags.items[1].source_path);
+    try std.testing.expectEqualStrings(
+        "duplicate id \"café\" (also a.md)",
+        diags.items[1].message,
+    );
+
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[2].code);
+    try std.testing.expectEqualStrings("f.md", diags.items[2].source_path);
+    try std.testing.expectEqualStrings(
+        "entity ids differ only in case: \"GUIDES/日本語\" (f.md) and \"guides/日本語\" (e.md)",
+        diags.items[2].message,
+    );
+}
+
+test "diagnoseDuplicateIds folds ids longer than one hash chunk" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const retain = arena.allocator();
+
+    var lower_id: [300]u8 = @splat('a');
+    var upper_id: [300]u8 = @splat('a');
+    upper_id[299] = 'A';
+
+    var nodes = [_]Node{
+        .{ .id = &lower_id, .source_path = "first.md" },
+        .{ .id = &upper_id, .source_path = "second.md" },
+    };
+    var diags: std.ArrayList(diag.Diagnostic) = .empty;
+    defer diags.deinit(gpa);
+    try diagnoseDuplicateIds(gpa, retain, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+    try std.testing.expectEqual(diag.Code.EINVALIDPATH, diags.items[0].code);
+    try std.testing.expectEqualStrings("second.md", diags.items[0].source_path);
 }
 
 test "buildNav preserves four-level breadcrumbs and direct relationships" {

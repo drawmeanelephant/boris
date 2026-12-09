@@ -681,6 +681,428 @@ test "P4 cache freshness: same-size corruption, truncation, reuse, full=inc, man
     }
 }
 
+const ManifestBufferSink = struct {
+    buf: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+
+    pub fn writeAll(self: *ManifestBufferSink, bytes: []const u8) !void {
+        try self.buf.appendSlice(self.gpa, bytes);
+    }
+};
+
+test "P4 indexed manifest freshness preserves duplicate first-match-wins and same-size corruption rebuild" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-p4-dup-manifest", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/alpha.md",
+        \\---
+        \\title: Alpha
+        \\---
+        \\# Alpha
+        \\
+        \\Body line one.
+        \\
+    );
+    try writeTreeFile(io, work, "content/beta.md",
+        \\---
+        \\title: Beta
+        \\---
+        \\# Beta
+        \\
+        \\Stable body.
+        \\
+    );
+
+    const runHtml = struct {
+        fn call(
+            gpa_: std.mem.Allocator,
+            io_: Io,
+            content_: []const u8,
+            dist_: []const u8,
+            layout_path_: []const u8,
+        ) !CompileStats {
+            const cwd_ = Io.Dir.cwd();
+            var layout_arena = std.heap.ArenaAllocator.init(gpa_);
+            defer layout_arena.deinit();
+            const layout = try loadLayoutOnce(io_, cwd_, layout_path_, layout_arena.allocator());
+            var retain_arena = std.heap.ArenaAllocator.init(gpa_);
+            defer retain_arena.deinit();
+            var db = PageDb.init(gpa_, retain_arena.allocator());
+            defer db.deinit();
+            try loadAndPromote(io_, gpa_, &db, content_);
+            return try compilePages(io_, gpa_, &db, layout, .{
+                .content_root = content_,
+                .dist_dir = dist_,
+                .layout_path = layout_path_,
+                .incremental = true,
+                .quiet = true,
+            });
+        }
+    }.call;
+
+    const rewriteManifest = struct {
+        fn call(
+            gpa_: std.mem.Allocator,
+            io_: Io,
+            cwd_: Io.Dir,
+            man_path_: []const u8,
+            entries: []const compile_cache.CacheEntry,
+        ) !void {
+            var m_buf: std.ArrayList(u8) = .empty;
+            defer m_buf.deinit(gpa_);
+            var sink = ManifestBufferSink{ .buf = &m_buf, .gpa = gpa_ };
+            try compile_cache.writeCacheManifest(gpa_, &sink, .{
+                .format_version = cache.CACHE_FORMAT_VERSION,
+                .entries = entries,
+            });
+            try cwd_.writeFile(io_, .{ .sub_path = man_path_, .data = m_buf.items });
+        }
+    }.call;
+
+    {
+        const stats = try runHtml(gpa, io, content, dist, layout_path);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_written);
+    }
+
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    const alpha_clean = try readAllFile(io, dist_dir, "alpha.html", gpa);
+    defer gpa.free(alpha_clean);
+    const man = try readAllFile(io, dist_dir, ".boris-cache/manifest.json", gpa);
+    defer gpa.free(man);
+    const pm = try std.json.parseFromSlice(compile_cache.ParsedCacheManifest, gpa, man, .{ .ignore_unknown_fields = true });
+    defer pm.deinit();
+    try std.testing.expectEqual(@as(usize, 2), pm.value.entries.len);
+
+    const man_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(man_path);
+    const bad_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    // Corrupt digest, mismatched size, and mismatched layout duplicates before the valid entry
+    // must still allow the later valid entry to match and reuse alpha.
+    {
+        var entries = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len + 3);
+        defer gpa.free(entries);
+        var out_i: usize = 0;
+        for (pm.value.entries) |e| {
+            if (std.mem.eql(u8, e.entity_id, "alpha")) {
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = bad_digest,
+                };
+                out_i += 1;
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size + 1,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = "layouts/other.html",
+                    .output_size = e.output_size,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+            }
+            entries[out_i] = .{
+                .entity_id = e.entity_id,
+                .fingerprint = e.fingerprint,
+                .output_path = e.output_path,
+                .selected_layout = e.selected_layout,
+                .output_size = e.output_size,
+                .output_digest = e.output_digest,
+            };
+            out_i += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 5), out_i);
+        try rewriteManifest(gpa, io, cwd, man_path, entries);
+
+        const stats = try runHtml(gpa, io, content, dist, layout_path);
+        try std.testing.expectEqual(@as(usize, 0), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+
+    // Valid empty-layout wildcard entry before a corrupt duplicate still wins first.
+    {
+        var entries = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len + 1);
+        defer gpa.free(entries);
+        var out_i: usize = 0;
+        for (pm.value.entries) |e| {
+            if (std.mem.eql(u8, e.entity_id, "alpha")) {
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = "",
+                    .output_size = e.output_size,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = bad_digest,
+                };
+                out_i += 1;
+            } else {
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+            }
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, entries);
+
+        const stats = try runHtml(gpa, io, content, dist, layout_path);
+        try std.testing.expectEqual(@as(usize, 0), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+
+    // Corrupt-only entry forces alpha to re-render while beta stays cached.
+    {
+        var entries = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len);
+        defer gpa.free(entries);
+        for (pm.value.entries, 0..) |e, i| {
+            entries[i] = .{
+                .entity_id = e.entity_id,
+                .fingerprint = e.fingerprint,
+                .output_path = e.output_path,
+                .selected_layout = e.selected_layout,
+                .output_size = e.output_size,
+                .output_digest = if (std.mem.eql(u8, e.entity_id, "alpha")) bad_digest else e.output_digest,
+            };
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, entries);
+
+        const stats = try runHtml(gpa, io, content, dist, layout_path);
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+
+    // Same-size corruption of on-disk alpha.html forces rebuild even when manifest has
+    // duplicate entries (corrupt + valid) for alpha.
+    {
+        var entries = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len + 1);
+        defer gpa.free(entries);
+        var out_i: usize = 0;
+        for (pm.value.entries) |e| {
+            if (std.mem.eql(u8, e.entity_id, "alpha")) {
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = bad_digest,
+                };
+                out_i += 1;
+            }
+            entries[out_i] = .{
+                .entity_id = e.entity_id,
+                .fingerprint = e.fingerprint,
+                .output_path = e.output_path,
+                .selected_layout = e.selected_layout,
+                .output_size = e.output_size,
+                .output_digest = e.output_digest,
+            };
+            out_i += 1;
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, entries);
+
+        var corrupted = try gpa.dupe(u8, alpha_clean);
+        defer gpa.free(corrupted);
+        corrupted[0] = if (corrupted[0] == 'X') 'Y' else 'X';
+        const alpha_path = try std.fmt.allocPrint(gpa, "{s}/alpha.html", .{dist});
+        defer gpa.free(alpha_path);
+        try cwd.writeFile(io, .{ .sub_path = alpha_path, .data = corrupted });
+
+        const stats = try runHtml(gpa, io, content, dist, layout_path);
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+        const restored = try readAllFile(io, dist_dir, "alpha.html", gpa);
+        defer gpa.free(restored);
+        try std.testing.expectEqualStrings(alpha_clean, restored);
+    }
+}
+
+test "P4 indexed manifest freshness isolates JSON-escaped NUL boundary-shifted entries" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-p4-nul-boundary", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\ntitle: Beta\n---\n\n# Beta\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const man_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(man_path);
+
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    const man = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(man);
+    const pm = try std.json.parseFromSlice(compile_cache.ParsedCacheManifest, gpa, man, .{ .ignore_unknown_fields = true });
+    defer pm.deinit();
+    try std.testing.expectEqual(@as(usize, 2), pm.value.entries.len);
+
+    const alpha = if (std.mem.eql(u8, pm.value.entries[0].entity_id, "alpha")) pm.value.entries[0] else pm.value.entries[1];
+    const beta = if (std.mem.eql(u8, pm.value.entries[0].entity_id, "beta")) pm.value.entries[0] else pm.value.entries[1];
+
+    // Construct boundary-shifted keys that share alpha's exact NUL-delimited concatenation:
+    //   `alpha.fingerprint || '\0' || alpha.entity_id || '\0' || alpha.output_path`
+    const fp_plus_id = try std.fmt.allocPrint(gpa, "{s}\x00{s}", .{ alpha.fingerprint, alpha.entity_id });
+    defer gpa.free(fp_plus_id);
+    const id_plus_out = try std.fmt.allocPrint(gpa, "{s}\x00{s}", .{ alpha.entity_id, alpha.output_path });
+    defer gpa.free(id_plus_out);
+
+    const writeManifest = struct {
+        fn call(
+            gpa_: std.mem.Allocator,
+            io_: Io,
+            cwd_: Io.Dir,
+            path_: []const u8,
+            entries: []const compile_cache.CacheEntry,
+        ) !void {
+            var m_buf: std.ArrayList(u8) = .empty;
+            defer m_buf.deinit(gpa_);
+            var sink = ManifestBufferSink{ .buf = &m_buf, .gpa = gpa_ };
+            try compile_cache.writeCacheManifest(gpa_, &sink, .{
+                .format_version = cache.CACHE_FORMAT_VERSION,
+                .entries = entries,
+            });
+            try std.testing.expect(std.mem.indexOf(u8, m_buf.items, "\\u0000") != null);
+            try cwd_.writeFile(io_, .{ .sub_path = path_, .data = m_buf.items });
+        }
+    }.call;
+
+    // Boundary-shifted entries carrying alpha's real output digest must NOT
+    // match alpha; alpha rebuilds while beta stays cached.
+    {
+        const shifted_only = [_]compile_cache.CacheEntry{
+            .{
+                .entity_id = "",
+                .fingerprint = fp_plus_id,
+                .output_path = alpha.output_path,
+                .selected_layout = alpha.selected_layout,
+                .output_size = alpha.output_size,
+                .output_digest = alpha.output_digest,
+            },
+            .{
+                .entity_id = id_plus_out,
+                .fingerprint = alpha.fingerprint,
+                .output_path = "",
+                .selected_layout = alpha.selected_layout,
+                .output_size = alpha.output_size,
+                .output_digest = alpha.output_digest,
+            },
+            .{
+                .entity_id = beta.entity_id,
+                .fingerprint = beta.fingerprint,
+                .output_path = beta.output_path,
+                .selected_layout = beta.selected_layout,
+                .output_size = beta.output_size,
+                .output_digest = beta.output_digest,
+            },
+        };
+        try writeManifest(gpa, io, cwd, man_path, &shifted_only);
+        const stats = try compileHtmlSite(io, gpa, opts);
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+
+    // Hostile manifest containing a family of C(24, 2) = 276 boundary-shifted
+    // NUL-containing junk entries plus valid alpha/beta entries still reuses both.
+    {
+        const nul_buf: [24]u8 = @splat(0);
+        var entries: std.ArrayList(compile_cache.CacheEntry) = .empty;
+        defer entries.deinit(gpa);
+        for (0..nul_buf.len) |i| {
+            for (i + 1..nul_buf.len) |j| {
+                try entries.append(gpa, .{
+                    .fingerprint = nul_buf[0..i],
+                    .entity_id = nul_buf[i + 1 .. j],
+                    .output_path = nul_buf[j + 1 ..],
+                    .selected_layout = alpha.selected_layout,
+                    .output_size = alpha.output_size,
+                    .output_digest = alpha.output_digest,
+                });
+            }
+        }
+        try entries.append(gpa, .{
+            .entity_id = alpha.entity_id,
+            .fingerprint = alpha.fingerprint,
+            .output_path = alpha.output_path,
+            .selected_layout = alpha.selected_layout,
+            .output_size = alpha.output_size,
+            .output_digest = alpha.output_digest,
+        });
+        try entries.append(gpa, .{
+            .entity_id = beta.entity_id,
+            .fingerprint = beta.fingerprint,
+            .output_path = beta.output_path,
+            .selected_layout = beta.selected_layout,
+            .output_size = beta.output_size,
+            .output_digest = beta.output_digest,
+        });
+
+        try writeManifest(gpa, io, cwd, man_path, entries.items);
+        const stats = try compileHtmlSite(io, gpa, opts);
+        try std.testing.expectEqual(@as(usize, 0), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_attempted);
+    }
+}
+
 test "incremental evidence reuse skips derivation and --refresh-evidence forces it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1004,4 +1426,1060 @@ test "content-local assets: byte change does not re-render HTML" {
     const asset = try readFileAlloc(io, cwd, asset_path, gpa);
     defer gpa.free(asset);
     try std.testing.expectEqualStrings("v2-bytes-changed", asset);
+}
+
+test "--timings page_reads stays N across cold, unchanged, true-leaf edit, and doclink target rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-1209-inc-reads", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared include note.\n");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\# Home
+        \\
+        \\{{include includes/shared.md}}
+        \\See [[guide#details]].
+        \\
+    );
+    try writeTreeFile(io, work, "content/guide.md",
+        \\---
+        \\title: Guide
+        \\---
+        \\# Guide
+        \\
+        \\## Details
+        \\
+        \\Body v1.
+        \\
+    );
+    try writeTreeFile(io, work, "content/referrer.md",
+        \\---
+        \\title: Referrer
+        \\---
+        \\# Referrer
+        \\
+        \\Read the [Guide](guide.md#details) and {{include includes/shared.md}}
+        \\
+    );
+    try writeTreeFile(io, work, "content/leaf.md",
+        \\---
+        \\title: Leaf
+        \\---
+        \\# Leaf
+        \\
+        \\Leaf body v1.
+        \\
+    );
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    // 1. Cold incremental build: 4 pages read once each, shared include once.
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 4), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.include_reads)]);
+    }
+
+    // 2. Unchanged incremental build: 0 pages written, still 4 reads (load/parse).
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 0), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 3. True-leaf edit: 1 page written, still 4 reads (no render reread).
+    try writeTreeFile(io, work, "content/leaf.md",
+        \\---
+        \\title: Leaf
+        \\---
+        \\# Leaf
+        \\
+        \\Leaf body v2.
+        \\
+    );
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+    }
+
+    // 4. Doclink target id override moves output path: referrer must invalidate
+    // through scan-only doclink dependency edges and rewrite href.
+    try writeTreeFile(io, work, "content/guide.md",
+        \\---
+        \\id: guide-v2
+        \\title: Guide
+        \\---
+        \\# Guide
+        \\
+        \\## Details
+        \\
+        \\Body v2.
+        \\
+    );
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\---
+        \\# Home
+        \\
+        \\{{include includes/shared.md}}
+        \\See [[guide-v2#details]].
+        \\
+    );
+    {
+        var rec = timings.Recorder.init(io);
+        const stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout_path,
+            .incremental = true,
+            .quiet = true,
+            .timings = &rec,
+        });
+        try std.testing.expectEqual(@as(usize, 3), stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 4), rec.counters[@backingInt(timings.Counter.page_reads)]);
+        var dist_dir = try cwd.openDir(io, dist, .{});
+        defer dist_dir.close(io);
+        const ref_html = try readAllFile(io, dist_dir, "referrer.html", gpa);
+        defer gpa.free(ref_html);
+        try std.testing.expect(std.mem.indexOf(u8, ref_html, "href=\"guide-v2.html#details\"") != null);
+    }
+}
+
+test "incremental: prior v4 cache format forces exactly one cold rebuild then reuses" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-cache-v5-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\ntitle: Beta\n---\n\n# Beta\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Downgrade on-disk manifest format_version to v4 to simulate pre-upgrade cache.
+    const man_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(man_path);
+    const man_v5 = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(man_v5);
+    try std.testing.expect(std.mem.indexOf(u8, man_v5, cache.CACHE_FORMAT_VERSION) != null);
+    const man_v4 = try std.mem.replaceOwned(u8, gpa, man_v5, cache.CACHE_FORMAT_VERSION, "boris-cache-v4-table-viewport");
+    defer gpa.free(man_v4);
+    try cwd.writeFile(io, .{ .sub_path = man_path, .data = man_v4 });
+
+    // One cold rebuild migrates the cache back to v5; the next unchanged build reuses all pages.
+    const cold = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 2), cold.pages_written);
+    try std.testing.expectEqual(@as(usize, 2), cold.pages_attempted);
+
+    const migrated = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(migrated);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expectEqualStrings(man_v5, migrated);
+
+    const warm = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
+}
+
+test "incremental: constant layout and theme digests preserve per-layout invalidation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-const-per-layout", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><link href=\"{{asset-url assets/css/main.css}}\">{{content}}{{footer}}</html>");
+    try writeTreeFile(io, work, "theme/layouts/alt.html", "<html><link href=\"{{asset-url assets/css/alt.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme/footer.html", "<footer>v1</footer>");
+    try writeTreeFile(io, work, "theme/assets/css/main.css", "/* main v1 */");
+    try writeTreeFile(io, work, "theme/assets/css/alt.css", "/* alt v1 */");
+    try writeTreeFile(io, work, "content/alpha.md", "---\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\ntitle: Beta\n---\n\n# Beta\n");
+    try writeTreeFile(io, work, "content/gamma.md", "---\ntitle: Gamma\n---\n\n# Gamma\n");
+
+    const main_layout = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/main.html", .{work});
+    defer gpa.free(main_layout);
+    const alt_layout = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/alt.html", .{work});
+    defer gpa.free(alt_layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    const rules = [_]layout_select.LayoutRule{
+        .{ .kind = .id, .value = "beta", .layout_path = alt_layout },
+    };
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = main_layout,
+        .layout_rules = &rules,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing alt.html invalidates only beta.
+    try writeTreeFile(io, work, "theme/layouts/alt.html", "<html><link href=\"{{asset-url assets/css/alt.css}}\"><section>{{content}}</section></html>");
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing main.css invalidates only alpha and gamma (layouts referencing main.css).
+    try writeTreeFile(io, work, "theme/assets/css/main.css", "/* main v2 */");
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing footer.html invalidates only alpha and gamma (main.html has {{footer}}, alt.html does not).
+    try writeTreeFile(io, work, "theme/footer.html", "<footer>v2</footer>");
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Editing alt.css invalidates only beta.
+    try writeTreeFile(io, work, "theme/assets/css/alt.css", "/* alt v2 */");
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Unchanged run reuses every page.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+}
+
+test "incremental: constant layout and theme digests preserve multi-target isolation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-const-multitarget", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "theme-a/layouts/main.html", "<html data-t=\"a\"><link href=\"{{asset-url assets/css/a.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme-a/assets/css/a.css", "/* a v1 */");
+    try writeTreeFile(io, work, "theme-b/layouts/main.html", "<html data-t=\"b\"><link href=\"{{asset-url assets/css/b.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme-b/assets/css/b.css", "/* b v1 */");
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\n");
+    try writeTreeFile(io, work, "content/about.md", "---\ntitle: About\n---\n\n# About\n");
+
+    const layout_a = try std.fmt.allocPrint(gpa, "{s}/theme-a/layouts/main.html", .{work});
+    defer gpa.free(layout_a);
+    const layout_b = try std.fmt.allocPrint(gpa, "{s}/theme-b/layouts/main.html", .{work});
+    defer gpa.free(layout_b);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist_a = try std.fmt.allocPrint(gpa, "{s}/dist-a", .{work});
+    defer gpa.free(dist_a);
+    const dist_b = try std.fmt.allocPrint(gpa, "{s}/dist-b", .{work});
+    defer gpa.free(dist_b);
+
+    const targets = [_]target_mod.TargetSpec{
+        .{ .name = "alpha", .output_dir = dist_a, .layout_path = layout_a },
+        .{ .name = "beta", .output_dir = dist_b, .layout_path = layout_b },
+    };
+    const base_opts: CompileOptions = .{
+        .content_root = content,
+        .layout_path = layout_a,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 4), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+
+    // Theme-a asset edit rebuilds only target alpha (2 pages), leaving beta cached.
+    try writeTreeFile(io, work, "theme-a/assets/css/a.css", "/* a v2 */");
+    try std.testing.expectEqual(@as(usize, 2), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+
+    // Theme-b layout edit rebuilds only target beta (2 pages), leaving alpha cached.
+    try writeTreeFile(io, work, "theme-b/layouts/main.html", "<html data-t=\"b2\"><link href=\"{{asset-url assets/css/b.css}}\">{{content}}</html>");
+    try std.testing.expectEqual(@as(usize, 2), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+
+    // Subsequent unchanged build reuses both targets; both manifests carry v5.
+    try std.testing.expectEqual(@as(usize, 0), (try compile.compileHtmlSiteMulti(io, gpa, &targets, base_opts)).pages_written);
+    const man_a_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist_a});
+    defer gpa.free(man_a_path);
+    const man_b_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist_b});
+    defer gpa.free(man_b_path);
+    const man_a = try readFileAlloc(io, cwd, man_a_path, gpa);
+    defer gpa.free(man_a);
+    const man_b = try readFileAlloc(io, cwd, man_b_path, gpa);
+    defer gpa.free(man_b);
+    try std.testing.expect(std.mem.indexOf(u8, man_a, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, man_b, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(!std.mem.eql(u8, man_a, man_b));
+}
+
+test "incremental: layout/theme-heavy corpus hashes constant inputs once per build" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-const-hash-bytes", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    const layout_pad_len: usize = 16 * 1024;
+    const css_pad_len: usize = 32 * 1024;
+    const footer_pad_len: usize = 4 * 1024;
+    const page_count: usize = 24;
+
+    var layout_buf: std.ArrayList(u8) = .empty;
+    defer layout_buf.deinit(gpa);
+    try layout_buf.appendSlice(gpa, "<html><link href=\"{{asset-url assets/css/site.css}}\"><body>{{content}}{{footer}}<!-- ");
+    try layout_buf.appendNTimes(gpa, 'L', layout_pad_len);
+    try layout_buf.appendSlice(gpa, " --></body></html>");
+
+    var css_buf: std.ArrayList(u8) = .empty;
+    defer css_buf.deinit(gpa);
+    try css_buf.appendSlice(gpa, "/* ");
+    try css_buf.appendNTimes(gpa, 'C', css_pad_len);
+    try css_buf.appendSlice(gpa, " */");
+
+    var footer_buf: std.ArrayList(u8) = .empty;
+    defer footer_buf.deinit(gpa);
+    try footer_buf.appendSlice(gpa, "<footer>");
+    try footer_buf.appendNTimes(gpa, 'F', footer_pad_len);
+    try footer_buf.appendSlice(gpa, "</footer>");
+
+    try writeTreeFile(io, work, "theme/layouts/main.html", layout_buf.items);
+    try writeTreeFile(io, work, "theme/assets/css/site.css", css_buf.items);
+    try writeTreeFile(io, work, "theme/footer.html", footer_buf.items);
+
+    for (0..page_count) |i| {
+        const rel = try std.fmt.allocPrint(gpa, "content/page-{d:0>2}.md", .{i});
+        defer gpa.free(rel);
+        const body = try std.fmt.allocPrint(gpa, "---\ntitle: Page {d}\n---\n\n# Page {d}\n\nShort body.\n", .{ i, i });
+        defer gpa.free(body);
+        try writeTreeFile(io, work, rel, body);
+    }
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    const constant_payload_bytes: u64 = layout_buf.items.len + css_buf.items.len + footer_buf.items.len;
+
+    // Cold build, then measured incremental no-op build.
+    try std.testing.expectEqual(page_count, (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+
+    var recorder = timings.Recorder.init(io);
+    const warm = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .timings = &recorder,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
+
+    const hashed = recorder.counters[@backingInt(timings.Counter.hash_bytes)];
+    // Constant layout/theme bytes are hashed once (included in hash_bytes),
+    // not repeated for each of the 24 pages.
+    try std.testing.expect(hashed > constant_payload_bytes);
+    try std.testing.expect(hashed < constant_payload_bytes * 2);
+
+    // Editing layout still invalidates every page sharing it.
+    try layout_buf.appendSlice(gpa, "<!-- edit -->");
+    try writeTreeFile(io, work, "theme/layouts/main.html", layout_buf.items);
+    try std.testing.expectEqual(page_count, (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+
+    // Editing theme CSS still invalidates every page referencing it.
+    try css_buf.appendSlice(gpa, "\n/* edit */");
+    try writeTreeFile(io, work, "theme/assets/css/site.css", css_buf.items);
+    try std.testing.expectEqual(page_count, (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+
+    // Unchanged rebuild reuses all pages.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    })).pages_written);
+}
+
+test "--timings attributes dependency_expand and distinguishes leaf, cascade, include, and unchanged incremental builds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-inc-attr", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main><footer>{{parent}}</footer></body></html>");
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v1.\n");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n\nNext: [[page-1]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Ring One\nparent: page-0\n---\n\n# Ring One\n\nNext: [[page-2]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n");
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v1\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    // 1. Cold non-incremental build: no dependency_expand phase, all 4 pages dirty.
+    var cold_rec = timings.Recorder.init(io);
+    const cold_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = false,
+        .timings = &cold_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), cold_stats.pages_written);
+    try std.testing.expect(!cold_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), cold_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), cold_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 31), cold_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 21), cold_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 6), cold_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    const cold_json = try cold_rec.renderJson(gpa, "html");
+    defer gpa.free(cold_json);
+    try std.testing.expect(std.mem.indexOf(u8, cold_json, "\"dependency_expand\"") == null);
+
+    // 2. Seed incremental cache (first incremental build).
+    var seed_rec = timings.Recorder.init(io);
+    const seed_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &seed_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), seed_stats.pages_written);
+    try std.testing.expect(seed_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), seed_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), seed_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 43), seed_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 31), seed_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 8), seed_rec.counters[@backingInt(timings.Counter.committed_files)]);
+
+    // 3. Unchanged incremental rebuild: dependency_expand still attributed, 0 dirty, 4 cached.
+    var unchanged_rec = timings.Recorder.init(io);
+    const unchanged_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &unchanged_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), unchanged_stats.pages_written);
+    try std.testing.expect(unchanged_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 0), unchanged_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 32), unchanged_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 19), unchanged_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+
+    // 4. True-leaf edit: only the unreferenced leaf renders (1 dirty, 3 cached skips, 5 committed files).
+    try writeTreeFile(io, work, "content/leaf.md", "---\nid: leaf\ntitle: Unreferenced Leaf\nparent: page-0\n---\n\n# Unreferenced Leaf\n\nRoot: [[page-0]]\n\n{{include includes/shared.md}}\n\nLeaf v2\n");
+    var leaf_rec = timings.Recorder.init(io);
+    const leaf_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &leaf_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 1), leaf_stats.pages_written);
+    try std.testing.expect(leaf_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 3), leaf_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 5), leaf_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 50), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 35), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    const leaf_json = try leaf_rec.renderJson(gpa, "html");
+    defer gpa.free(leaf_json);
+    try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"dependency_expand\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"dirty_pages\": 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, leaf_json, "\"cached_page_skips\": 3") != null);
+
+    // 5. Ring-cascade edit: editing page-2 cascades through page-1 -> page-0 -> leaf.
+    //    fast_path_hits still records pre-expansion freshness hits, while dirty_pages /
+    //    cached_page_skips report the true post-expansion render set (4 dirty, 0 skips).
+    try writeTreeFile(io, work, "content/page-2.md", "---\nid: page-2\ntitle: Ring Two\nparent: page-0\n---\n\n# Ring Two\n\nBack: [[page-0]]\n\n{{include includes/shared.md}}\n\nCascade v2\n");
+    var cascade_rec = timings.Recorder.init(io);
+    const cascade_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &cascade_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), cascade_stats.pages_written);
+    try std.testing.expect(cascade_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), cascade_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), cascade_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expect(cascade_rec.counters[@backingInt(timings.Counter.fast_path_hits)] > 0);
+    try std.testing.expectEqual(@as(u64, 8), cascade_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 50), cascade_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 35), cascade_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+
+    // 6. Shared include edit: invalidates all 4 consumer pages directly at fingerprint time.
+    try writeTreeFile(io, work, "content/includes/shared.md", "Shared note v2.\n");
+    var include_rec = timings.Recorder.init(io);
+    const include_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &include_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 4), include_stats.pages_written);
+    try std.testing.expect(include_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 4), include_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), include_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 8), include_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 47), include_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 32), include_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+}
+
+test "--timings exact output_reads and output_hashes across full evidence derivation and reuse" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-exact-output-io", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/page-0.md", "---\nid: page-0\ntitle: Root\n---\n\n# Root\n");
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Child\nparent: page-0\n---\n\n# Child\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    var first_rec = timings.Recorder.init(io);
+    const first_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &first_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 2), first_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 2), first_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), first_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 6), first_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 31), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 25), first_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+
+    var reuse_rec = timings.Recorder.init(io);
+    const reuse_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &reuse_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), reuse_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), reuse_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 2), reuse_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 4), reuse_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 22), reuse_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 13), reuse_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+
+    try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Child\nparent: page-0\n---\n\n# Child\n\nUpdated.\n");
+    var leaf_rec = timings.Recorder.init(io);
+    const leaf_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &leaf_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 1), leaf_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 5), leaf_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 38), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 27), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+
+    var refresh_rec = timings.Recorder.init(io);
+    const refresh_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .refresh_evidence = true,
+        .timings = &refresh_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), refresh_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), refresh_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 2), refresh_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 4), refresh_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 37), refresh_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 27), refresh_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+}
+
+test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-v6-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\n\nSee [[guides/target#section-one]].\n");
+    try writeTreeFile(io, work, "content/guides/target.md", "---\ntitle: Target\nparent: index\n---\n\n## Section One\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
+    defer gpa.free(harvest_path);
+
+    // Seed v6 manifest + v2 heading harvest.
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+    });
+    const man_v6 = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_v6);
+    const hh_v2 = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(hh_v2);
+    try std.testing.expect(std.mem.indexOf(u8, man_v6, "boris-cache-v6-content-digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hh_v2, "boris-heading-harvest-v2") != null);
+
+    // Downgrade both cache files to pre-#1231 v5/v1 formats.
+    const man_v5 = try std.mem.replaceOwned(u8, gpa, man_v6, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
+    defer gpa.free(man_v5);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v5 });
+    const hh_v1 = try std.mem.replaceOwned(u8, gpa, hh_v2, compile_heading.HEADING_HARVEST_FORMAT, "boris-heading-harvest-v1");
+    defer gpa.free(hh_v1);
+    try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = hh_v1 });
+
+    // Migration build: reads both legacy cache files (+2 output_reads), skips
+    // stale freshness checks (0), re-renders both pages, rewrites v6/v2, and
+    // reuses unchanged evidence because rendered HTML bytes are identical.
+    var mig_rec = timings.Recorder.init(io);
+    const mig_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &mig_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 2), mig_stats.pages_written);
+    try std.testing.expect(mig_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
+    try std.testing.expectEqual(@as(u64, 2), mig_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), mig_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 6), mig_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 20), mig_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 11), mig_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 2), mig_rec.counters[@backingInt(timings.Counter.page_reads)]);
+
+    const migrated_man = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(migrated_man);
+    const migrated_hh = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(migrated_hh);
+    try std.testing.expectEqualStrings(man_v6, migrated_man);
+    try std.testing.expectEqualStrings(hh_v2, migrated_hh);
+
+    // Subsequent unchanged rebuild reuses both pages and the v2 heading harvest.
+    var warm_rec = timings.Recorder.init(io);
+    const warm_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &warm_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), warm_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 2), warm_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 4), warm_rec.counters[@backingInt(timings.Counter.committed_files)]);
+    try std.testing.expectEqual(@as(u64, 22), warm_rec.counters[@backingInt(timings.Counter.output_reads)]);
+    try std.testing.expectEqual(@as(u64, 13), warm_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try std.testing.expectEqual(@as(u64, 2), warm_rec.counters[@backingInt(timings.Counter.page_reads)]);
+    try std.testing.expect(warm_rec.counters[@backingInt(timings.Counter.fast_path_hits)] >= 3);
+
+    // Deferred fragment validation failure aborts before render: dirty_pages,
+    // cached_page_skips, and committed_files stay zero.
+    try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\n\nSee [[guides/target#missing]].\n");
+    var fail_rec = timings.Recorder.init(io);
+    try std.testing.expectError(error.ReferenceFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &fail_rec,
+    }));
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    try std.testing.expectEqual(@as(u64, 0), fail_rec.counters[@backingInt(timings.Counter.committed_files)]);
+}
+
+test "--timings: FreshnessIndex duplicate chains read and hash each page output at most once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-freshness-dup", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "<!doctype html><html><body><main>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/alpha.md", "---\nid: alpha\ntitle: Alpha\n---\n\n# Alpha\n");
+    try writeTreeFile(io, work, "content/beta.md", "---\nid: beta\ntitle: Beta\n---\n\n# Beta\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const man_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(man_path);
+
+    const rewriteManifest = struct {
+        fn call(
+            gpa_: std.mem.Allocator,
+            io_: Io,
+            cwd_: Io.Dir,
+            path_: []const u8,
+            entries: []const compile_cache.CacheEntry,
+        ) !void {
+            var m_buf: std.ArrayList(u8) = .empty;
+            defer m_buf.deinit(gpa_);
+            var sink = ManifestBufferSink{ .buf = &m_buf, .gpa = gpa_ };
+            try compile_cache.writeCacheManifest(gpa_, &sink, .{
+                .format_version = cache.CACHE_FORMAT_VERSION,
+                .entries = entries,
+            });
+            try cwd_.writeFile(io_, .{ .sub_path = path_, .data = m_buf.items });
+        }
+    }.call;
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+    });
+
+    const man = try readFileAlloc(io, cwd, man_path, gpa);
+    defer gpa.free(man);
+    const pm = try std.json.parseFromSlice(compile_cache.ParsedCacheManifest, gpa, man, .{ .ignore_unknown_fields = true });
+    defer pm.deinit();
+    try std.testing.expectEqual(@as(usize, 2), pm.value.entries.len);
+
+    var base_rec = timings.Recorder.init(io);
+    const base_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = true,
+        .timings = &base_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), base_stats.pages_written);
+    try std.testing.expectEqual(@as(u64, 0), base_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+    try std.testing.expectEqual(@as(u64, 2), base_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+    const base_reads = base_rec.counters[@backingInt(timings.Counter.output_reads)];
+    const base_hashes = base_rec.counters[@backingInt(timings.Counter.output_hashes)];
+    try std.testing.expectEqual(@as(u64, 22), base_reads);
+    try std.testing.expectEqual(@as(u64, 13), base_hashes);
+
+    const bad_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    {
+        var entries = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len + 2);
+        defer gpa.free(entries);
+        var out_i: usize = 0;
+        for (pm.value.entries) |e| {
+            if (std.mem.eql(u8, e.entity_id, "alpha")) {
+                for (0..2) |_| {
+                    entries[out_i] = .{
+                        .entity_id = e.entity_id,
+                        .fingerprint = e.fingerprint,
+                        .output_path = e.output_path,
+                        .selected_layout = e.selected_layout,
+                        .output_size = e.output_size,
+                        .output_digest = bad_digest,
+                    };
+                    out_i += 1;
+                }
+            }
+            entries[out_i] = .{
+                .entity_id = e.entity_id,
+                .fingerprint = e.fingerprint,
+                .output_path = e.output_path,
+                .selected_layout = e.selected_layout,
+                .output_size = e.output_size,
+                .output_digest = e.output_digest,
+            };
+            out_i += 1;
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, entries);
+
+        var dup_rec = timings.Recorder.init(io);
+        const dup_stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &dup_rec,
+        });
+        try std.testing.expectEqual(@as(usize, 0), dup_stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 0), dup_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 2), dup_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+        try std.testing.expectEqual(base_reads, dup_rec.counters[@backingInt(timings.Counter.output_reads)]);
+        try std.testing.expectEqual(base_hashes, dup_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    }
+
+    {
+        var entries = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len + 1);
+        defer gpa.free(entries);
+        var out_i: usize = 0;
+        for (pm.value.entries) |e| {
+            if (std.mem.eql(u8, e.entity_id, "alpha")) {
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = "",
+                    .output_size = e.output_size,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = bad_digest,
+                };
+                out_i += 1;
+            } else {
+                entries[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+            }
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, entries);
+
+        var wild_rec = timings.Recorder.init(io);
+        const wild_stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &wild_rec,
+        });
+        try std.testing.expectEqual(@as(usize, 0), wild_stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 0), wild_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 2), wild_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+        try std.testing.expectEqual(base_reads, wild_rec.counters[@backingInt(timings.Counter.output_reads)]);
+        try std.testing.expectEqual(base_hashes, wild_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    }
+
+    {
+        var single_bad = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len);
+        defer gpa.free(single_bad);
+        for (pm.value.entries, 0..) |e, i| {
+            single_bad[i] = .{
+                .entity_id = e.entity_id,
+                .fingerprint = e.fingerprint,
+                .output_path = e.output_path,
+                .selected_layout = e.selected_layout,
+                .output_size = e.output_size,
+                .output_digest = if (std.mem.eql(u8, e.entity_id, "alpha")) bad_digest else e.output_digest,
+            };
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, single_bad);
+
+        var one_rec = timings.Recorder.init(io);
+        const one_stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &one_rec,
+        });
+        try std.testing.expectEqual(@as(usize, 1), one_stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 1), one_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 1), one_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+
+        var two_bad = try gpa.alloc(compile_cache.CacheEntry, pm.value.entries.len + 1);
+        defer gpa.free(two_bad);
+        var out_i: usize = 0;
+        for (pm.value.entries) |e| {
+            if (std.mem.eql(u8, e.entity_id, "alpha")) {
+                for (0..2) |_| {
+                    two_bad[out_i] = .{
+                        .entity_id = e.entity_id,
+                        .fingerprint = e.fingerprint,
+                        .output_path = e.output_path,
+                        .selected_layout = e.selected_layout,
+                        .output_size = e.output_size,
+                        .output_digest = bad_digest,
+                    };
+                    out_i += 1;
+                }
+            } else {
+                two_bad[out_i] = .{
+                    .entity_id = e.entity_id,
+                    .fingerprint = e.fingerprint,
+                    .output_path = e.output_path,
+                    .selected_layout = e.selected_layout,
+                    .output_size = e.output_size,
+                    .output_digest = e.output_digest,
+                };
+                out_i += 1;
+            }
+        }
+        try rewriteManifest(gpa, io, cwd, man_path, two_bad);
+
+        var two_rec = timings.Recorder.init(io);
+        const two_stats = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .quiet = true,
+            .incremental = true,
+            .timings = &two_rec,
+        });
+        try std.testing.expectEqual(@as(usize, 1), two_stats.pages_written);
+        try std.testing.expectEqual(@as(u64, 1), two_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 1), two_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+        try std.testing.expectEqual(
+            one_rec.counters[@backingInt(timings.Counter.output_reads)],
+            two_rec.counters[@backingInt(timings.Counter.output_reads)],
+        );
+        try std.testing.expectEqual(
+            one_rec.counters[@backingInt(timings.Counter.output_hashes)],
+            two_rec.counters[@backingInt(timings.Counter.output_hashes)],
+        );
+    }
 }

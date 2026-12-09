@@ -6,15 +6,64 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// Fixed renderer/cache format version constant.
 ///
 /// Bumped when rendered bytes, fingerprint inputs or manifest semantics
-/// change. Table presentation is part of the published body; older
-/// manifests force a cold rebuild so they cannot reuse unwrapped tables.
-pub const CACHE_FORMAT_VERSION = "boris-cache-v4-table-viewport";
+/// change. v6 folds a fixed-size shared per-page content digest (reused by
+/// heading harvest) alongside the once-per-build constant layout/theme
+/// digests (`boris-cache-v6-content-digest`). Older manifests force a single
+/// cold rebuild.
+pub const CACHE_FORMAT_VERSION = "boris-cache-v6-content-digest";
+
+pub const CONTENT_DIGEST_DOMAIN = "boris-page:content";
+pub const LAYOUT_DIGEST_DOMAIN = "boris-const:layout";
+pub const NAV_DIGEST_DOMAIN = "boris-const:nav";
+pub const THEME_DIGEST_DOMAIN = "boris-const:theme";
 
 /// Hash a u64 length prefix in fixed little-endian (host-independent).
 fn updateLen(hasher: *Sha256, len: u64) void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &buf, len, .little);
     hasher.update(&buf);
+}
+
+/// SHA-256 of a build-constant fingerprint input (layout bytes, theme material).
+/// The domain marker plus a u64 little-endian length prefix keep equal bytes
+/// in different roles (or at different lengths) unambiguous across the
+/// fingerprint scheme.
+pub fn constantDigest(comptime domain: []const u8, bytes: []const u8) [32]u8 {
+    return constantDigestCounted(domain, bytes, null);
+}
+
+/// `constantDigest`, and when `hashed_bytes` is non-null it also reports the
+/// exact byte count fed to the hasher (domain marker + 8-byte length prefix +
+/// payload bytes) so callers can account `hash_bytes` truthfully.
+pub fn constantDigestCounted(
+    comptime domain: []const u8,
+    bytes: []const u8,
+    hashed_bytes: ?*u64,
+) [32]u8 {
+    var hasher = Sha256.init(.{});
+    hasher.update(domain);
+    updateLen(&hasher, bytes.len);
+    hasher.update(bytes);
+    if (hashed_bytes) |hb| hb.* = domain.len + 8 + bytes.len;
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// Mix a precomputed build-constant digest into a page fingerprint hasher.
+/// The domain marker plus a fixed u64 length prefix keep the composition
+/// explicit: a 32-byte digest is never confused with raw input bytes or with
+/// another constant role.
+fn updateConstantDigest(
+    hasher: *Sha256,
+    comptime domain: []const u8,
+    digest: [32]u8,
+    total: *u64,
+) void {
+    hasher.update(domain);
+    updateLen(hasher, 32);
+    hasher.update(&digest);
+    total.* += domain.len + 8 + 32;
 }
 
 /// SHA-256 of published HTML (or any) bytes for content-addressed output freshness.
@@ -124,11 +173,245 @@ pub fn computePageFingerprintThemeInput(
     );
 }
 
+/// Non-body per-page materials folded into full page fingerprints only (never
+/// into the shared heading/content digest).
+pub const PageExtraMaterials = struct {
+    relation_material: []const u8 = "",
+    output_profile: []const u8 = "",
+    head_material: []const u8 = "",
+};
+
+/// Compute the deterministic shared digest over a page's heading- and
+/// body-producing inputs:
+/// - normalized page identity (`entity_id`)
+/// - full source bytes (`source_bytes`)
+/// - resolved transitive include dependency bytes, in stable sorted order
+/// - sorted wiki reference target material (`ref_material`, so referenced page
+///   title/path edits that alter rewritten heading text invalidate harvest)
+/// - input-adapter identity (`input_material`; empty for Markdown, versioned
+///   adapter id for Textile/Cooklang)
+///
+/// Shared by both the page fingerprint (which folds this fixed 32-byte digest
+/// instead of rehashing full source/include bytes) and the heading-harvest
+/// side-cache key (so layout/theme/nav/relation/head/profile changes never
+/// over-invalidate heading harvest, while source/include/reference/adapter
+/// changes always invalidate it).
+///
+/// When `hashed_bytes` is non-null, reports the exact byte count fed to SHA-256
+/// (including 8-byte little-endian length prefixes) for truthful `hash_bytes`
+/// accounting.
+pub fn computePageContentDigestCounted(
+    entity_id: []const u8,
+    source_bytes: []const u8,
+    include_deps: []const []const u8,
+    ref_material: []const u8,
+    input_material: []const u8,
+    hashed_bytes: ?*u64,
+) [32]u8 {
+    var hasher = Sha256.init(.{});
+    var total: u64 = 0;
+
+    updateLen(&hasher, entity_id.len);
+    hasher.update(entity_id);
+    total += entity_id.len + 8;
+
+    updateLen(&hasher, source_bytes.len);
+    hasher.update(source_bytes);
+    total += source_bytes.len + 8;
+
+    updateLen(&hasher, include_deps.len);
+    total += 8;
+    for (include_deps) |inc_bytes| {
+        updateLen(&hasher, inc_bytes.len);
+        hasher.update(inc_bytes);
+        total += inc_bytes.len + 8;
+    }
+
+    updateLen(&hasher, ref_material.len);
+    hasher.update(ref_material);
+    total += ref_material.len + 8;
+
+    updateLen(&hasher, input_material.len);
+    hasher.update(input_material);
+    total += input_material.len + 8;
+
+    if (hashed_bytes) |hb| hb.* = total;
+
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// Same as `computePageContentDigestCounted` without byte accounting.
+pub fn computePageContentDigest(
+    entity_id: []const u8,
+    source_bytes: []const u8,
+    include_deps: []const []const u8,
+    ref_material: []const u8,
+    input_material: []const u8,
+) [32]u8 {
+    return computePageContentDigestCounted(
+        entity_id,
+        source_bytes,
+        include_deps,
+        ref_material,
+        input_material,
+        null,
+    );
+}
+
+/// Compute a deterministic page fingerprint by folding an already-computed
+/// 32-byte `content_digest` (from `computePageContentDigestCounted`) with the
+/// target-, layout-, chrome-, and profile-specific inputs, including
+/// once-per-build constant digests for layout bytes and theme material.
+///
+/// When `hashed_bytes` is non-null, reports the exact byte count fed to this
+/// hasher (callers add the `content_digest` byte count to account every hashed
+/// payload byte truthfully).
+pub fn computePageFingerprintFromDigestsCounted(
+    target_name: []const u8,
+    layout_path: []const u8,
+    content_digest: [32]u8,
+    extra: PageExtraMaterials,
+    layout_digest: [32]u8,
+    site_nav_digest: []const u8,
+    theme_digest: ?[32]u8,
+    hashed_bytes: ?*u64,
+) [32]u8 {
+    var hasher = Sha256.init(.{});
+    var total: u64 = 0;
+
+    // 1. Format version (no length prefix)
+    hasher.update(CACHE_FORMAT_VERSION);
+    total += CACHE_FORMAT_VERSION.len;
+
+    // 2. Target configuration identity
+    updateLen(&hasher, target_name.len);
+    hasher.update(target_name);
+    total += target_name.len + 8;
+
+    updateLen(&hasher, layout_path.len);
+    hasher.update(layout_path);
+    total += layout_path.len + 8;
+
+    // 3. Shared page content digest (fixed 32 bytes: entity_id + source +
+    //    transitive includes + wiki reference material + input adapter)
+    updateConstantDigest(&hasher, CONTENT_DIGEST_DOMAIN, content_digest, &total);
+
+    // 4. Optional per-page non-body materials (relations, output profile, head)
+    updateLen(&hasher, extra.relation_material.len);
+    hasher.update(extra.relation_material);
+    total += extra.relation_material.len + 8;
+
+    updateLen(&hasher, extra.output_profile.len);
+    hasher.update(extra.output_profile);
+    total += extra.output_profile.len + 8;
+
+    updateLen(&hasher, extra.head_material.len);
+    hasher.update(extra.head_material);
+    total += extra.head_material.len + 8;
+
+    // 5. Layout bytes digest (build-constant; hashed once per build)
+    updateConstantDigest(&hasher, LAYOUT_DIGEST_DOMAIN, layout_digest, &total);
+
+    // 6. Site nav digest — the fixed-size SHA-256 of the raw site nav
+    // material, computed once per build (#727). Only when non-empty so
+    // content-only layouts keep prior optional gating.
+    if (site_nav_digest.len > 0) {
+        hasher.update(NAV_DIGEST_DOMAIN);
+        updateLen(&hasher, site_nav_digest.len);
+        hasher.update(site_nav_digest);
+        total += NAV_DIGEST_DOMAIN.len + site_nav_digest.len + 8;
+    }
+
+    // 7. Theme material digest (F9.1) — footer + referenced assets; null keeps legacy gating.
+    if (theme_digest) |d| {
+        updateConstantDigest(&hasher, THEME_DIGEST_DOMAIN, d, &total);
+    }
+
+    if (hashed_bytes) |hb| hb.* = total;
+
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// Same as `computePageFingerprintThemeInput`, but accepts precomputed digests
+/// for the build-constant layout and theme inputs so a multi-page build hashes
+/// each distinct layout and theme payload once per build instead of once per
+/// page. `layout_digest` is always mixed; `site_nav_digest` and `theme_digest`
+/// are mixed only when present, preserving optional-input gating parity.
+pub fn computePageFingerprintDigests(
+    target_name: []const u8,
+    layout_path: []const u8,
+    entity_id: []const u8,
+    source_bytes: []const u8,
+    include_deps: []const []const u8,
+    layout_digest: [32]u8,
+    site_nav_digest: []const u8,
+    theme_digest: ?[32]u8,
+    input_material: []const u8,
+) [32]u8 {
+    return computePageFingerprintDigestsCounted(
+        target_name,
+        layout_path,
+        entity_id,
+        source_bytes,
+        include_deps,
+        layout_digest,
+        site_nav_digest,
+        theme_digest,
+        input_material,
+        null,
+    );
+}
+
+/// `computePageFingerprintDigests`, and when `hashed_bytes` is non-null it
+/// also reports the exact byte count fed across the shared content digest and
+/// outer page fingerprint hashers so callers can account `hash_bytes`
+/// truthfully. Kept in lockstep with the hashers so the counter can never drift
+/// from the digest inputs.
+pub fn computePageFingerprintDigestsCounted(
+    target_name: []const u8,
+    layout_path: []const u8,
+    entity_id: []const u8,
+    source_bytes: []const u8,
+    include_deps: []const []const u8,
+    layout_digest: [32]u8,
+    site_nav_digest: []const u8,
+    theme_digest: ?[32]u8,
+    input_material: []const u8,
+    hashed_bytes: ?*u64,
+) [32]u8 {
+    var content_hashed: u64 = 0;
+    const content_digest = computePageContentDigestCounted(
+        entity_id,
+        source_bytes,
+        include_deps,
+        "",
+        input_material,
+        &content_hashed,
+    );
+    var fp_hashed: u64 = 0;
+    const digest = computePageFingerprintFromDigestsCounted(
+        target_name,
+        layout_path,
+        content_digest,
+        .{},
+        layout_digest,
+        site_nav_digest,
+        theme_digest,
+        &fp_hashed,
+    );
+    if (hashed_bytes) |hb| hb.* = content_hashed + fp_hashed;
+    return digest;
+}
+
 /// `computePageFingerprintThemeInput`, and when `hashed_bytes` is non-null it
-/// also reports the exact byte count fed to the hasher — every framed field's
-/// 8-byte length prefix and the Textile input-adapter marker included — so
-/// callers can account `hash_bytes` truthfully. Kept in lockstep with the
-/// hasher so the counter can never drift from the digest inputs.
+/// also reports the exact byte count fed to the hasher — including the
+/// constant-digest hashes of `layout_bytes` and `theme_material` plus every
+/// framed field in the page fingerprint — so callers can account `hash_bytes`
+/// truthfully.
 pub fn computePageFingerprintThemeInputCounted(
     target_name: []const u8,
     layout_path: []const u8,
@@ -141,71 +424,27 @@ pub fn computePageFingerprintThemeInputCounted(
     input_material: []const u8,
     hashed_bytes: ?*u64,
 ) [32]u8 {
-    var hasher = Sha256.init(.{});
-    var total: u64 = 0;
-
-    // 1. Format version (no length prefix)
-    hasher.update(CACHE_FORMAT_VERSION);
-    total += CACHE_FORMAT_VERSION.len;
-
-    // 1.5. Target configuration identity
-    updateLen(&hasher, target_name.len);
-    hasher.update(target_name);
-    total += target_name.len + 8;
-
-    updateLen(&hasher, layout_path.len);
-    hasher.update(layout_path);
-    total += layout_path.len + 8;
-
-    // 2. Normalized page identity (entity_id)
-    updateLen(&hasher, entity_id.len);
-    hasher.update(entity_id);
-    total += entity_id.len + 8;
-
-    // 3. Source bytes
-    updateLen(&hasher, source_bytes.len);
-    hasher.update(source_bytes);
-    total += source_bytes.len + 8;
-
-    // 4. Resolved includes in stable dependency order
-    for (include_deps) |inc_bytes| {
-        updateLen(&hasher, inc_bytes.len);
-        hasher.update(inc_bytes);
-        total += inc_bytes.len + 8;
-    }
-
-    // 5. Layout bytes
-    updateLen(&hasher, layout_bytes.len);
-    hasher.update(layout_bytes);
-    total += layout_bytes.len + 8;
-
-    // 6. Site nav digest — the fixed-size SHA-256 of the raw site nav
-    // material, computed once per build (#727). Only when non-empty so
-    // content-only layouts keep prior fingerprint inputs.
-    if (site_nav_digest.len > 0) {
-        updateLen(&hasher, site_nav_digest.len);
-        hasher.update(site_nav_digest);
-        total += site_nav_digest.len + 8;
-    }
-
-    // 7. Theme material (F9.1) — footer + referenced assets; empty keeps legacy digests.
-    if (theme_material.len > 0) {
-        updateLen(&hasher, theme_material.len);
-        hasher.update(theme_material);
-        total += theme_material.len + 8;
-    }
-
-    if (input_material.len > 0) {
-        hasher.update("boris-input-adapter\x00");
-        updateLen(&hasher, input_material.len);
-        hasher.update(input_material);
-        total += "boris-input-adapter\x00".len + input_material.len + 8;
-    }
-
-    if (hashed_bytes) |hb| hb.* = total;
-
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
+    var layout_hashed: u64 = 0;
+    const layout_digest = constantDigestCounted(LAYOUT_DIGEST_DOMAIN, layout_bytes, &layout_hashed);
+    var theme_hashed: u64 = 0;
+    const theme_digest: ?[32]u8 = if (theme_material.len > 0)
+        constantDigestCounted(THEME_DIGEST_DOMAIN, theme_material, &theme_hashed)
+    else
+        null;
+    var page_hashed: u64 = 0;
+    const digest = computePageFingerprintDigestsCounted(
+        target_name,
+        layout_path,
+        entity_id,
+        source_bytes,
+        include_deps,
+        layout_digest,
+        site_nav_digest,
+        theme_digest,
+        input_material,
+        &page_hashed,
+    );
+    if (hashed_bytes) |hb| hb.* = layout_hashed + theme_hashed + page_hashed;
     return digest;
 }
 
@@ -404,6 +643,100 @@ test "theme material changes page fingerprint when present" {
     const same_empty = computePageFingerprint("default", "layouts/main.html", "index", "src", &.{}, "layout", "");
     try std.testing.expectEqualSlices(u8, &base, &same_empty);
     try std.testing.expect(!std.mem.eql(u8, &base, &with_theme));
+}
+
+test "shared content digest tracks heading inputs and stays invariant across layout chrome" {
+    var content_bytes: u64 = 0;
+    const base = computePageContentDigestCounted(
+        "guides/target",
+        "source body",
+        &.{ "inc-a", "inc-b" },
+        "ref\x00ref.html\x00Alpha\x00",
+        "",
+        &content_bytes,
+    );
+    const expected_bytes: u64 =
+        (8 + "guides/target".len) +
+        (8 + "source body".len) +
+        (8 + (8 + "inc-a".len) + (8 + "inc-b".len)) +
+        (8 + "ref\x00ref.html\x00Alpha\x00".len) +
+        (8 + "".len);
+    try std.testing.expectEqual(expected_bytes, content_bytes);
+
+    // Every heading-producing input invalidates the shared digest.
+    try std.testing.expect(!std.mem.eql(u8, &base, &computePageContentDigest("guides/other", "source body", &.{ "inc-a", "inc-b" }, "ref\x00ref.html\x00Alpha\x00", "")));
+    try std.testing.expect(!std.mem.eql(u8, &base, &computePageContentDigest("guides/target", "edited body", &.{ "inc-a", "inc-b" }, "ref\x00ref.html\x00Alpha\x00", "")));
+    try std.testing.expect(!std.mem.eql(u8, &base, &computePageContentDigest("guides/target", "source body", &.{ "inc-a", "inc-c" }, "ref\x00ref.html\x00Alpha\x00", "")));
+    try std.testing.expect(!std.mem.eql(u8, &base, &computePageContentDigest("guides/target", "source body", &.{"inc-a"}, "ref\x00ref.html\x00Alpha\x00", "")));
+    try std.testing.expect(!std.mem.eql(u8, &base, &computePageContentDigest("guides/target", "source body", &.{ "inc-a", "inc-b" }, "ref\x00ref.html\x00Beta\x00", "")));
+    const textile_v1 = computePageContentDigest("guides/target", "source body", &.{ "inc-a", "inc-b" }, "ref\x00ref.html\x00Alpha\x00", "boris-textile-adapter-v1");
+    const cook_v1 = computePageContentDigest("guides/target", "source body", &.{ "inc-a", "inc-b" }, "ref\x00ref.html\x00Alpha\x00", "boris-cooklang-seam-v1");
+    const textile_v2 = computePageContentDigest("guides/target", "source body", &.{ "inc-a", "inc-b" }, "ref\x00ref.html\x00Alpha\x00", "boris-textile-adapter-v2");
+    try std.testing.expect(!std.mem.eql(u8, &base, &textile_v1));
+    try std.testing.expect(!std.mem.eql(u8, &base, &cook_v1));
+    try std.testing.expect(!std.mem.eql(u8, &textile_v1, &cook_v1));
+    try std.testing.expect(!std.mem.eql(u8, &textile_v1, &textile_v2));
+
+    // Layout, nav, theme, relations, profile, and head changes alter only the
+    // outer page fingerprint while reusing the identical content digest.
+    const layout_dig_1 = constantDigest(LAYOUT_DIGEST_DOMAIN, "<html>{{content}}</html>");
+    const layout_dig_2 = constantDigest(LAYOUT_DIGEST_DOMAIN, "<html><main>{{content}}</main></html>");
+    const theme_dig_1 = constantDigest(THEME_DIGEST_DOMAIN, "theme-1");
+    const theme_dig_2 = constantDigest(THEME_DIGEST_DOMAIN, "theme-2");
+    const fp_base = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{}, layout_dig_1, "nav-1", theme_dig_1, null);
+    const fp_layout = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{}, layout_dig_2, "nav-1", theme_dig_1, null);
+    const fp_nav = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{}, layout_dig_1, "nav-2", theme_dig_1, null);
+    const fp_theme = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{}, layout_dig_1, "nav-1", theme_dig_2, null);
+    const fp_rel = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .relation_material = "rel" }, layout_dig_1, "nav-1", theme_dig_1, null);
+    const fp_prof = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .output_profile = "xhtml" }, layout_dig_1, "nav-1", theme_dig_1, null);
+    const fp_head = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .head_material = "<link>" }, layout_dig_1, "nav-1", theme_dig_1, null);
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_layout));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_nav));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_theme));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_rel));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_prof));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_head));
+}
+
+test "layout, nav, and theme changes invalidate constant-digest fingerprints" {
+    const base = computePageFingerprintTheme("t", "l", "id", "s", &.{}, "layout bytes", "nav-digest", "theme bytes");
+    const other_layout = computePageFingerprintTheme("t", "l", "id", "s", &.{}, "layout bytes v2", "nav-digest", "theme bytes");
+    const other_nav = computePageFingerprintTheme("t", "l", "id", "s", &.{}, "layout bytes", "nav-digest-v2", "theme bytes");
+    const other_theme = computePageFingerprintTheme("t", "l", "id", "s", &.{}, "layout bytes", "nav-digest", "theme bytes v2");
+    try std.testing.expect(!std.mem.eql(u8, &base, &other_layout));
+    try std.testing.expect(!std.mem.eql(u8, &base, &other_nav));
+    try std.testing.expect(!std.mem.eql(u8, &base, &other_theme));
+}
+
+test "fingerprint composition mixes precomputed constant digests with domain separation" {
+    var layout_hashed: u64 = 0;
+    const layout_dig = constantDigestCounted(LAYOUT_DIGEST_DOMAIN, "layout bytes", &layout_hashed);
+    var theme_hashed: u64 = 0;
+    const theme_dig = constantDigestCounted(THEME_DIGEST_DOMAIN, "theme material", &theme_hashed);
+    try std.testing.expectEqual(@as(u64, LAYOUT_DIGEST_DOMAIN.len + 8 + "layout bytes".len), layout_hashed);
+    try std.testing.expectEqual(@as(u64, THEME_DIGEST_DOMAIN.len + 8 + "theme material".len), theme_hashed);
+
+    // Raw-bytes wrapper and precomputed-digest path must agree bit-for-bit.
+    var raw_hashed: u64 = 0;
+    const raw = computePageFingerprintThemeInputCounted("t", "l", "id", "s", &.{}, "layout bytes", "nav-digest", "theme material", "", &raw_hashed);
+    var page_hashed: u64 = 0;
+    const dig = computePageFingerprintDigestsCounted("t", "l", "id", "s", &.{}, layout_dig, "nav-digest", theme_dig, "", &page_hashed);
+    try std.testing.expectEqualSlices(u8, &raw, &dig);
+    try std.testing.expectEqual(layout_hashed + theme_hashed + page_hashed, raw_hashed);
+
+    // Identical raw bytes in different constant roles hash to distinct digests.
+    const shared = "shared constant payload";
+    const as_layout_dig = constantDigest(LAYOUT_DIGEST_DOMAIN, shared);
+    const as_theme_dig = constantDigest(THEME_DIGEST_DOMAIN, shared);
+    try std.testing.expect(!std.mem.eql(u8, &as_layout_dig, &as_theme_dig));
+
+    // Presence vs absence of optional nav and theme digests remains distinct.
+    const only_nav = computePageFingerprintDigests("t", "l", "id", "s", &.{}, layout_dig, &as_theme_dig, null, "");
+    const only_theme = computePageFingerprintDigests("t", "l", "id", "s", &.{}, layout_dig, "", as_theme_dig, "");
+    const neither = computePageFingerprintDigests("t", "l", "id", "s", &.{}, layout_dig, "", null, "");
+    try std.testing.expect(!std.mem.eql(u8, &only_nav, &only_theme));
+    try std.testing.expect(!std.mem.eql(u8, &only_nav, &neither));
+    try std.testing.expect(!std.mem.eql(u8, &only_theme, &neither));
 }
 
 test "Affected pages query scenarios" {

@@ -238,9 +238,8 @@ pub fn freezeSiteFromPageDb(
     if (include_nav_material) {
         const material = try html_nav.siteNavMaterial(gpa, g.nodes);
         defer gpa.free(material);
-        const digest = try gpa.alloc(u8, cache.hashBytes(material).len);
-        @memcpy(digest, &cache.hashBytes(material));
-        site_nav_digest = digest;
+        const hashed = cache.hashBytes(material);
+        site_nav_digest = try gpa.dupe(u8, &hashed);
     }
     if (recorder) |t| t.stop(.graph_validate);
 
@@ -534,7 +533,9 @@ pub fn compileHtmlToSink(
     defer retain_arena.deinit();
     var db = PageDb.init(gpa, retain_arena.allocator());
     defer db.deinit();
-    try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics);
+    var retained_sources = RetainedSources.init(gpa);
+    defer retained_sources.deinit();
+    try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics, &retained_sources);
 
     var site = try freezeSiteFromPageDb(
         gpa,
@@ -564,7 +565,10 @@ pub fn compileHtmlToSink(
             &doc_arena,
             options,
             page_index,
-            .{ .site = &site },
+            .{
+                .site = &site,
+                .source_bytes = retained_sources.items.items[page_index],
+            },
         );
         const html = try assemble.renderPageAlloc(gpa, layout, slots);
         defer gpa.free(html);
@@ -657,6 +661,31 @@ fn adapterIdentity(input_format: identity.InputFormat) []const u8 {
     };
 }
 
+/// GPA-owned page source buffers retained from `promoteScannedPages` for the
+/// duration of a single compile run.
+///
+/// Positional invariant: `items.items` is aligned 1:1 with `PageDb.items()`
+/// (`items.items[i]` holds the immutable raw source bytes for `db.items()[i]`).
+/// Each entry is appended immediately after `db.promote(...)`, and `PageDb`
+/// preserves scan order throughout the run (`FrozenSite.nodes` is sorted
+/// separately by entity id). Callers passing `items.items` to
+/// `SharedCompileState.init` or `pipeline.populateDependencyIndexWithOptions`
+/// must index by `PageDb` position, never by frozen graph index.
+const RetainedSources = struct {
+    gpa: std.mem.Allocator,
+    items: std.ArrayList([]const u8) = .empty,
+
+    fn init(gpa: std.mem.Allocator) RetainedSources {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *RetainedSources) void {
+        for (self.items.items) |buf| self.gpa.free(buf);
+        self.items.deinit(self.gpa);
+        self.* = undefined;
+    }
+};
+
 /// Discover pages and promote durable frontmatter into `db` (PageDb retain).
 ///
 /// Transient source buffers are GPA-owned and freed after each promote — no
@@ -681,6 +710,19 @@ pub fn loadAndPromoteFormat(
     /// appended here in addition to stderr so `--report` never degrades to a
     /// bare `EIO: ParseFailed` fallback (#829).
     diagnostics: ?*diag.Collector,
+) !void {
+    return loadAndPromoteFormatWithSources(io, gpa, db, content_root, input_format, recorder, diagnostics, null);
+}
+
+fn loadAndPromoteFormatWithSources(
+    io: Io,
+    gpa: std.mem.Allocator,
+    db: *PageDb,
+    content_root: []const u8,
+    input_format: identity.InputFormat,
+    recorder: ?*timings.Recorder,
+    diagnostics: ?*diag.Collector,
+    retained_sources: ?*RetainedSources,
 ) !void {
     var scan_list = page_mod.PageList.init(gpa, db.retain);
     defer scan_list.deinit();
@@ -744,7 +786,7 @@ pub fn loadAndPromoteFormat(
 
     if (recorder) |t| t.stop(.scan);
 
-    return promoteScannedPages(io, gpa, db, content_root, input_format, recorder, &scan_list, null, diagnostics);
+    return promoteScannedPages(io, gpa, db, content_root, input_format, recorder, &scan_list, null, diagnostics, retained_sources);
 }
 
 fn loadAndPromoteFromProvider(
@@ -755,13 +797,14 @@ fn loadAndPromoteFromProvider(
     input_format: identity.InputFormat,
     recorder: ?*timings.Recorder,
     diagnostics: ?*diag.Collector,
+    retained_sources: ?*RetainedSources,
 ) !void {
     var scan_list = page_mod.PageList.init(gpa, db.retain);
     defer scan_list.deinit();
     if (recorder) |t| t.start(.scan);
     try sources.scan(&scan_list);
     if (recorder) |t| t.stop(.scan);
-    return promoteScannedPages(io, gpa, db, "", input_format, recorder, &scan_list, sources, diagnostics);
+    return promoteScannedPages(io, gpa, db, "", input_format, recorder, &scan_list, sources, diagnostics, retained_sources);
 }
 
 fn promoteScannedPages(
@@ -774,6 +817,7 @@ fn promoteScannedPages(
     scan_list: *page_mod.PageList,
     sources: ?source_provider.Provider,
     diagnostics: ?*diag.Collector,
+    retained_sources: ?*RetainedSources,
 ) !void {
     const cwd = Io.Dir.cwd();
     var opened_dir: ?Io.Dir = null;
@@ -790,8 +834,9 @@ fn promoteScannedPages(
             try s.readPage(disc.source_path, gpa)
         else
             try source_io.readPageAlloc(io, content_dir, disc.source_path, gpa);
-        defer gpa.free(source);
         if (recorder) |t| t.bump(.page_reads, 1);
+        var keep_source = false;
+        defer if (!keep_source) gpa.free(source);
 
         const parsed = parser.parse(source);
         if (parsed.diagnostic) |pd| {
@@ -848,6 +893,10 @@ fn promoteScannedPages(
 
         const final_id: []const u8 = if (parsed.doc.meta.id) |override| override else disc.entity_id;
         try db.promote(disc, final_id, parsed.doc.meta.id != null, parsed.doc.meta, parsed.doc.body_offset, .{});
+        if (retained_sources) |rs| {
+            try rs.items.append(rs.gpa, source);
+            keep_source = true;
+        }
     }
     if (recorder) |t| t.stop(.parse);
 }
@@ -876,6 +925,10 @@ pub const RenderOptions = struct {
     /// Build-scoped include expansion memo (#760); shared across pages and
     /// safe for concurrent workers. Null keeps per-call expansion caching.
     include_cache: ?*include_mod.IncludeCache = null,
+    /// Optional preloaded immutable source bytes for this page. When provided,
+    /// `renderPageSlots` borrows these bytes directly instead of rereading the
+    /// page from disk or `options.sources`. Must outlive `doc_arena` usage.
+    source_bytes: ?[]const u8 = null,
 };
 
 fn reportHtml4Failure(
@@ -969,9 +1022,11 @@ fn buildSharedDoclinkNodeMap(gpa: std.mem.Allocator, site: ?*const FrozenSite) !
 /// this function returns (success or error). This function never resets the
 /// arena; it only allocates into it.
 ///
-/// PageDb metadata must already be durable (from `loadAndPromote`). This
-/// function re-reads source for the body only — parse views stay on the
-/// Whiteboard until return.
+/// PageDb metadata must already be durable (from `loadAndPromote`). When
+/// `render_opts.source_bytes` is provided, rendering reuses those immutable
+/// bytes directly; otherwise it falls back to reading source for the body
+/// only (and bumps `page_reads`). Parse views stay on the Whiteboard until
+/// return.
 ///
 /// `{{toc}}` is built from rendered body HTML (page-local; no graph required).
 fn renderPageSlots(
@@ -987,10 +1042,14 @@ fn renderPageSlots(
 ) !assemble.SlotValues {
     const arena = doc_arena.allocator();
 
-    const source = if (options.sources) |sources|
-        try sources.readPage(page.source_path, arena)
-    else
-        try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
+    const source: []const u8 = render_opts.source_bytes orelse blk: {
+        const loaded = if (options.sources) |sources|
+            try sources.readPage(page.source_path, arena)
+        else
+            try source_io.readPageAlloc(io, content_dir, page.source_path, arena);
+        if (options.timings) |t| t.bump(.page_reads, 1);
+        break :blk loaded;
+    };
     if (options.test_fail_render_at) |idx| {
         if (idx == page_index) return error.TestInjectedRenderFailure;
     }
@@ -1270,11 +1329,13 @@ pub fn compileHtmlSite(
     defer retain_arena.deinit();
     var db = PageDb.init(gpa, retain_arena.allocator());
     defer db.deinit();
+    var retained_sources = RetainedSources.init(gpa);
+    defer retained_sources.deinit();
 
     if (options.sources) |sources| {
-        try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics);
+        try loadAndPromoteFromProvider(io, gpa, &db, sources, options.input_format, options.timings, options.diagnostics, &retained_sources);
     } else {
-        try loadAndPromoteFormat(io, gpa, &db, options.content_root, options.input_format, options.timings, options.diagnostics);
+        try loadAndPromoteFormatWithSources(io, gpa, &db, options.content_root, options.input_format, options.timings, options.diagnostics, &retained_sources);
     }
     if (db.len() == 0) warnZeroPages(options.content_root);
 
@@ -1283,7 +1344,7 @@ pub fn compileHtmlSite(
     var site = try freezeSiteFromPageDb(gpa, &db, options.quiet, layout.has_nav or layout.has_breadcrumb or layout.has_title or layout.has_children or layout.has_parent or layout.has_relations or layout.has_backlinks or options.layout_rules.len != 0, options.timings, options.diagnostics);
     defer site.deinit();
 
-    return compilePagesWithSite(io, gpa, &db, layout, options, &site) catch |err| {
+    return compilePagesWithSiteSources(io, gpa, &db, layout, options, &site, retained_sources.items.items) catch |err| {
         // Usage-class failures no deeper phase diagnosed (static dir, sitemap /
         // feed collisions, site-url gates) get the same locus + remediation the
         // multi-target path emits; the CLI mapper only classifies the exit.
@@ -1300,8 +1361,11 @@ const SharedCompileState = struct {
     gpa: std.mem.Allocator,
     path_arena: std.heap.ArenaAllocator,
     dep_index: dependency.DependencyIndex,
-    /// Per-page source bytes (GPA-owned).
-    source_bytes: [][]u8,
+    /// Per-page immutable source bytes (parallel to PageDb). Owned by `gpa`
+    /// when `owns_source_bytes` is true, or borrowed from caller-retained
+    /// load/promote buffers when false.
+    source_bytes: []const []const u8,
+    owns_source_bytes: bool,
     /// Per-page transitive include contents in stable sorted path order. The
     /// byte buffers are **views** into `include_memo` (#760): each unique
     /// fragment is read once per build and shared across consumer pages.
@@ -1324,8 +1388,10 @@ const SharedCompileState = struct {
         var memo_it = self.include_memo.iterator();
         while (memo_it.next()) |entry| self.gpa.free(entry.value_ptr.*);
         self.include_memo.deinit(self.gpa);
-        for (self.source_bytes) |b| self.gpa.free(b);
-        self.gpa.free(self.source_bytes);
+        if (self.owns_source_bytes) {
+            for (self.source_bytes) |b| self.gpa.free(b);
+            self.gpa.free(self.source_bytes);
+        }
         self.dep_index.deinit();
         self.path_arena.deinit();
     }
@@ -1339,6 +1405,7 @@ const SharedCompileState = struct {
         input_format: identity.InputFormat,
         recorder: ?*timings.Recorder,
         sink: ?*diag.Collector,
+        preloaded_sources: ?[]const []const u8,
     ) !SharedCompileState {
         const cwd = Io.Dir.cwd();
         _ = cwd;
@@ -1352,19 +1419,27 @@ const SharedCompileState = struct {
         var dep_index = dependency.DependencyIndex.init(gpa);
         errdefer dep_index.deinit();
 
-        const source_bytes = try gpa.alloc([]u8, db.len());
+        var owned_source_bytes: ?[][]const u8 = null;
         var sources_filled: usize = 0;
-        errdefer {
-            for (source_bytes[0..sources_filled]) |s| gpa.free(s);
-            gpa.free(source_bytes);
-        }
+        errdefer if (owned_source_bytes) |bufs| {
+            for (bufs[0..sources_filled]) |s| gpa.free(s);
+            gpa.free(bufs);
+        };
 
-        for (db.items(), 0..) |p, i| {
-            const src = try source_io.readPageAlloc(io, content_dir, p.source_path, gpa);
-            source_bytes[i] = src;
-            sources_filled = i + 1;
-            if (recorder) |t| t.bump(.page_reads, 1);
-        }
+        const source_bytes: []const []const u8 = if (preloaded_sources) |preloaded| blk: {
+            std.debug.assert(preloaded.len == db.len());
+            break :blk preloaded;
+        } else blk: {
+            const bufs = try gpa.alloc([]const u8, db.len());
+            owned_source_bytes = bufs;
+            for (db.items(), 0..) |p, i| {
+                const src = try source_io.readPageAlloc(io, content_dir, p.source_path, gpa);
+                bufs[i] = src;
+                sources_filled = i + 1;
+                if (recorder) |t| t.bump(.page_reads, 1);
+            }
+            break :blk bufs;
+        };
 
         // F8.3: use the IR 0.2 resolver for direct parent/include/reference
         // edges. Forward include walks below derive transitive fingerprint input;
@@ -1383,7 +1458,13 @@ const SharedCompileState = struct {
             };
         }
         if (recorder) |t| t.start(.dependency_resolve);
-        try pipeline.populateDependencyIndexFormat(io, gpa, inc_alloc, content_root, dep_nodes, quiet, input_format, &dep_index, sink);
+        try pipeline.populateDependencyIndexWithOptions(io, gpa, inc_alloc, content_root, dep_nodes, &dep_index, .{
+            .quiet = quiet,
+            .input_format = input_format,
+            .preloaded_sources = source_bytes,
+            .recorder = recorder,
+            .sink = sink,
+        });
         if (recorder) |t| t.stop(.dependency_resolve);
 
         const include_bytes = try gpa.alloc([][]u8, db.len());
@@ -1456,6 +1537,7 @@ const SharedCompileState = struct {
             .path_arena = path_arena,
             .dep_index = dep_index,
             .source_bytes = source_bytes,
+            .owns_source_bytes = owned_source_bytes != null,
             .include_bytes = include_bytes,
             .include_paths = include_paths,
             .include_memo = include_memo,
@@ -1679,8 +1761,10 @@ pub fn compileHtmlSiteMulti(
     defer retain_arena.deinit();
     var db = PageDb.init(gpa, retain_arena.allocator());
     defer db.deinit();
+    var retained_sources = RetainedSources.init(gpa);
+    defer retained_sources.deinit();
 
-    try loadAndPromoteFormat(io, gpa, &db, base_options.content_root, base_options.input_format, base_options.timings, base_options.diagnostics);
+    try loadAndPromoteFormatWithSources(io, gpa, &db, base_options.content_root, base_options.input_format, base_options.timings, base_options.diagnostics, &retained_sources);
     if (db.len() == 0) warnZeroPages(base_options.content_root);
 
     // Shared graph freeze once for all targets (Feature 6). Always compute nav
@@ -1689,7 +1773,7 @@ pub fn compileHtmlSiteMulti(
     defer site.deinit();
 
     // Shared content/include fingerprint inputs once for all targets.
-    var shared = try SharedCompileState.init(io, gpa, &db, base_options.content_root, base_options.quiet, base_options.input_format, base_options.timings, base_options.diagnostics);
+    var shared = try SharedCompileState.init(io, gpa, &db, base_options.content_root, base_options.quiet, base_options.input_format, base_options.timings, base_options.diagnostics, retained_sources.items.items);
     defer shared.deinit();
 
     try preflightValidateLayouts(gpa, plans, &db, base_options);
@@ -1929,6 +2013,9 @@ const ParallelContext = struct {
     /// Per-page selected layout (parallel to PageDb).
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
+    /// Immutable preloaded source bytes (parallel to PageDb). Workers read
+    /// exclusively from these slices and never perform fallback disk reads.
+    source_bytes: []const []const u8,
     options: CompileOptions,
     is_dirty: []const bool,
     site: ?*const FrozenSite,
@@ -1997,6 +2084,7 @@ fn parallelWorker(ctx: *ParallelContext) void {
                     .theme = ctx.theme,
                     .page_assets = page_assets,
                     .include_cache = ctx.include_cache,
+                    .source_bytes = ctx.source_bytes[page_index],
                 },
             ) catch |err| {
                 ctx.mutex.lockUncancelable(ctx.io);
@@ -2052,9 +2140,21 @@ pub fn compilePagesWithSite(
     options: CompileOptions,
     site: *const FrozenSite,
 ) !CompileStats {
+    return compilePagesWithSiteSources(io, gpa, db, layout, options, site, null);
+}
+
+fn compilePagesWithSiteSources(
+    io: Io,
+    gpa: std.mem.Allocator,
+    db: *PageDb,
+    layout: assemble.Layout,
+    options: CompileOptions,
+    site: *const FrozenSite,
+    preloaded_sources: ?[]const []const u8,
+) !CompileStats {
     const layout_bytes = try readFileAlloc(io, Io.Dir.cwd(), options.layout_path, gpa);
     defer gpa.free(layout_bytes);
-    return compilePagesInner(io, gpa, db, layout, options, null, layout_bytes, site);
+    return compilePagesInner(io, gpa, db, layout, options, null, layout_bytes, site, preloaded_sources);
 }
 
 /// Like `compilePages` but reuses shared content/include fingerprint inputs
@@ -2071,7 +2171,7 @@ pub fn compilePagesWithShared(
     // Rules may select graph chrome even when the fallback layout has none.
     var site = try freezeSiteFromPageDb(gpa, db, options.quiet, layout.has_nav or layout.has_breadcrumb or layout.has_title or layout.has_children or layout.has_parent or layout.has_relations or layout.has_backlinks or options.layout_rules.len != 0, options.timings, options.diagnostics);
     defer site.deinit();
-    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, &site);
+    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, &site, null);
 }
 
 /// Compile one target while borrowing shared fingerprint inputs, layout bytes,
@@ -2087,7 +2187,7 @@ pub fn compilePagesWithSharedAndSite(
     layout_bytes: []const u8,
     site: *const FrozenSite,
 ) !CompileStats {
-    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, site);
+    return compilePagesInner(io, gpa, db, layout, options, shared, layout_bytes, site, null);
 }
 
 fn fingerprintHex(fp_bytes: [32]u8, gpa: std.mem.Allocator) ![]u8 {
@@ -2100,23 +2200,6 @@ const ParsedHeadingHarvest = compile_heading.ParsedHeadingHarvest;
 const HeadingHarvestWriteEntry = compile_heading.HeadingHarvestWriteEntry;
 const HeadingHarvestSnapshot = compile_heading.HeadingHarvestSnapshot;
 
-fn collectFragmentTargetSet(
-    gpa: std.mem.Allocator,
-    db: *const PageDb,
-    shared: *const SharedCompileState,
-) !std.StringHashMapUnmanaged(void) {
-    return compile_heading.collectFragmentTargetSet(gpa, db.items(), shared.source_bytes, shared.include_bytes, shared.include_paths);
-}
-
-fn headingHarvestKey(
-    entity_id: []const u8,
-    source_bytes: []const u8,
-    include_bytes: []const []const u8,
-    input_material: []const u8,
-) [32]u8 {
-    return compile_heading.headingHarvestKey(entity_id, source_bytes, include_bytes, input_material);
-}
-
 fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entries: []const HeadingHarvestWriteEntry) !void {
     return compile_heading.writeHeadingHarvestCache(allocator, writer, entries);
 }
@@ -2126,9 +2209,9 @@ fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entri
 /// Wiki fragments are emitted but not validated here (index bootstrapping).
 /// When no fragment links exist, returns an empty index (no render work).
 ///
-/// When `prior_harvest` is non-null (incremental) and a page's harvest key
-/// matches a prior entry, Oliver is skipped for that page (#58). Callers may
-/// write the returned harvest snapshot under `.boris-cache/heading-harvest.json`.
+/// When `content_digests` is non-null (incremental), each page's already-computed
+/// shared content digest doubles as its harvest key (#1216), and matching entries
+/// in `prior_harvest` skip Oliver rendering (#58).
 fn buildSiteHeadingIndex(
     io: Io,
     gpa: std.mem.Allocator,
@@ -2138,11 +2221,29 @@ fn buildSiteHeadingIndex(
     shared: *const SharedCompileState,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
+    content_digests: ?[]const [32]u8,
+    page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
     include_cache: ?*include_mod.IncludeCache,
 ) !struct { wikilink.HeadingIndex, HeadingHarvestSnapshot } {
-    return compile_heading.buildSiteHeadingIndex(io, gpa, content_dir, db.items(), site.nodes, shared.source_bytes, shared.include_bytes, shared.include_paths, input_format, prior_harvest, recorder, sink, include_cache);
+    return compile_heading.buildSiteHeadingIndex(
+        io,
+        gpa,
+        content_dir,
+        db.items(),
+        site.nodes,
+        shared.source_bytes,
+        shared.include_bytes,
+        shared.include_paths,
+        input_format,
+        prior_harvest,
+        content_digests,
+        page_fragment_hits,
+        recorder,
+        sink,
+        include_cache,
+    );
 }
 
 fn expandDirtySet(
@@ -2168,8 +2269,9 @@ fn readPriorSitemapOwnership(
     io: Io,
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
+    output_reads_counter: ?*u64,
 ) !PriorSitemapOwnership {
-    return compile_cache.readPriorSitemapOwnership(io, gpa, dist_dir);
+    return compile_cache.readPriorSitemapOwnershipCounted(io, gpa, dist_dir, output_reads_counter);
 }
 
 fn stageSitemapOwnership(
@@ -2489,6 +2591,8 @@ fn validatePrepublicationTarget(
         shared,
         options.input_format,
         null,
+        null,
+        null,
         options.timings,
         options.diagnostics,
         include_cache,
@@ -2570,6 +2674,7 @@ fn validatePrepublicationTarget(
                 .verification = if (options.standard_site_verification) |ctx| ctx.surfaces else null,
                 .nostr_head = options.nostr_head,
                 .include_cache = include_cache,
+                .source_bytes = shared.source_bytes[page_index],
             },
         );
 
@@ -2592,7 +2697,6 @@ fn validatePrepublicationTarget(
         );
         if (options.timings) |t| t.stop(.link_audit);
 
-        if (options.timings) |t| t.bump(.page_reads, 1);
         stats.pages_attempted += 1;
         const cap = doc_arena.queryCapacity();
         if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
@@ -3241,10 +3345,12 @@ fn loadIncrementalCacheState(
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
     incremental: bool,
+    output_reads_counter: ?*u64,
 ) IncrementalCacheState {
     var state: IncrementalCacheState = .{};
     if (!incremental) return state;
     if (readFileAlloc(io, dist_dir, ".boris-cache/manifest.json", gpa)) |bytes| {
+        if (output_reads_counter) |c| c.* += 1;
         state.manifest_bytes = bytes;
         if (std.json.parseFromSlice(ParsedCacheManifest, gpa, bytes, .{ .ignore_unknown_fields = true })) |pm| {
             // Reject pre-P3.3 or foreign manifests so fingerprints cannot be misread.
@@ -3256,6 +3362,7 @@ fn loadIncrementalCacheState(
         } else |_| {}
     } else |_| {}
     if (readFileAlloc(io, dist_dir, ".boris-cache/heading-harvest.json", gpa)) |bytes| {
+        if (output_reads_counter) |c| c.* += 1;
         state.heading_harvest_bytes = bytes;
         if (std.json.parseFromSlice(ParsedHeadingHarvest, gpa, bytes, .{ .ignore_unknown_fields = true })) |ph| {
             if (std.mem.eql(u8, ph.value.format, HEADING_HARVEST_FORMAT)) {
@@ -3281,7 +3388,17 @@ fn publishEvidenceReports(
     // `--refresh-evidence` always derives; any mismatch falls back to the
     // full chain, so reuse is an optimization and never an authority.
     if (!options.refresh_evidence and
-        publication_evidence_state.reuseValid(io, dist_dir, gpa, options.target_name, pipeline.compiler_id))
+        publication_evidence_state.reuseValidCounted(
+            io,
+            dist_dir,
+            gpa,
+            options.target_name,
+            pipeline.compiler_id,
+            if (options.timings) |t| .{
+                .output_reads = t.counterPtr(.output_reads),
+                .output_hashes = t.counterPtr(.output_hashes),
+            } else .{},
+        ))
     {
         if (options.timings) |t| {
             t.start(.checks);
@@ -3306,6 +3423,8 @@ fn publishEvidenceReports(
         .test_fail_execution = options.test_fail_publication_checks,
         .test_fail_write = options.test_fail_publication_checks_write,
         .outcomes_out = &check_outcomes,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         // Prose suppression is active under --watch-json and in unit-test
         // binaries (#768): the same failure still fails the compile and
@@ -3343,6 +3462,8 @@ fn publishEvidenceReports(
     publication_claims.writeAfterChecks(io, gpa, dist_dir, options.target_name, .{
         .test_fail_execution = options.test_fail_publication_claims,
         .test_fail_write = options.test_fail_publication_claims_write,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         if (options.publication_claims_failure_writer) |writer| {
             writePublicationClaimsFailure(writer, options.target_name, err) catch {};
@@ -3364,6 +3485,8 @@ fn publishEvidenceReports(
     publication_touches.writeAfterClaims(io, gpa, dist_dir, options.target_name, .{
         .test_fail_execution = options.test_fail_publication_touches,
         .test_fail_write = options.test_fail_publication_touches_write,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         if (options.publication_touches_failure_writer) |writer| {
             writePublicationTouchesFailure(writer, options.target_name, err) catch {};
@@ -3394,6 +3517,8 @@ fn publishEvidenceReports(
         .test_fail_install_json = options.test_fail_proof_pack_install_json,
         .test_fail_restore_html = options.test_fail_proof_pack_restore_html,
         .test_fail_restore_json = options.test_fail_proof_pack_restore_json,
+        .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
     }) catch |err| {
         if (options.publication_proof_pack_failure_writer) |writer| {
             writePublicationProofPackFailure(writer, options.target_name, err) catch {};
@@ -3410,26 +3535,58 @@ fn publishEvidenceReports(
     // chain above. Incremental-only, mirroring the .boris-cache write rule;
     // best-effort — no state simply means the next build re-derives.
     if (options.incremental) {
-        publication_evidence_state.record(io, dist_dir, gpa, options.target_name, pipeline.compiler_id);
+        publication_evidence_state.recordCounted(
+            io,
+            dist_dir,
+            gpa,
+            options.target_name,
+            pipeline.compiler_id,
+            if (options.timings) |t| .{
+                .output_reads = t.counterPtr(.output_reads),
+                .output_hashes = t.counterPtr(.output_hashes),
+            } else .{},
+        );
     }
 }
 
 const FingerprintPlan = struct {
     fingerprints: [][]const u8,
+    content_digests: [][32]u8,
     is_dirty: []bool,
+    /// Fragment-bearing wiki hits captured during the fingerprint scan,
+    /// consumed by heading harvest and deferred fragment validation (#1216).
+    /// Views into shared source/include bytes — live for the build.
+    page_fragment_hits: []std.ArrayList(wikilink.IdLoc),
+    /// Per-page body byte offset and frontmatter line shift captured once
+    /// during fingerprinting so deferred validation does not re-parse sources.
+    page_body_offsets: []usize,
+    page_line_bases: []u32,
 
     fn deinit(self: *FingerprintPlan, gpa: std.mem.Allocator) void {
         for (self.fingerprints) |fp| {
             if (fp.len > 0) gpa.free(fp);
         }
         gpa.free(self.fingerprints);
+        gpa.free(self.content_digests);
         gpa.free(self.is_dirty);
+        for (self.page_fragment_hits) |*list| list.deinit(gpa);
+        gpa.free(self.page_fragment_hits);
+        gpa.free(self.page_body_offsets);
+        gpa.free(self.page_line_bases);
     }
 };
 
 const PageFingerprint = struct {
     hex: []u8,
+    content_digest: [32]u8,
+    body_offset: usize,
+    line_base: u32,
     hashed: u64,
+};
+
+const LayoutConstantDigests = struct {
+    layout: [32]u8,
+    theme: ?[32]u8,
 };
 
 fn fingerprintPage(
@@ -3440,12 +3597,11 @@ fn fingerprintPage(
     shared: *const SharedCompileState,
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
-    page_layout_bytes: []const []const u8,
-    page_theme_material: []const []const u8,
+    layout_digest: [32]u8,
+    theme_digest: ?[32]u8,
     site: *const FrozenSite,
-    heading_index: *wikilink.HeadingIndex,
-    content_assets: *const content_asset.SiteAssetInventory,
     ref_node_map: *const wikilink.NodeMap,
+    fragment_hits: *std.ArrayList(wikilink.IdLoc),
 ) !PageFingerprint {
     // Convert owned []u8 include lists to []const u8 views for the hasher.
     const inc_owned = shared.include_bytes[page_idx];
@@ -3474,29 +3630,46 @@ fn fingerprintPage(
     defer if (relation_material.len > 0) gpa.free(relation_material);
     // Wiki reference material from page body + transitive include fragment bodies
     // so title/path renames dirty parents that only wiki-link via includes.
-    const body_for_wiki = include_mod.bodyOfSource(shared.source_bytes[page_idx]);
+    // Parse once here so both body slice and frontmatter line shift are reused
+    // by deferred validation without reparsing the full source buffer.
+    const page_source = shared.source_bytes[page_idx];
+    const parsed_src = parser.parse(page_source);
+    const body_offset: usize = if (parsed_src.diagnostic == null) parsed_src.doc.body_offset else 0;
+    const body_for_wiki: []const u8 = if (parsed_src.diagnostic == null) parsed_src.doc.body else page_source;
     // Scanners measure offsets in the body; the diagnostics contract
     // specifies the full-source line. Shift by the frontmatter.
-    const fail_line_base = include_mod.lineBaseOfSource(shared.source_bytes[page_idx]);
+    const fail_line_base = include_mod.frontmatterLineBase(page_source, body_offset);
     const inc_paths = shared.include_paths[page_idx];
     var wiki_bodies = try gpa.alloc([]const u8, 1 + inc_owned.len);
     defer gpa.free(wiki_bodies);
     var wiki_paths = try gpa.alloc([]const u8, 1 + inc_owned.len);
     defer gpa.free(wiki_paths);
+    var wiki_line_bases = try gpa.alloc(u32, 1 + inc_owned.len);
+    defer gpa.free(wiki_line_bases);
     wiki_bodies[0] = body_for_wiki;
     wiki_paths[0] = page.source_path;
+    wiki_line_bases[0] = fail_line_base;
     for (inc_owned, 0..) |inc_file, j| {
-        wiki_bodies[1 + j] = include_mod.bodyOfSource(inc_file);
+        const inc = include_mod.bodyAndLineBase(inc_file);
+        wiki_bodies[1 + j] = inc.body;
         wiki_paths[1 + j] = inc_paths[j];
+        wiki_line_bases[1 + j] = inc.line_base;
     }
-    var wiki_fail: wikilink.FailInfo = .{ .line_base = fail_line_base };
+    var wiki_fail: wikilink.FailInfo = .{};
     const ref_material = wikilink.referenceMaterialMultiWithMap(
         gpa,
         wiki_bodies,
         wiki_paths,
         ref_node_map,
         &wiki_fail,
-        .{ .heading_index = heading_index, .validate_fragments = true },
+        .{
+            // Fragment validation is deferred until the heading index is built
+            // after fingerprinting (#1216); hits are captured in the same scan.
+            .heading_index = null,
+            .validate_fragments = false,
+            .fragment_hits = fragment_hits,
+            .body_line_bases = wiki_line_bases,
+        },
     ) catch |err| {
         if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
             wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
@@ -3506,70 +3679,48 @@ fn fingerprintPage(
     };
     defer gpa.free(ref_material);
 
-    // Validate content-local Markdown images every build (even when HTML is
-    // cached). Asset *bytes* are not fingerprint inputs: a byte-only change
-    // republishes the file without re-rendering HTML.
-    {
-        var asset_fail: content_asset.FailInfo = .{ .line_base = fail_line_base };
-        const rewritten = content_asset.rewriteImageLinks(
-            gpa,
-            body_for_wiki,
-            &content_assets.pages[page_idx],
-            page.output_path,
-            &asset_fail,
-            null,
-        ) catch |err| {
-            content_asset.printDiagnostic(gpa, err, page.source_path, asset_fail, options.diagnostics);
-            return error.AssetFailed;
-        };
-        if (rewritten.ptr != body_for_wiki.ptr) gpa.free(rewritten);
-    }
-
     const head_material = if (options.head) |cfg|
         try head_metadata.emit(gpa, cfg, &page, options.output_profile, options.feed)
     else
         try gpa.dupe(u8, "");
     defer gpa.free(head_material);
-    var inc_with_ref = try gpa.alloc([]const u8, inc_views.len +
-        (if (ref_material.len > 0) @as(usize, 1) else 0) +
-        (if (relation_material.len > 0) @as(usize, 1) else 0) +
-        (if (head_material.len > 0) @as(usize, 1) else 0) +
-        (if (options.output_profile == .html) @as(usize, 0) else 1));
-    defer gpa.free(inc_with_ref);
-    @memcpy(inc_with_ref[0..inc_views.len], inc_views);
-    var inc_with_ref_count = inc_views.len;
-    if (ref_material.len > 0) {
-        inc_with_ref[inc_with_ref_count] = ref_material;
-        inc_with_ref_count += 1;
-    }
-    if (relation_material.len > 0) {
-        inc_with_ref[inc_with_ref_count] = relation_material;
-        inc_with_ref_count += 1;
-    }
-    if (options.output_profile != .html) {
-        inc_with_ref[inc_with_ref_count] = options.output_profile.jsonName();
-        inc_with_ref_count += 1;
-    }
-    if (head_material.len > 0) {
-        inc_with_ref[inc_with_ref_count] = head_material;
-    }
 
-    // Fingerprint uses the effective selected layout identity and bytes.
-    var fp_hashed: u64 = 0;
-    const fp_bytes = cache.computePageFingerprintThemeInputCounted(
-        options.target_name,
-        page_sel_paths[page_idx],
+    // Hash heading-/body-producing inputs once into the shared content digest
+    // (reused by heading harvest), then fold that fixed 32-byte digest with
+    // target, per-page non-body materials, and once-per-build constant
+    // layout/theme/nav digests into the outer page fingerprint (#1215, #1216).
+    var content_hashed: u64 = 0;
+    const content_digest = cache.computePageContentDigestCounted(
         page.entity_id,
         shared.source_bytes[page_idx],
-        inc_with_ref,
-        page_layout_bytes[page_idx],
-        nav_material,
-        page_theme_material[page_idx],
+        inc_views,
+        ref_material,
         adapterIdentity(options.input_format),
+        &content_hashed,
+    );
+    var fp_hashed: u64 = 0;
+    const fp_bytes = cache.computePageFingerprintFromDigestsCounted(
+        options.target_name,
+        page_sel_paths[page_idx],
+        content_digest,
+        .{
+            .relation_material = relation_material,
+            .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
+            .head_material = head_material,
+        },
+        layout_digest,
+        nav_material,
+        theme_digest,
         &fp_hashed,
     );
     const hex = try fingerprintHex(fp_bytes, gpa);
-    return .{ .hex = hex, .hashed = fp_hashed };
+    return .{
+        .hex = hex,
+        .content_digest = content_digest,
+        .body_offset = body_offset,
+        .line_base = fail_line_base,
+        .hashed = content_hashed + fp_hashed,
+    };
 }
 
 fn pageOutputIsFresh(
@@ -3580,49 +3731,65 @@ fn pageOutputIsFresh(
     options: CompileOptions,
     fingerprint: []const u8,
     selected_layout: []const u8,
-    parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
+    freshness_index: ?*const compile_cache.FreshnessIndex,
 ) bool {
-    var output_size: u64 = 0;
-    var output_exists = false;
-    if (dist_dir.openFile(io, page.output_path, .{})) |file| {
-        if (file.stat(io)) |st| {
-            if (st.size > 0) {
-                output_exists = true;
-                output_size = st.size;
-            }
-        } else |_| {}
-        file.close(io);
-    } else |_| {}
+    if (!options.incremental) return false;
+    const index = freshness_index orelse return false;
 
-    var skip_render = false;
-    if (options.incremental) {
-        if (parsed_manifest) |pm| {
-            for (pm.value.entries) |entry| {
-                if (std.mem.eql(u8, entry.entity_id, page.entity_id) and
-                    std.mem.eql(u8, entry.output_path, page.output_path) and
-                    std.mem.eql(u8, entry.fingerprint, fingerprint) and
-                    (entry.selected_layout.len == 0 or std.mem.eql(u8, entry.selected_layout, selected_layout)))
-                {
-                    // Content-addressed output freshness: require a non-empty
-                    // digest that matches on-disk HTML. Size is a cheap
-                    // prefilter only (same-size corruption still fails digest).
-                    if (output_exists and entry.output_digest.len > 0 and
-                        (entry.output_size == 0 or entry.output_size == output_size))
-                    {
-                        if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
-                            defer gpa.free(out_bytes);
-                            const dig_hex = cache.hexDigest(cache.hashBytes(out_bytes));
-                            if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
-                                skip_render = true;
-                                break;
-                            }
-                        } else |_| {}
+    var it = index.matchChain(fingerprint, page.entity_id, page.output_path);
+    if (it.current == null) return false;
+
+    var stat_checked = false;
+    var output_exists = false;
+    var output_size: u64 = 0;
+
+    var digest_checked = false;
+    var output_digest: ?[64]u8 = null;
+
+    while (it.nextEntry()) |entry| {
+        if (entry.selected_layout.len != 0 and !std.mem.eql(u8, entry.selected_layout, selected_layout)) {
+            continue;
+        }
+        if (entry.output_digest.len == 0) continue;
+
+        if (!stat_checked) {
+            stat_checked = true;
+            if (dist_dir.openFile(io, page.output_path, .{})) |file| {
+                if (file.stat(io)) |st| {
+                    if (st.size > 0) {
+                        output_exists = true;
+                        output_size = st.size;
                     }
-                }
+                } else |_| {}
+                file.close(io);
+            } else |_| {}
+            if (!output_exists) return false;
+        }
+
+        // Content-addressed output freshness: require a non-empty
+        // digest that matches on-disk HTML. Size is a cheap
+        // prefilter only (same-size corruption still fails digest).
+        if (entry.output_size != 0 and entry.output_size != output_size) continue;
+
+        if (!digest_checked) {
+            digest_checked = true;
+            if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |out_bytes| {
+                defer gpa.free(out_bytes);
+                if (options.timings) |t| t.bump(.output_reads, 1);
+                output_digest = cache.hexDigest(cache.hashBytes(out_bytes));
+                if (options.timings) |t| t.bump(.output_hashes, 1);
+            } else |_| {}
+        }
+
+        if (output_digest) |dig_hex| {
+            if (std.mem.eql(u8, entry.output_digest, &dig_hex)) {
+                return true;
             }
+        } else {
+            return false;
         }
     }
-    return skip_render;
+    return false;
 }
 
 fn computeFingerprintsAndDirty(
@@ -3636,8 +3803,6 @@ fn computeFingerprintsAndDirty(
     page_layout_bytes: []const []const u8,
     page_theme_material: []const []const u8,
     site: *const FrozenSite,
-    heading_index: *wikilink.HeadingIndex,
-    content_assets: *const content_asset.SiteAssetInventory,
     dist_dir: Io.Dir,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
 ) !FingerprintPlan {
@@ -3650,9 +3815,25 @@ fn computeFingerprintsAndDirty(
         gpa.free(fingerprints);
     }
 
+    const content_digests = try gpa.alloc([32]u8, db.len());
+    errdefer gpa.free(content_digests);
+
     const is_dirty = try gpa.alloc(bool, db.len());
     @memset(is_dirty, false);
     errdefer gpa.free(is_dirty);
+
+    const page_fragment_hits = try gpa.alloc(std.ArrayList(wikilink.IdLoc), db.len());
+    for (page_fragment_hits) |*list| list.* = .empty;
+    errdefer {
+        for (page_fragment_hits) |*list| list.deinit(gpa);
+        gpa.free(page_fragment_hits);
+    }
+
+    const page_body_offsets = try gpa.alloc(usize, db.len());
+    errdefer gpa.free(page_body_offsets);
+
+    const page_line_bases = try gpa.alloc(u32, db.len());
+    errdefer gpa.free(page_line_bases);
 
     if (options.timings) |t| t.start(.fingerprint);
 
@@ -3661,7 +3842,45 @@ fn computeFingerprintsAndDirty(
     var ref_node_map = try wikilink.buildNodeMap(gpa, site.nodes);
     defer ref_node_map.deinit(gpa);
 
+    var freshness_index: ?compile_cache.FreshnessIndex = null;
+    defer if (freshness_index) |*idx| idx.deinit(gpa);
+    if (options.incremental) {
+        if (parsed_manifest) |pm| {
+            freshness_index = try compile_cache.FreshnessIndex.init(gpa, pm.value.entries);
+        }
+    }
+
+    // Hash each distinct selected layout's bytes and theme material once per
+    // target build; every page using that layout mixes the fixed-size digests.
+    var constant_digests: std.StringHashMapUnmanaged(LayoutConstantDigests) = .empty;
+    defer constant_digests.deinit(gpa);
+
     for (db.items(), 0..) |page, page_idx| {
+        const sel_path = page_sel_paths[page_idx];
+        const gop = try constant_digests.getOrPut(gpa, sel_path);
+        if (!gop.found_existing) {
+            var layout_hashed: u64 = 0;
+            const layout_digest = cache.constantDigestCounted(
+                cache.LAYOUT_DIGEST_DOMAIN,
+                page_layout_bytes[page_idx],
+                &layout_hashed,
+            );
+            var theme_hashed: u64 = 0;
+            const theme_digest: ?[32]u8 = if (page_theme_material[page_idx].len > 0)
+                cache.constantDigestCounted(
+                    cache.THEME_DIGEST_DOMAIN,
+                    page_theme_material[page_idx],
+                    &theme_hashed,
+                )
+            else
+                null;
+            if (options.timings) |t| t.bump(.hash_bytes, layout_hashed + theme_hashed);
+            gop.value_ptr.* = .{
+                .layout = layout_digest,
+                .theme = theme_digest,
+            };
+        }
+
         const fp = try fingerprintPage(
             gpa,
             page,
@@ -3670,18 +3889,19 @@ fn computeFingerprintsAndDirty(
             shared,
             page_layouts,
             page_sel_paths,
-            page_layout_bytes,
-            page_theme_material,
+            gop.value_ptr.layout,
+            gop.value_ptr.theme,
             site,
-            heading_index,
-            content_assets,
             &ref_node_map,
+            &page_fragment_hits[page_idx],
         );
         fingerprints[page_idx] = fp.hex;
+        content_digests[page_idx] = fp.content_digest;
+        page_body_offsets[page_idx] = fp.body_offset;
+        page_line_bases[page_idx] = fp.line_base;
         if (options.timings) |t| {
-            // Exact payload bytes fed to the fingerprint hasher, including the
-            // framed length prefixes and the Textile adapter marker, reported
-            // by the counted cache variant so accounting cannot drift.
+            // Exact payload bytes fed across the shared content digest and
+            // outer page fingerprint hashers so accounting cannot drift.
             t.bump(.hash_bytes, fp.hashed);
         }
 
@@ -3693,7 +3913,7 @@ fn computeFingerprintsAndDirty(
             options,
             fingerprints[page_idx],
             page_sel_paths[page_idx],
-            parsed_manifest,
+            if (freshness_index) |*idx| idx else null,
         );
         is_dirty[page_idx] = !skip_render;
         if (skip_render) {
@@ -3706,10 +3926,68 @@ fn computeFingerprintsAndDirty(
     // dependency story expands those seeds to parent/reference dependents.
     // This happens before workers and mutates only coordinator-owned state.
     if (options.incremental) {
+        if (options.timings) |t| t.start(.dependency_expand);
+        defer if (options.timings) |t| t.stop(.dependency_expand);
         try expandDirtySet(gpa, is_dirty, db.items(), site.nodes, &shared.dep_index);
     }
 
-    return .{ .fingerprints = fingerprints, .is_dirty = is_dirty };
+    return .{
+        .fingerprints = fingerprints,
+        .content_digests = content_digests,
+        .is_dirty = is_dirty,
+        .page_fragment_hits = page_fragment_hits,
+        .page_body_offsets = page_body_offsets,
+        .page_line_bases = page_line_bases,
+    };
+}
+
+/// Deferred per-page validation that depends on the heading index (#1216).
+/// Runs in page order after heading harvest, checking each page's captured
+/// fragment hits before its content-local images so diagnostic ordering,
+/// loci, line numbers (`line_base`), and exit paths match the prior in-loop
+/// validation exactly.
+fn validateDeferredFragmentsAndAssets(
+    gpa: std.mem.Allocator,
+    db: *const PageDb,
+    options: CompileOptions,
+    shared: *const SharedCompileState,
+    page_fragment_hits: []const std.ArrayList(wikilink.IdLoc),
+    page_body_offsets: []const usize,
+    page_line_bases: []const u32,
+    heading_index: *const wikilink.HeadingIndex,
+    content_assets: *const content_asset.SiteAssetInventory,
+) !void {
+    for (db.items(), 0..) |page, page_idx| {
+        if (page_fragment_hits[page_idx].items.len > 0) {
+            var wiki_fail: wikilink.FailInfo = .{};
+            wikilink.validateFragmentHits(page_fragment_hits[page_idx].items, heading_index, &wiki_fail) catch |err| {
+                if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
+                    wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
+                    return error.ReferenceFailed;
+                }
+                return err;
+            };
+        }
+
+        // Validate content-local Markdown images every build (even when HTML is
+        // cached). Asset *bytes* are not fingerprint inputs: a byte-only change
+        // republishes the file without re-rendering HTML.
+        const fail_line_base = page_line_bases[page_idx];
+        const body_for_assets = shared.source_bytes[page_idx][page_body_offsets[page_idx]..];
+        var asset_fail: content_asset.FailInfo = .{ .line_base = fail_line_base };
+        const rewritten = content_asset.rewriteImageLinks(
+            gpa,
+            body_for_assets,
+            &content_assets.pages[page_idx],
+            page.output_path,
+            &asset_fail,
+            null,
+        ) catch |err| {
+            content_asset.printDiagnostic(gpa, err, page.source_path, asset_fail, options.diagnostics);
+            return error.AssetFailed;
+        };
+        if (rewritten.ptr != body_for_assets.ptr) gpa.free(rewritten);
+    }
 }
 
 fn renderPages(
@@ -3719,6 +3997,7 @@ fn renderPages(
     stage_dir: Io.Dir,
     db: *PageDb,
     options: CompileOptions,
+    source_bytes: []const []const u8,
     page_layouts: []const assemble.Layout,
     page_sel_paths: []const []const u8,
     is_dirty: []const bool,
@@ -3728,6 +4007,7 @@ fn renderPages(
     content_assets: *content_asset.SiteAssetInventory,
     include_cache: ?*include_mod.IncludeCache,
 ) !CompileStats {
+    std.debug.assert(source_bytes.len == db.len());
     var stats: CompileStats = .{};
 
     if (options.timings) |t| t.start(.render);
@@ -3738,6 +4018,10 @@ fn renderPages(
     var shared_doclink_map = try buildSharedDoclinkNodeMap(gpa, site);
     defer if (shared_doclink_map) |*m| m.deinit(gpa);
     if (options.jobs > 1) {
+        // Workers reuse immutable `source_bytes` and must never touch the
+        // coordinator's non-atomic timing recorder.
+        var worker_options = options;
+        worker_options.timings = null;
         var ctx = ParallelContext{
             .gpa = gpa,
             .io = io,
@@ -3746,7 +4030,8 @@ fn renderPages(
             .db = db,
             .page_layouts = page_layouts,
             .page_sel_paths = page_sel_paths,
-            .options = options,
+            .source_bytes = source_bytes,
+            .options = worker_options,
             .is_dirty = is_dirty,
             .site = site,
             .shared_node_map = if (shared_wiki_map) |*m| m else null,
@@ -3835,6 +4120,7 @@ fn renderPages(
                         .theme = theme_bundle,
                         .page_assets = &content_assets.pages[page_index],
                         .include_cache = include_cache,
+                        .source_bytes = source_bytes[page_index],
                     },
                 );
                 stats.pages_written += 1;
@@ -3851,15 +4137,7 @@ fn renderPages(
             if (cap > stats.peak_whiteboard_capacity) stats.peak_whiteboard_capacity = cap;
         }
     }
-    if (options.timings) |t| {
-        t.stop(.render);
-        // Each rendered (dirty) page is read once by renderAndPublishPage.
-        var rendered_reads: u64 = 0;
-        for (is_dirty) |dirty| {
-            if (dirty) rendered_reads += 1;
-        }
-        if (rendered_reads > 0) t.bump(.page_reads, rendered_reads);
-    }
+    if (options.timings) |t| t.stop(.render);
 
     return stats;
 }
@@ -3898,8 +4176,10 @@ fn writeIncrementalCaches(
         else |_| if (readFileAlloc(io, dist_dir, page.output_path, gpa)) |b| b else |_| null;
         if (maybe_bytes) |bytes| {
             defer gpa.free(bytes);
+            if (options.timings) |t| t.bump(.output_reads, 1);
             out_size = bytes.len;
             const dig_hex = cache.hexDigest(cache.hashBytes(bytes));
+            if (options.timings) |t| t.bump(.output_hashes, 1);
             output_digests[page_idx] = try gpa.dupe(u8, &dig_hex);
             out_digest = output_digests[page_idx];
         }
@@ -3986,7 +4266,15 @@ fn writeSearchSitemapAndStandardSite(
         search_page_paths.appendAssumeCapacity(page.output_path);
     }
     if (options.timings) |t| t.start(.search);
-    try search_index.writeOverlay(io, gpa, stage_dir, dist_dir, search_page_paths.items, false);
+    try search_index.writeOverlayCounted(
+        io,
+        gpa,
+        stage_dir,
+        dist_dir,
+        search_page_paths.items,
+        false,
+        if (options.timings) |t| t.counterPtr(.output_reads) else null,
+    );
     if (options.timings) |t| t.stop(.search);
 
     var sitemap_page_paths: std.ArrayList([]const u8) = .empty;
@@ -4015,7 +4303,12 @@ fn writeSearchSitemapAndStandardSite(
     errdefer if (wke) |*w| w.deinit(gpa);
     var prior_emitted = false;
     if (options.standard_site_verification) |ctx| {
-        prior_emitted = (try standard_site_emit.readPriorOwnership(io, gpa, dist_dir)).emitted;
+        prior_emitted = (try standard_site_emit.readPriorOwnershipCounted(
+            io,
+            gpa,
+            dist_dir,
+            if (options.timings) |t| t.counterPtr(.output_reads) else null,
+        )).emitted;
         wke = try standard_site_emit.writeWellKnownOverlay(io, gpa, stage_dir, ctx.surfaces);
         try standard_site_emit.stageOwnership(io, stage_dir, ctx.surfaces.well_known.emittable);
     }
@@ -4053,6 +4346,7 @@ fn auditOutputLinks(
     if (options.timings) |t| {
         link_audit_opts.resolution_counter = t.counterPtr(.link_resolutions);
         link_audit_opts.fast_path_counter = t.counterPtr(.fast_path_hits);
+        link_audit_opts.output_reads_counter = t.counterPtr(.output_reads);
     }
     if (options.timings) |t| t.start(.link_audit);
     try link_audit.audit(io, gpa, stage_dir, dist_dir, live_page_paths, audit_assets.items, link_audit_opts, &findings);
@@ -4143,13 +4437,17 @@ fn writeInventoryOverlay(
     }
     if (options.test_fail_before_inventory_write) return error.TestInjectedInventoryWriteFailure;
     if (options.timings) |t| t.start(.inventory);
-    try artifact_inventory.writeOverlay(
+    try artifact_inventory.writeOverlayCounted(
         io,
         gpa,
         stage_dir,
         dist_dir,
         options.target_name,
         inventory_specs.items,
+        if (options.timings) |t| .{
+            .output_reads = t.counterPtr(.output_reads),
+            .output_hashes = t.counterPtr(.output_hashes),
+        } else .{},
     );
     if (options.timings) |t| t.stop(.inventory);
 }
@@ -4163,6 +4461,7 @@ fn commitStagedTree(
     prior_sitemap_path: ?[]const u8,
     sitemap_path: ?[]const u8,
     dist_dir_rel: []const u8,
+    recorder: ?*timings.Recorder,
 ) !void {
     // Move an obsolete compiler-owned sitemap aside immediately before commit.
     // A failed commit restores it; a successful commit removes the backup with
@@ -4192,7 +4491,14 @@ fn commitStagedTree(
 
     // Search, sitemap, and ownership metadata are members of the same staged
     // target commit as HTML.
-    publishStageTree(io, gpa, stage_dir, dist_dir, artifact_inventory.output_path) catch |err| {
+    compile_stage.publishStageTreeCounted(
+        io,
+        gpa,
+        stage_dir,
+        dist_dir,
+        artifact_inventory.output_path,
+        if (recorder) |t| t.counterPtr(.committed_files) else null,
+    ) catch |err| {
         if (sitemap_backed_up) {
             try cwd.rename(sitemap_backup_rel, dist_dir, prior_sitemap_path.?, io);
         }
@@ -4364,11 +4670,14 @@ fn runHeadingHarvest(
     shared: *const SharedCompileState,
     site: *const FrozenSite,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest),
+    content_digests: ?[]const [32]u8,
+    page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     include_cache: ?*include_mod.IncludeCache,
 ) !HeadingIndexes {
     // Heading id index for wiki `[[entity#heading]]` (Oliver-rendered ids only;
     // only pages that are fragment targets are rendered for the index).
-    // Incremental: reuse harvest-cache hits so no-op builds skip rendering (#58).
+    // Incremental: reuse shared per-page content digests as harvest keys (#1216)
+    // so unchanged targets skip Oliver rendering without rehashing bytes (#58).
     const prior_harvest: ?*const ParsedHeadingHarvest = if (parsed_heading_harvest) |*ph| &ph.value else null;
     if (options.timings) |t| t.start(.heading_harvest);
     const heading_built = try buildSiteHeadingIndex(
@@ -4380,6 +4689,8 @@ fn runHeadingHarvest(
         shared,
         options.input_format,
         prior_harvest,
+        content_digests,
+        page_fragment_hits,
         options.timings,
         options.diagnostics,
         include_cache,
@@ -4397,6 +4708,7 @@ fn compilePagesInner(
     shared_opt: ?*const SharedCompileState,
     layout_bytes: []const u8,
     site: *const FrozenSite,
+    preloaded_sources: ?[]const []const u8,
 ) !CompileStats {
     const cwd = Io.Dir.cwd();
 
@@ -4460,7 +4772,7 @@ fn compilePagesInner(
     var local_shared: ?SharedCompileState = null;
     defer if (local_shared) |*s| s.deinit();
     const shared: *const SharedCompileState = if (shared_opt) |s| s else blk: {
-        local_shared = try SharedCompileState.init(io, gpa, db, options.content_root, options.quiet, options.input_format, options.timings, options.diagnostics);
+        local_shared = try SharedCompileState.init(io, gpa, db, options.content_root, options.quiet, options.input_format, options.timings, options.diagnostics, preloaded_sources);
         break :blk &(local_shared.?);
     };
 
@@ -4497,7 +4809,8 @@ fn compilePagesInner(
     var dist_dir = try cwd.openDir(io, options.dist_dir, .{ .iterate = true });
     defer dist_dir.close(io);
 
-    var prior_sitemap = try readPriorSitemapOwnership(io, gpa, dist_dir);
+    const output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null;
+    var prior_sitemap = try readPriorSitemapOwnership(io, gpa, dist_dir, output_reads_counter);
     defer prior_sitemap.deinit(gpa);
 
     // Best-effort: remove orphan createFileAtomic temps left by interrupted runs.
@@ -4521,11 +4834,8 @@ fn compilePagesInner(
         try static_files.copyToStage(io, cwd, stage_dir, options.static_dir.?, static_entries);
     }
 
-    var cache_state = loadIncrementalCacheState(io, gpa, dist_dir, options.incremental);
+    var cache_state = loadIncrementalCacheState(io, gpa, dist_dir, options.incremental, output_reads_counter);
     defer cache_state.deinit(gpa);
-
-    var heading_indexes = try runHeadingHarvest(io, gpa, content_dir, db, options, shared, site, cache_state.parsed_heading_harvest, &include_cache);
-    defer heading_indexes.deinit(gpa);
 
     // Precreate output directories under staging
     {
@@ -4547,14 +4857,53 @@ fn compilePagesInner(
         page_layout_bytes,
         page_theme_material,
         site,
-        &heading_indexes.index,
-        &content_assets,
         dist_dir,
         cache_state.parsed_manifest,
     );
     defer fp_plan.deinit(gpa);
     const fingerprints = fp_plan.fingerprints;
     const is_dirty = fp_plan.is_dirty;
+
+    var heading_indexes = try runHeadingHarvest(
+        io,
+        gpa,
+        content_dir,
+        db,
+        options,
+        shared,
+        site,
+        cache_state.parsed_heading_harvest,
+        if (options.incremental) fp_plan.content_digests else null,
+        fp_plan.page_fragment_hits,
+        &include_cache,
+    );
+    defer heading_indexes.deinit(gpa);
+
+    {
+        if (options.timings) |t| t.start(.fingerprint);
+        defer if (options.timings) |t| t.stop(.fingerprint);
+        try validateDeferredFragmentsAndAssets(
+            gpa,
+            db,
+            options,
+            shared,
+            fp_plan.page_fragment_hits,
+            fp_plan.page_body_offsets,
+            fp_plan.page_line_bases,
+            &heading_indexes.index,
+            &content_assets,
+        );
+    }
+
+    if (options.timings) |t| {
+        var dirty_count: u64 = 0;
+        var cached_count: u64 = 0;
+        for (is_dirty) |dirty| {
+            if (dirty) dirty_count += 1 else cached_count += 1;
+        }
+        t.bump(.dirty_pages, dirty_count);
+        t.bump(.cached_page_skips, cached_count);
+    }
 
     const stats = try renderPages(
         io,
@@ -4563,6 +4912,7 @@ fn compilePagesInner(
         stage_dir,
         db,
         options,
+        shared.source_bytes,
         page_layouts,
         page_sel_paths,
         is_dirty,
@@ -4593,12 +4943,12 @@ fn compilePagesInner(
     // Prior static-file ownership is read from the committed inventory before
     // the swap so stale passthrough files can be scrubbed after a successful
     // commit (#804). An unreadable inventory declares no static ownership.
-    const prior_static_paths = try static_files.readPriorStaticPaths(io, gpa, dist_dir, options.target_name);
+    const prior_static_paths = try static_files.readPriorStaticPathsCounted(io, gpa, dist_dir, options.target_name, output_reads_counter);
     defer static_files.freePriorStaticPaths(gpa, prior_static_paths);
-    const prior_feed_paths = try static_files.readPriorKindPaths(io, gpa, dist_dir, options.target_name, .rss);
+    const prior_feed_paths = try static_files.readPriorKindPathsCounted(io, gpa, dist_dir, options.target_name, .rss, output_reads_counter);
     defer static_files.freePriorStaticPaths(gpa, prior_feed_paths);
 
-    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir);
+    try commitStagedTree(io, gpa, cwd, stage_dir, dist_dir, prior_sitemap.path, options.sitemap_path, options.dist_dir, options.timings);
     for (prior_feed_paths) |path| {
         // Do not remove a route that another current producer now owns.
         if (options.feed) |feed| if (std.mem.eql(u8, path, feed.path)) continue;
@@ -4737,6 +5087,7 @@ test "targetFailureLocus: every usage-class error maps off the layout fallback" 
 
 test {
     _ = @import("html4_strict.zig");
+    _ = @import("compile_cache.zig");
     _ = @import("compile_test_kit.zig");
     _ = @import("compile_site_core_test.zig");
     _ = @import("compile_failures_parallel_test.zig");

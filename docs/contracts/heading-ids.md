@@ -121,9 +121,10 @@ Page-only forms remain valid and unchanged:
 | IR `reference` edges | Still **page → page** only; fragment does not create a new edge kind or endpoint |
 | IR fragment membership | **Not** validated on the IR path (no Oliver render). Malformed `[[…]]` still fails; unknown entity fails; unknown heading is an HTML-only check |
 | RAG export | Unchanged; no fragment schema |
-| Fingerprint reference material | Still entity id + output path + title (sorted). Fragment presence is validated at HTML plan time against the heading index but does not alter material shape |
+| Fingerprint reference material | Still entity id + output path + title (sorted). Fragment presence is validated at HTML plan time against the heading index (deferred until after fingerprinting on incremental/publish paths) without altering material shape |
 | Incremental dirty set | Target body edits change the target fingerprint; reverse `reference` walk dirties dependents that wiki-link the page (including fragment links) |
 | Heading-index scope | Only pages that are targets of at least one fragment link are rendered for the index (empty site-wide fragment set → empty index, no extra Oliver pass) |
+| Heading-harvest side cache | Incremental HTML builds persist `.boris-cache/heading-harvest.json` with format `boris-heading-harvest-v2`. Each target entry's `harvest_key` is the hex of the page's shared content digest (`entity_id`, source bytes, sorted transitive include bytes, wiki reference target material, and input-adapter identity), computed once during fingerprinting and folded into the outer page fingerprint. Source, include, wiki-target title/path, and adapter changes invalidate the entry; layout, theme, site-nav chrome, relations, head metadata, and output-profile changes reuse cached heading IDs. Older `boris-heading-harvest-v1` files are ignored and cleanly rebuilt once on upgrade. |
 
 ---
 

@@ -212,10 +212,20 @@ pub fn stageOwnership(io: Io, stage_dir: Io.Dir, emitted: bool) !void {
 /// marker means no compiler-emitted well-known file exists; a corrupt marker
 /// fails closed rather than guessing.
 pub fn readPriorOwnership(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir) !PriorOwnership {
+    return readPriorOwnershipCounted(io, gpa, dist_dir, null);
+}
+
+pub fn readPriorOwnershipCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    output_reads_counter: ?*u64,
+) !PriorOwnership {
     const bytes = readFileAlloc(io, dist_dir, ownership_path, gpa) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
+    if (output_reads_counter) |c| c.* += 1;
     defer gpa.free(bytes);
     if (std.mem.eql(u8, bytes, "emitted\n")) return .{ .present = true, .emitted = true };
     if (std.mem.eql(u8, bytes, "limited\n")) return .{ .present = true, .emitted = false };

@@ -81,6 +81,9 @@ pub const Options = struct {
     /// bytes are built, so the CLI can surface failed checks without parsing
     /// the committed JSON (#741). The list is caller-owned and not cleared.
     outcomes_out: ?*std.ArrayList(Outcome) = null,
+    /// Optional observation-only counters for committed output reads and hashes.
+    output_reads_counter: ?*u64 = null,
+    output_hashes_counter: ?*u64 = null,
 };
 
 pub const Error = std.mem.Allocator.Error || error{
@@ -454,8 +457,11 @@ fn buildReport(
     target: []const u8,
     inventory_binding: InventoryBinding,
     outcomes_out: ?*std.ArrayList(Outcome),
+    output_reads_counter: ?*u64,
+    output_hashes_counter: ?*u64,
 ) Error![]u8 {
     var inventory = try parseInventoryFile(io, root, report_gpa, target);
+    if (output_reads_counter) |c| c.* += 1;
     defer inventory.deinit();
 
     var findings: std.ArrayList(doctor.Finding) = .empty;
@@ -531,6 +537,8 @@ fn buildReport(
             else => return error.CheckerExecutionFailed,
         };
         checked_count += 1;
+        if (output_reads_counter) |c| c.* += 1;
+        if (output_hashes_counter) |c| c.* += 1;
 
         if (streamed.bytes != record.bytes) {
             var observed_buffer: [64]u8 = undefined;
@@ -706,11 +714,13 @@ pub fn writeAfterCommit(
     const inventory_binding = streamFileNoFollow(io, root, gpa, artifact_inventory.output_path, false) catch {
         return error.InvalidInventory;
     };
+    if (options.output_reads_counter) |c| c.* += 1;
+    if (options.output_hashes_counter) |c| c.* += 1;
 
     const report = try buildReport(io, report_gpa, gpa, root, target, .{
         .bytes = inventory_binding.bytes,
         .sha256 = inventory_binding.sha256,
-    }, options.outcomes_out);
+    }, options.outcomes_out, options.output_reads_counter, options.output_hashes_counter);
 
     var atomic = root.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true }) catch {
         return error.ChecksWriteFailed;

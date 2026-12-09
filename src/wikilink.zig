@@ -450,6 +450,14 @@ pub const ResolveOptions = struct {
     /// `null` keeps the site's relative hrefs byte-for-byte. `base_url`
     /// carries no trailing slash.
     base_url: ?[]const u8 = null,
+    /// When non-null, fragment-bearing hits are appended here during the same
+    /// body scan so callers can build and validate against a heading index
+    /// after fingerprinting (#1216). Views into the scanned bodies.
+    fragment_hits: ?*std.ArrayList(IdLoc) = null,
+    /// Optional per-body frontmatter line shifts matching `bodies.len` in
+    /// `referenceMaterialMulti*`. When non-null, each body uses its own shift
+    /// for scanning, captured `fragment_hits`, and error diagnostics.
+    body_line_bases: ?[]const u32 = null,
 };
 
 fn failFragmentDetail(
@@ -496,6 +504,40 @@ fn checkFragment(
             if (fail_out) |f| f.set(line, column, entity_id, locus);
             return error.ReferenceMissing;
         },
+    }
+}
+
+/// Validate previously captured fragment hits against a heading index. Used by
+/// callers that build the index after fingerprinting (#1216). Mirrors
+/// `checkFragment` diagnostics exactly: an unknown entity is reported without
+/// the fragment so the message names the missing page, and an unknown fragment
+/// names the `entity#fragment` pair.
+pub fn validateFragmentHits(
+    hits: []const IdLoc,
+    heading_index: *const HeadingIndex,
+    fail_out: ?*FailInfo,
+) WikiError!void {
+    for (hits) |loc| {
+        const frag = loc.fragment orelse continue;
+        switch (heading_index.lookup(loc.id, frag)) {
+            .ok => {},
+            .unknown_fragment => {
+                if (fail_out) |f| {
+                    var hit_fail: FailInfo = .{ .line_base = loc.line_base };
+                    failFragmentDetail(&hit_fail, loc.line, loc.column, loc.id, frag, loc.locus);
+                    f.* = hit_fail;
+                }
+                return error.ReferenceMissing;
+            },
+            .unknown_entity => {
+                if (fail_out) |f| {
+                    var hit_fail: FailInfo = .{ .line_base = loc.line_base };
+                    hit_fail.set(loc.line, loc.column, loc.id, loc.locus);
+                    f.* = hit_fail;
+                }
+                return error.ReferenceMissing;
+            },
+        }
     }
 }
 
@@ -621,8 +663,9 @@ fn rewriteWithNodeMap(
     return try out.toOwnedSlice(allocator);
 }
 
-/// First-seen location of a wiki entity id (for fingerprint diagnostics).
-const IdLoc = struct {
+/// First-seen location of a wiki entity id (for fingerprint diagnostics)
+/// or a captured fragment-bearing hit for deferred fragment validation.
+pub const IdLoc = struct {
     id: []const u8,
     line: u32,
     column: u32,
@@ -630,11 +673,14 @@ const IdLoc = struct {
     locus: []const u8,
     /// Optional fragment for validation only (not part of fingerprint material).
     fragment: ?[]const u8 = null,
+    /// Frontmatter line shift of the locus file that contained this hit.
+    line_base: u32 = 0,
 };
 
 fn collectIdsFromBody(
     body: []const u8,
     body_path: []const u8,
+    line_base: u32,
     allocator: std.mem.Allocator,
     locs: *std.ArrayList(IdLoc),
     seen: *std.StringHashMapUnmanaged(void),
@@ -647,6 +693,16 @@ fn collectIdsFromBody(
     for (hits.items) |h| {
         if (h.fragment) |frag| {
             try checkFragment(opts, h.entity_id, frag, h.line, h.column, body_path, fail_out);
+            if (opts.fragment_hits) |fh| {
+                try fh.append(allocator, .{
+                    .id = h.entity_id,
+                    .line = h.line,
+                    .column = h.column,
+                    .locus = body_path,
+                    .fragment = h.fragment,
+                    .line_base = line_base,
+                });
+            }
         }
         try appendUniqueIdLocHashed(locs, seen, allocator, .{
             .id = h.entity_id,
@@ -654,6 +710,7 @@ fn collectIdsFromBody(
             .column = h.column,
             .locus = body_path,
             .fragment = h.fragment,
+            .line_base = line_base,
         });
     }
 }
@@ -712,15 +769,21 @@ fn materialFromIdLocsWithMap(
     for (sorted) |loc| {
         const node = findNodeMap(node_map, loc.id) orelse {
             if (fail_out) |f| {
-                f.set(loc.line, loc.column, loc.id, loc.locus);
-                if (nearestNodeId(allocator, node_map, loc.id)) |s| f.setHint(s);
+                var hit_fail: FailInfo = .{ .line_base = loc.line_base };
+                hit_fail.set(loc.line, loc.column, loc.id, loc.locus);
+                if (nearestNodeId(allocator, node_map, loc.id)) |s| hit_fail.setHint(s);
+                f.* = hit_fail;
             }
             return error.ReferenceMissing;
         };
         try out.appendSlice(allocator, loc.id);
         try out.append(allocator, 0);
         identity.appendHtmlOutputPath(&out, allocator, node.id) catch {
-            if (fail_out) |f| f.set(loc.line, loc.column, loc.id, loc.locus);
+            if (fail_out) |f| {
+                var hit_fail: FailInfo = .{ .line_base = loc.line_base };
+                hit_fail.set(loc.line, loc.column, loc.id, loc.locus);
+                f.* = hit_fail;
+            }
             return error.PathError;
         };
         try out.append(allocator, 0);
@@ -772,13 +835,23 @@ pub fn referenceMaterialMultiWithMap(
     if (body_paths) |paths| {
         if (paths.len != bodies.len) return error.PathError;
     }
+    if (opts.body_line_bases) |bases| {
+        if (bases.len != bodies.len) return error.PathError;
+    }
     var locs: std.ArrayList(IdLoc) = .empty;
     defer locs.deinit(allocator);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(allocator);
+    const default_line_base: u32 = if (fail_out) |f| f.line_base else 0;
     for (bodies, 0..) |body, i| {
         const path = if (body_paths) |paths| paths[i] else "";
-        try collectIdsFromBody(body, path, allocator, &locs, &seen, fail_out, opts);
+        const line_base: u32 = if (opts.body_line_bases) |bases| bases[i] else default_line_base;
+        var body_fail: FailInfo = .{ .line_base = line_base };
+        const body_fail_ptr: ?*FailInfo = if (fail_out != null) &body_fail else null;
+        collectIdsFromBody(body, path, line_base, allocator, &locs, &seen, body_fail_ptr, opts) catch |err| {
+            if (fail_out) |f| f.* = body_fail;
+            return err;
+        };
     }
     return materialFromIdLocsWithMap(allocator, locs.items, node_map, fail_out);
 }
@@ -1415,6 +1488,121 @@ test "HeadingIndex lookup distinguishes unknown entity from unknown fragment" {
     try std.testing.expectEqual(HeadingIndex.Lookup.unknown_entity, idx.lookup("gone", "sec"));
 }
 
+test "validateFragmentHits mirrors checkFragment diagnostics and line_base" {
+    const gpa = std.testing.allocator;
+    var idx: HeadingIndex = .{};
+    defer idx.deinit(gpa);
+    try idx.putOwned(gpa, "guides/overview", &.{"section-one"});
+
+    // Valid hits pass and fragment-less hits are ignored.
+    var ok_hits = [_]IdLoc{
+        .{ .id = "guides/overview", .line = 1, .column = 1, .locus = "a.md", .fragment = "section-one" },
+        .{ .id = "guides/overview", .line = 2, .column = 1, .locus = "a.md", .fragment = null },
+    };
+    var ok_fail: FailInfo = .{};
+    try validateFragmentHits(&ok_hits, &idx, &ok_fail);
+
+    // Unknown fragment names entity#fragment and respects the hit's own line_base.
+    var frag_fail: FailInfo = .{ .line_base = 99 };
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{.{
+            .id = "guides/overview",
+            .line = 3,
+            .column = 4,
+            .locus = "b.md",
+            .fragment = "nope",
+            .line_base = 4,
+        }},
+        &idx,
+        &frag_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/overview#nope", frag_fail.detail());
+    try std.testing.expectEqualStrings("b.md", frag_fail.locus());
+    try std.testing.expectEqual(@as(u32, 7), frag_fail.line);
+    try std.testing.expectEqual(@as(u32, 4), frag_fail.column);
+
+    // Multi-locus hits: a valid parent hit with non-zero line_base must not
+    // shift a subsequent include hit with line_base 0.
+    var include_fail: FailInfo = .{ .line_base = 5 };
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{
+            .{ .id = "guides/overview", .line = 1, .column = 1, .locus = "index.md", .fragment = "section-one", .line_base = 5 },
+            .{ .id = "guides/overview", .line = 2, .column = 5, .locus = "includes/frag.md", .fragment = "nope", .line_base = 0 },
+        },
+        &idx,
+        &include_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/overview#nope", include_fail.detail());
+    try std.testing.expectEqualStrings("includes/frag.md", include_fail.locus());
+    try std.testing.expectEqual(@as(u32, 2), include_fail.line);
+    try std.testing.expectEqual(@as(u32, 5), include_fail.column);
+
+    // Unknown entity names the page without '#'.
+    var ent_fail: FailInfo = .{};
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{.{
+            .id = "guides/typo",
+            .line = 5,
+            .column = 6,
+            .locus = "c.md",
+            .fragment = "section-one",
+        }},
+        &idx,
+        &ent_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/typo", ent_fail.detail());
+    try std.testing.expect(std.mem.indexOfScalar(u8, ent_fail.detail(), '#') == null);
+
+    // Failure stops at the first bad hit in order.
+    var ordered_fail: FailInfo = .{};
+    try std.testing.expectError(error.ReferenceMissing, validateFragmentHits(
+        &.{
+            .{ .id = "guides/overview", .line = 7, .column = 1, .locus = "d.md", .fragment = "first-bad" },
+            .{ .id = "guides/overview", .line = 8, .column = 1, .locus = "d.md", .fragment = "second-bad" },
+        },
+        &idx,
+        &ordered_fail,
+    ));
+    try std.testing.expectEqualStrings("guides/overview#first-bad", ordered_fail.detail());
+}
+
+test "referenceMaterialMulti captures repeated fragment hits across page and includes" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{
+        .id = "guides/overview",
+        .source_path = "guides/overview.md",
+        .title = "Overview",
+        .role = .trunk,
+        .index = 0,
+    }};
+    const bodies = [_][]const u8{
+        "First [[guides/overview#sec-a]] and [[guides/overview#sec-b]] and [[guides/overview]].",
+        "Included [[guides/overview#sec-c]].",
+    };
+    const paths = [_][]const u8{ "index.md", "includes/part.md" };
+    const line_bases = [_]u32{ 5, 0 };
+    var captured: std.ArrayList(IdLoc) = .empty;
+    defer captured.deinit(gpa);
+
+    const material = try referenceMaterialMulti(gpa, &bodies, &paths, &nodes, null, .{
+        .heading_index = null,
+        .validate_fragments = false,
+        .fragment_hits = &captured,
+        .body_line_bases = &line_bases,
+    });
+    defer gpa.free(material);
+
+    try std.testing.expectEqual(@as(usize, 3), captured.items.len);
+    try std.testing.expectEqualStrings("sec-a", captured.items[0].fragment.?);
+    try std.testing.expectEqualStrings("index.md", captured.items[0].locus);
+    try std.testing.expectEqual(@as(u32, 5), captured.items[0].line_base);
+    try std.testing.expectEqualStrings("sec-b", captured.items[1].fragment.?);
+    try std.testing.expectEqual(@as(u32, 5), captured.items[1].line_base);
+    try std.testing.expectEqualStrings("sec-c", captured.items[2].fragment.?);
+    try std.testing.expectEqualStrings("includes/part.md", captured.items[2].locus);
+    try std.testing.expectEqual(@as(u32, 0), captured.items[2].line_base);
+}
+
 test "plan path reports missing entity, not missing heading, for [[typo#frag]]" {
     const gpa = std.testing.allocator;
     var idx: HeadingIndex = .{};
@@ -1587,6 +1775,94 @@ test "referenceMaterialMulti missing target keeps include locus" {
     try std.testing.expectEqualStrings("missing/id", fail.detail());
     try std.testing.expectEqualStrings("includes/blurb.md", fail.locus());
     try std.testing.expectEqual(@as(u32, 2), fail.line);
+}
+
+test "referenceMaterialMulti respects per-body line_bases across parent and includes" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{
+        .{
+            .id = "alpha",
+            .source_path = "alpha.md",
+            .title = "Alpha",
+            .role = .trunk,
+            .index = 0,
+        },
+    };
+    const paths = [_][]const u8{ "alpha.md", "includes/blurb.md" };
+    const line_bases = [_]u32{ 5, 0 };
+
+    // 1. Missing entity in frontmatter-less include uses include base (0), not parent base (5).
+    {
+        var fail: FailInfo = .{ .line_base = 5 };
+        try std.testing.expectError(
+            error.ReferenceMissing,
+            referenceMaterialMulti(
+                gpa,
+                &.{ "See [[alpha]].", "Line 1\nSee [[missing/id]]." },
+                &paths,
+                &nodes,
+                &fail,
+                .{ .body_line_bases = &line_bases },
+            ),
+        );
+        try std.testing.expectEqualStrings("includes/blurb.md", fail.locus());
+        try std.testing.expectEqual(@as(u32, 2), fail.line);
+        try std.testing.expectEqual(@as(u32, 5), fail.column);
+    }
+
+    // 2. Missing entity in parent retains parent base (5) even when an include with base 0 follows.
+    {
+        var fail: FailInfo = .{};
+        try std.testing.expectError(
+            error.ReferenceMissing,
+            referenceMaterialMulti(
+                gpa,
+                &.{ "Line 1\nSee [[missing/parent]].", "See [[alpha]]." },
+                &paths,
+                &nodes,
+                &fail,
+                .{ .body_line_bases = &line_bases },
+            ),
+        );
+        try std.testing.expectEqualStrings("alpha.md", fail.locus());
+        try std.testing.expectEqual(@as(u32, 7), fail.line);
+        try std.testing.expectEqual(@as(u32, 5), fail.column);
+    }
+
+    // 3. Syntax error in include uses include base (0), not parent base (5).
+    {
+        var fail: FailInfo = .{ .line_base = 5 };
+        try std.testing.expectError(
+            error.ReferenceSyntax,
+            referenceMaterialMulti(
+                gpa,
+                &.{ "See [[alpha]].", "Line 1\nSee [[alpha#]]." },
+                &paths,
+                &nodes,
+                &fail,
+                .{ .body_line_bases = &line_bases },
+            ),
+        );
+        try std.testing.expectEqualStrings("includes/blurb.md", fail.locus());
+        try std.testing.expectEqual(@as(u32, 2), fail.line);
+        try std.testing.expectEqual(@as(u32, 5), fail.column);
+    }
+
+    // 4. Mismatched body_line_bases length fails with PathError.
+    {
+        const bad_bases = [_]u32{5};
+        try std.testing.expectError(
+            error.PathError,
+            referenceMaterialMulti(
+                gpa,
+                &.{ "See [[alpha]].", "See [[alpha]]." },
+                &paths,
+                &nodes,
+                null,
+                .{ .body_line_bases = &bad_bases },
+            ),
+        );
+    }
 }
 
 fn absoluteUrlTestNodes() [2]graph_mod.Node {
