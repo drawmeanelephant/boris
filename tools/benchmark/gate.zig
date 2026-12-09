@@ -146,6 +146,7 @@ pub const ReportSample = struct {
     search_ms: ?f64 = null,
     link_audit_ms: ?f64 = null,
     inventory_ms: ?f64 = null,
+    stage_commit_ms: ?f64 = null,
     checks_ms: ?f64 = null,
     claims_ms: ?f64 = null,
     touches_ms: ?f64 = null,
@@ -248,6 +249,7 @@ pub const known_phases = [_][]const u8{
     "search",
     "link_audit",
     "inventory",
+    "stage_commit",
     "checks",
     "claims",
     "touches",
@@ -268,6 +270,7 @@ pub const known_timing_metrics = [_][]const u8{
     "search_ms",
     "link_audit_ms",
     "inventory_ms",
+    "stage_commit_ms",
     "checks_ms",
     "claims_ms",
     "touches_ms",
@@ -284,6 +287,9 @@ pub const count_metrics = [_][]const u8{
     "output_reads",
     "output_hashes",
     "committed_files",
+    "staged_page_writes",
+    "unchanged_page_reuses",
+    "stage_renames",
 };
 
 pub const byte_metrics = [_][]const u8{
@@ -1154,6 +1160,7 @@ fn sampleTimingMetric(s: ReportSample, metric: []const u8) ?f64 {
     if (std.mem.eql(u8, metric, "search_ms")) return s.search_ms;
     if (std.mem.eql(u8, metric, "link_audit_ms")) return s.link_audit_ms;
     if (std.mem.eql(u8, metric, "inventory_ms")) return s.inventory_ms;
+    if (std.mem.eql(u8, metric, "stage_commit_ms")) return s.stage_commit_ms;
     if (std.mem.eql(u8, metric, "checks_ms")) return s.checks_ms;
     if (std.mem.eql(u8, metric, "claims_ms")) return s.claims_ms;
     if (std.mem.eql(u8, metric, "touches_ms")) return s.touches_ms;
@@ -2246,8 +2253,9 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
         });
     }
 
-    // Build realistic non-warmup samples matching the integrated tree's proportions
-    // so every phase_ratio_check and scaling_check in ci-gate-v2.json passes cleanly.
+    // Build realistic non-warmup samples matching the post-#1238 integrated tree's
+    // proportions (ubuntu-latest Azure EPYC 7763 run 48224265487) so every
+    // phase_ratio_check and scaling_check in ci-gate-v2.json passes cleanly.
     var samples: std.ArrayList(ReportSample) = .empty;
     for (2..12) |it| {
         try samples.append(a, .{
@@ -2256,22 +2264,23 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "cold",
-            .wall_ms = 13.0,
-            .timings_total_ms = 12.3,
+            .wall_ms = 14.0,
+            .timings_total_ms = 13.00,
             .scan_ms = 0.20,
-            .parse_ms = 0.73,
-            .graph_validate_ms = 0.03,
-            .dependency_resolve_ms = 0.45,
-            .fingerprint_ms = 0.75,
-            .render_ms = 3.05,
+            .parse_ms = 0.902,
+            .graph_validate_ms = 0.035,
+            .dependency_resolve_ms = 0.55,
+            .fingerprint_ms = 1.00,
+            .render_ms = 3.616,
             .heading_harvest_ms = 0.005,
-            .search_ms = 1.13,
-            .link_audit_ms = 0.37,
-            .inventory_ms = 0.45,
-            .checks_ms = 2.16,
+            .search_ms = 1.142,
+            .link_audit_ms = 0.155,
+            .inventory_ms = 0.191,
+            .stage_commit_ms = 0.035,
+            .checks_ms = 2.437,
             .claims_ms = 0.12,
-            .touches_ms = 0.35,
-            .proof_pack_ms = 1.18,
+            .touches_ms = 0.42,
+            .proof_pack_ms = 1.295,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2280,22 +2289,23 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .warmup = false,
             .scenario = "incremental-leaf",
             .wall_ms = 12.0,
-            .timings_total_ms = 11.7,
+            .timings_total_ms = 11.39,
             .scan_ms = 0.20,
-            .parse_ms = 0.73,
-            .graph_validate_ms = 0.03,
-            .dependency_resolve_ms = 0.45,
-            .fingerprint_ms = 1.22,
+            .parse_ms = 0.902,
+            .graph_validate_ms = 0.035,
+            .dependency_resolve_ms = 0.55,
+            .fingerprint_ms = 1.428,
             .dependency_expand_ms = 0.01,
             .render_ms = 0.30,
             .heading_harvest_ms = 0.005,
-            .search_ms = 1.13,
-            .link_audit_ms = 0.37,
-            .inventory_ms = 0.45,
-            .checks_ms = 2.16,
+            .search_ms = 1.142,
+            .link_audit_ms = 0.155,
+            .inventory_ms = 0.191,
+            .stage_commit_ms = 0.78,
+            .checks_ms = 2.437,
             .claims_ms = 0.12,
-            .touches_ms = 0.35,
-            .proof_pack_ms = 1.18,
+            .touches_ms = 0.42,
+            .proof_pack_ms = 1.295,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2303,23 +2313,24 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-cascade",
-            .wall_ms = 24.0,
-            .timings_total_ms = 23.2,
+            .wall_ms = 15.0,
+            .timings_total_ms = 13.68,
             .scan_ms = 0.20,
-            .parse_ms = 0.73,
-            .graph_validate_ms = 0.03,
-            .dependency_resolve_ms = 0.45,
-            .fingerprint_ms = 1.23,
-            .dependency_expand_ms = 0.013,
-            .render_ms = 3.08,
+            .parse_ms = 0.902,
+            .graph_validate_ms = 0.035,
+            .dependency_resolve_ms = 0.55,
+            .fingerprint_ms = 1.417,
+            .dependency_expand_ms = 0.014,
+            .render_ms = 2.192,
             .heading_harvest_ms = 0.005,
-            .search_ms = 1.13,
-            .link_audit_ms = 0.37,
-            .inventory_ms = 0.45,
-            .checks_ms = 2.16,
+            .search_ms = 1.142,
+            .link_audit_ms = 0.155,
+            .inventory_ms = 0.191,
+            .stage_commit_ms = 0.95,
+            .checks_ms = 2.437,
             .claims_ms = 0.12,
-            .touches_ms = 0.35,
-            .proof_pack_ms = 1.18,
+            .touches_ms = 0.42,
+            .proof_pack_ms = 1.295,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2327,23 +2338,24 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-include",
-            .wall_ms = 14.0,
-            .timings_total_ms = 13.0,
+            .wall_ms = 22.0,
+            .timings_total_ms = 20.51,
             .scan_ms = 0.20,
-            .parse_ms = 0.73,
-            .graph_validate_ms = 0.03,
-            .dependency_resolve_ms = 0.45,
-            .fingerprint_ms = 1.23,
+            .parse_ms = 0.902,
+            .graph_validate_ms = 0.035,
+            .dependency_resolve_ms = 0.55,
+            .fingerprint_ms = 1.02,
             .dependency_expand_ms = 0.00011,
-            .render_ms = 3.09,
+            .render_ms = 3.644,
             .heading_harvest_ms = 0.005,
-            .search_ms = 1.13,
-            .link_audit_ms = 0.37,
-            .inventory_ms = 0.45,
-            .checks_ms = 2.16,
+            .search_ms = 1.142,
+            .link_audit_ms = 0.155,
+            .inventory_ms = 0.191,
+            .stage_commit_ms = 5.50,
+            .checks_ms = 2.437,
             .claims_ms = 0.12,
-            .touches_ms = 0.35,
-            .proof_pack_ms = 1.18,
+            .touches_ms = 0.42,
+            .proof_pack_ms = 1.295,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2351,22 +2363,23 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "cold",
-            .wall_ms = 126.0,
-            .timings_total_ms = 122.8,
-            .scan_ms = 1.21,
-            .parse_ms = 7.09,
-            .graph_validate_ms = 0.25, // post-#1225/#1226/#1229 (~0.0065 vs render)
-            .dependency_resolve_ms = 4.57,
-            .fingerprint_ms = 7.49,
-            .render_ms = 38.53,
+            .wall_ms = 122.0,
+            .timings_total_ms = 118.49,
+            .scan_ms = 1.354,
+            .parse_ms = 8.724,
+            .graph_validate_ms = 0.339, // post-#1225/#1226/#1229 (~0.0085 vs post-#1238 render)
+            .dependency_resolve_ms = 5.525,
+            .fingerprint_ms = 9.998,
+            .render_ms = 40.046,
             .heading_harvest_ms = 0.005,
-            .search_ms = 10.43,
-            .link_audit_ms = 3.78,
-            .inventory_ms = 3.91,
-            .checks_ms = 19.43,
-            .claims_ms = 0.92,
-            .touches_ms = 3.07,
-            .proof_pack_ms = 7.74,
+            .search_ms = 9.784,
+            .link_audit_ms = 1.520,
+            .inventory_ms = 0.815,
+            .stage_commit_ms = 0.037,
+            .checks_ms = 21.164,
+            .claims_ms = 1.151,
+            .touches_ms = 4.044,
+            .proof_pack_ms = 8.345,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2374,23 +2387,24 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-leaf",
-            .wall_ms = 92.0,
-            .timings_total_ms = 89.0,
-            .scan_ms = 1.21,
-            .parse_ms = 7.09,
-            .graph_validate_ms = 0.25,
-            .dependency_resolve_ms = 4.57,
-            .fingerprint_ms = 12.47,
-            .dependency_expand_ms = 0.038,
-            .render_ms = 0.371,
+            .wall_ms = 88.0,
+            .timings_total_ms = 85.52,
+            .scan_ms = 1.354,
+            .parse_ms = 8.724,
+            .graph_validate_ms = 0.339,
+            .dependency_resolve_ms = 5.525,
+            .fingerprint_ms = 14.307,
+            .dependency_expand_ms = 0.050,
+            .render_ms = 0.353,
             .heading_harvest_ms = 0.005,
-            .search_ms = 10.43,
-            .link_audit_ms = 3.78,
-            .inventory_ms = 3.91,
-            .checks_ms = 19.43,
-            .claims_ms = 0.92,
-            .touches_ms = 3.07,
-            .proof_pack_ms = 7.74,
+            .search_ms = 9.784,
+            .link_audit_ms = 1.520,
+            .inventory_ms = 0.815,
+            .stage_commit_ms = 0.820,
+            .checks_ms = 21.164,
+            .claims_ms = 1.151,
+            .touches_ms = 4.044,
+            .proof_pack_ms = 8.345,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2398,23 +2412,24 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-cascade",
-            .wall_ms = 152.0,
-            .timings_total_ms = 148.0,
-            .scan_ms = 1.21,
-            .parse_ms = 7.09,
-            .graph_validate_ms = 0.25,
-            .dependency_resolve_ms = 4.57,
-            .fingerprint_ms = 12.50,
-            .dependency_expand_ms = 0.146, // post-#1236 (~0.0038 vs render)
-            .render_ms = 38.65,
+            .wall_ms = 110.0,
+            .timings_total_ms = 106.38,
+            .scan_ms = 1.354,
+            .parse_ms = 8.724,
+            .graph_validate_ms = 0.339,
+            .dependency_resolve_ms = 5.525,
+            .fingerprint_ms = 14.297,
+            .dependency_expand_ms = 0.132, // post-#1236 (~0.0033 vs post-#1238 render)
+            .render_ms = 20.863,
             .heading_harvest_ms = 0.005,
-            .search_ms = 10.43,
-            .link_audit_ms = 3.78,
-            .inventory_ms = 3.91,
-            .checks_ms = 19.43,
-            .claims_ms = 0.92,
-            .touches_ms = 3.07,
-            .proof_pack_ms = 7.74,
+            .search_ms = 9.784,
+            .link_audit_ms = 1.520,
+            .inventory_ms = 0.815,
+            .stage_commit_ms = 1.067,
+            .checks_ms = 21.164,
+            .claims_ms = 1.151,
+            .touches_ms = 4.044,
+            .proof_pack_ms = 8.345,
         });
         try samples.append(a, .{
             .profile = "parent",
@@ -2422,23 +2437,24 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-include",
-            .wall_ms = 125.0,
-            .timings_total_ms = 120.7,
-            .scan_ms = 1.21,
-            .parse_ms = 7.09,
-            .graph_validate_ms = 0.25,
-            .dependency_resolve_ms = 4.57,
-            .fingerprint_ms = 12.50,
-            .dependency_expand_ms = 0.00032, // post-#1236 all-dirty short-circuit (~0.0000083 vs render)
-            .render_ms = 38.78,
+            .wall_ms = 185.0,
+            .timings_total_ms = 181.64,
+            .scan_ms = 1.354,
+            .parse_ms = 8.724,
+            .graph_validate_ms = 0.339,
+            .dependency_resolve_ms = 5.525,
+            .fingerprint_ms = 10.215,
+            .dependency_expand_ms = 0.00032, // post-#1236 all-dirty short-circuit
+            .render_ms = 39.830,
             .heading_harvest_ms = 0.005,
-            .search_ms = 10.43,
-            .link_audit_ms = 3.78,
-            .inventory_ms = 3.91,
-            .checks_ms = 19.43,
-            .claims_ms = 0.92,
-            .touches_ms = 3.07,
-            .proof_pack_ms = 7.74,
+            .search_ms = 9.784,
+            .link_audit_ms = 1.520,
+            .inventory_ms = 0.815,
+            .stage_commit_ms = 55.279,
+            .checks_ms = 21.164,
+            .claims_ms = 1.151,
+            .touches_ms = 4.044,
+            .proof_pack_ms = 8.345,
         });
         try samples.append(a, .{
             .profile = "full-nav",
@@ -2446,22 +2462,23 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "cold",
-            .wall_ms = 40.0,
-            .timings_total_ms = 38.0,
+            .wall_ms = 45.0,
+            .timings_total_ms = 42.77,
             .scan_ms = 0.30,
-            .parse_ms = 1.50,
-            .graph_validate_ms = 0.05,
-            .dependency_resolve_ms = 0.90,
-            .fingerprint_ms = 1.60,
-            .render_ms = 8.13,
+            .parse_ms = 1.760,
+            .graph_validate_ms = 0.06,
+            .dependency_resolve_ms = 1.10,
+            .fingerprint_ms = 2.00,
+            .render_ms = 10.193,
             .heading_harvest_ms = 0.005,
-            .search_ms = 4.14,
-            .link_audit_ms = 3.28,
-            .inventory_ms = 1.00,
-            .checks_ms = 13.73,
+            .search_ms = 4.112,
+            .link_audit_ms = 3.037,
+            .inventory_ms = 0.30,
+            .stage_commit_ms = 0.031,
+            .checks_ms = 14.963,
             .claims_ms = 0.25,
-            .touches_ms = 0.70,
-            .proof_pack_ms = 1.91,
+            .touches_ms = 0.85,
+            .proof_pack_ms = 2.065,
         });
         try samples.append(a, .{
             .profile = "full-nav",
@@ -2469,23 +2486,24 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .iteration = it,
             .warmup = false,
             .scenario = "incremental-leaf",
-            .wall_ms = 30.0,
-            .timings_total_ms = 28.0,
+            .wall_ms = 35.0,
+            .timings_total_ms = 33.0,
             .scan_ms = 0.30,
-            .parse_ms = 1.50,
-            .graph_validate_ms = 0.05,
-            .dependency_resolve_ms = 0.90,
-            .fingerprint_ms = 2.50,
+            .parse_ms = 1.760,
+            .graph_validate_ms = 0.06,
+            .dependency_resolve_ms = 1.10,
+            .fingerprint_ms = 2.90,
             .dependency_expand_ms = 0.02,
-            .render_ms = 0.269,
+            .render_ms = 0.247,
             .heading_harvest_ms = 0.005,
-            .search_ms = 4.14,
-            .link_audit_ms = 3.28,
-            .inventory_ms = 1.00,
-            .checks_ms = 13.73,
+            .search_ms = 4.112,
+            .link_audit_ms = 3.037,
+            .inventory_ms = 0.30,
+            .stage_commit_ms = 0.80,
+            .checks_ms = 14.963,
             .claims_ms = 0.25,
-            .touches_ms = 0.70,
-            .proof_pack_ms = 1.91,
+            .touches_ms = 0.85,
+            .proof_pack_ms = 2.065,
         });
     }
 
@@ -2513,7 +2531,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
     };
 }
 
-test "checked-in CI baseline parses and rejects realistic regressions (graph_validate, #1236 dependency_expand, #1206 output_reads, 2x leaf-total, 30x scaling)" {
+test "checked-in CI baseline parses and rejects realistic regressions (graph_validate, #1236 dependency_expand, #1206/#1211 counters, synthetic parse, 2x leaf-total, 30x scaling)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2524,11 +2542,12 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
     try std.testing.expectEqual(@as(usize, 3), base.corpora.len);
     try std.testing.expectEqual(@as(usize, 4), base.required_phases.len);
 
-    // Baseline-matching synthetic report must pass 100%.
+    // Baseline-matching synthetic report must pass 100% (108/108).
     {
         const ok_report = try makeCheckedInSyntheticReport(a, base);
         const verdict = try evaluateGate(a, base, ok_report, .{});
         try std.testing.expect(verdict.ok);
+        try std.testing.expectEqual(@as(usize, 108), verdict.total_checks);
     }
 
     // 1. Pre-optimization graph_validate regression (a9096ecd: 0.0173 macOS / 0.0298 Ubuntu) must FAIL.
@@ -2550,13 +2569,13 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
         try std.testing.expect(failed_gv);
     }
 
-    // 2. Realistic 2x incremental-leaf total regression (from local 0.57 -> 1.14 or Ubuntu 0.73 -> 1.45) must FAIL.
+    // 2. Realistic 2x incremental-leaf total regression (from 0.66 -> 1.32 or 0.72 -> 1.44) must FAIL.
     {
         var reg = try makeCheckedInSyntheticReport(a, base);
         const samples = try a.dupe(ReportSample, reg.samples);
         for (samples) |*s| {
             if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-leaf")) {
-                s.timings_total_ms = 122.8 * 1.14; // 2x local 0.57 baseline
+                s.timings_total_ms = 118.49 * 1.32;
             }
         }
         reg.samples = samples;
@@ -2575,7 +2594,7 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
         const samples = try a.dupe(ReportSample, reg.samples);
         for (samples) |*s| {
             if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
-                s.render_ms = 3.05 * 30.0; // 30x scaling from 50p -> 500p
+                s.render_ms = 3.616 * 30.0; // 30x scaling from 50p -> 500p
             }
         }
         reg.samples = samples;
@@ -2596,12 +2615,12 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
         for (samples) |*s| {
             if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade")) {
                 const old_de = s.dependency_expand_ms.?;
-                const new_de = 38.53 * 0.1449;
+                const new_de = 40.046 * 0.1449;
                 s.dependency_expand_ms = new_de;
                 s.timings_total_ms = s.timings_total_ms.? + (new_de - old_de);
             } else if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-include")) {
                 const old_de = s.dependency_expand_ms.?;
-                const new_de = 38.53 * 1.2512;
+                const new_de = 40.046 * 1.2512;
                 s.dependency_expand_ms = new_de;
                 s.timings_total_ms = s.timings_total_ms.? + (new_de - old_de);
             }
@@ -2652,5 +2671,62 @@ test "checked-in CI baseline parses and rejects realistic regressions (graph_val
         try std.testing.expect(failed_cold_reads);
         try std.testing.expect(failed_leaf_reads);
         try std.testing.expect(failed_leaf_hashes);
+    }
+
+    // 6. Pre-#1238 (#1211) incremental-cascade unchanged-page-reuse counter regression must FAIL.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const sums = try a.dupe(ReportSummary, reg.summaries);
+        for (sums) |*s| {
+            if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade") and std.mem.eql(u8, s.metric, "output_reads")) {
+                s.max = 1523;
+                s.median = 1523;
+                s.min = 1523;
+            } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade") and std.mem.eql(u8, s.metric, "output_hashes")) {
+                s.max = 1519;
+                s.median = 1519;
+                s.min = 1519;
+            } else if (s.pages == 500 and std.mem.eql(u8, s.scenario, "incremental-cascade") and std.mem.eql(u8, s.metric, "committed_files")) {
+                s.max = 504;
+                s.median = 504;
+                s.min = 504;
+            }
+        }
+        reg.summaries = sums;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_casc_reads = false;
+        var failed_casc_hashes = false;
+        var failed_casc_commits = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-incremental-cascade-output_reads") and !ch.ok) failed_casc_reads = true;
+            if (std.mem.eql(u8, ch.id, "parent-500-incremental-cascade-output_hashes") and !ch.ok) failed_casc_hashes = true;
+            if (std.mem.eql(u8, ch.id, "parent-500-incremental-cascade-committed_files") and !ch.ok) failed_casc_commits = true;
+        }
+        try std.testing.expect(failed_casc_reads);
+        try std.testing.expect(failed_casc_hashes);
+        try std.testing.expect(failed_casc_commits);
+    }
+
+    // 7. Synthetic 2x parse regression on parent:500 cold must FAIL recalibrated parse-vs-render.
+    {
+        var reg = try makeCheckedInSyntheticReport(a, base);
+        const samples = try a.dupe(ReportSample, reg.samples);
+        for (samples) |*s| {
+            if (!s.warmup and s.pages == 500 and std.mem.eql(u8, s.scenario, "cold")) {
+                const old_parse = s.parse_ms.?;
+                const new_parse = old_parse * 2.0; // 0.2179 -> 0.4357 > limit 0.4209
+                s.parse_ms = new_parse;
+                s.timings_total_ms = s.timings_total_ms.? + (new_parse - old_parse);
+            }
+        }
+        reg.samples = samples;
+        const verdict = try evaluateGate(a, base, reg, .{});
+        try std.testing.expect(!verdict.ok);
+        var failed_parse = false;
+        for (verdict.checks) |ch| {
+            if (std.mem.eql(u8, ch.id, "parent-500-cold-parse-vs-render") and !ch.ok) failed_parse = true;
+        }
+        try std.testing.expect(failed_parse);
     }
 }

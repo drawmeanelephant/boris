@@ -3,10 +3,10 @@
   "schema_version": 2,
   "name": "ci-gate-v2",
   "provenance": {
-    "updated_at_utc": "2026-12-09T03:00:43Z",
-    "commit": "017ad19dab5058d3369d65a0fe4fa065f689e0f8",
+    "updated_at_utc": "2026-12-09T03:57:57Z",
+    "commit": "08c4525f87d185e3e4154a7322d67db3ec10c870",
     "boris_version": "boris/2026.12.0",
-    "binary_sha256": "e77030c85d4a4ca43721019e195d09503f4fe7b33fb8e9a59111383846d1ed09",
+    "binary_sha256": "f221cf378560b1018878db37e82599aa19aab9203bd294614dee079da9a7fac5",
     "zig_version": "0.17.1",
     "optimization": "ReleaseFast",
     "jobs": 1,
@@ -16,12 +16,7 @@
     "measured_hosts": [
       {
         "os": "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
-        "cpu": "unspecified",
-        "logical_cpus": 4
-      },
-      {
-        "os": "Linux ip-10-0-133-36 7.0.0-1018-aws #19-Ubuntu SMP PREEMPT Tue Nov 10 20:30:58 UTC 2026 x86_64 GNU/Linux",
-        "cpu": "Intel(R) Xeon(R) 6975P-C",
+        "cpu": "AMD EPYC 7763 64-Core Processor",
         "logical_cpus": 4
       },
       {
@@ -30,7 +25,7 @@
         "logical_cpus": 10
       }
     ],
-    "update_reason": "Tighten post-#1236 (#1207) dependency_expand phase ratios and post-#1237 (#1206) deterministic output_reads/output_hashes counters from integrated main (017ad19dab50) + ubuntu-latest AWS run 48213289188; remove sub-microsecond parent-include-dependency-expand-50-to-500 scaling check (108-125 ns 50p denominator); re-anchor cold-fingerprint-vs-render and cold-touches-vs-render to AWS observation with tighter multipliers (1.30x/1.35x) to cover observed Azure-vs-AWS runner-composition shift (+40.5%/+54.1%)",
+    "update_reason": "Recalibrate post-#1238 (#1211 small-file commit optimization) baseline from multi-host clean ReleaseFast runs (ubuntu-latest Azure EPYC 7763 CI run 48224265487 + two Apple M4 runs at 08c4525f): tighten incremental-cascade deterministic counters (output_reads 1523->1024, output_hashes 1519->1020, committed_files 504->5), tighten post-#1237/#1238 Linux ratios (link_audit, inventory, cold-render-vs-parse, full-nav, scaling), add stage_commit to required_phases across all 4 scenarios, and re-anchor render-denominator-shifted phase ratios (render_ms -25.6% Linux / -37% macOS) while keeping AWS Xeon runner headroom on fingerprint/touches (1.60x/1.70x) and tight regression sensitivity on graph_validate (1.50x+0.004) and parse-vs-render (1.35x+0.015)",
     "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh`, then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report .zig-cache/benchmark-gate/report.json --baseline tools/benchmark/baselines/ci-gate-v2.json --reason \"<why>\"`. Loosening any check is refused by default: pass `--only-tighten` after an optimization win, `--keep-slower` when consciously merging across host classes, or `--allow-loosen` only for a deliberate re-anchor. Never loosen a baseline to mask an unexplained regression."
   },
   "host_assumptions": {
@@ -74,6 +69,7 @@
         "search",
         "link_audit",
         "inventory",
+        "stage_commit",
         "checks",
         "claims",
         "touches",
@@ -94,6 +90,7 @@
         "search",
         "link_audit",
         "inventory",
+        "stage_commit",
         "checks",
         "claims",
         "touches",
@@ -114,6 +111,7 @@
         "search",
         "link_audit",
         "inventory",
+        "stage_commit",
         "checks",
         "claims",
         "touches",
@@ -134,6 +132,7 @@
         "search",
         "link_audit",
         "inventory",
+        "stage_commit",
         "checks",
         "claims",
         "touches",
@@ -380,7 +379,7 @@
       "metric": "output_reads",
       "unit": "count",
       "comparator": "max",
-      "baseline": 1523,
+      "baseline": 1024,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -391,7 +390,7 @@
       "metric": "output_hashes",
       "unit": "count",
       "comparator": "max",
-      "baseline": 1519,
+      "baseline": 1020,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -402,7 +401,7 @@
       "metric": "committed_files",
       "unit": "count",
       "comparator": "max",
-      "baseline": 504,
+      "baseline": 5,
       "tolerance": 0,
       "tolerance_pct": 0
     },
@@ -661,7 +660,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0312,
+      "baseline": 0.0338,
       "max_multiplier": 1.6,
       "additive_floor": 0.01
     },
@@ -676,8 +675,8 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1834,
-      "max_multiplier": 1.45,
+      "baseline": 0.3007,
+      "max_multiplier": 1.35,
       "additive_floor": 0.015
     },
     {
@@ -691,7 +690,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 6.1466,
+      "baseline": 4.5888,
       "max_multiplier": 1.55,
       "additive_floor": 0.25
     },
@@ -706,9 +705,9 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0025,
-      "max_multiplier": 2,
-      "additive_floor": 0.01
+      "baseline": 0.0085,
+      "max_multiplier": 1.5,
+      "additive_floor": 0.004
     },
     {
       "id": "parent-500-cold-dependency-resolve-vs-render",
@@ -721,7 +720,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1186,
+      "baseline": 0.1381,
       "max_multiplier": 1.5,
       "additive_floor": 0.015
     },
@@ -736,8 +735,8 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2722,
-      "max_multiplier": 1.3,
+      "baseline": 0.2497,
+      "max_multiplier": 1.6,
       "additive_floor": 0.015
     },
     {
@@ -751,7 +750,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2706,
+      "baseline": 0.2447,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -766,7 +765,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0976,
+      "baseline": 0.0382,
       "max_multiplier": 1.5,
       "additive_floor": 0.015
     },
@@ -781,7 +780,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1006,
+      "baseline": 0.0204,
       "max_multiplier": 1.5,
       "additive_floor": 0.015
     },
@@ -796,7 +795,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.5031,
+      "baseline": 0.5286,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -811,7 +810,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0237,
+      "baseline": 0.0289,
       "max_multiplier": 1.6,
       "additive_floor": 0.01
     },
@@ -826,8 +825,8 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.1223,
-      "max_multiplier": 1.35,
+      "baseline": 0.101,
+      "max_multiplier": 1.7,
       "additive_floor": 0.015
     },
     {
@@ -841,7 +840,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.2005,
+      "baseline": 0.2084,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -856,7 +855,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0097,
+      "baseline": 0.0088,
       "max_multiplier": 1.75,
       "additive_floor": 0.008
     },
@@ -871,7 +870,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0016,
+      "baseline": 0.0013,
       "max_multiplier": 2,
       "additive_floor": 0.005
     },
@@ -886,7 +885,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.3223,
+      "baseline": 0.3581,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -901,7 +900,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.7255,
+      "baseline": 0.722,
       "max_multiplier": 1.35,
       "additive_floor": 0.05
     },
@@ -916,7 +915,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0038,
+      "baseline": 0.0033,
       "max_multiplier": 2,
       "additive_floor": 0.01
     },
@@ -931,7 +930,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.3221,
+      "baseline": 0.3667,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -961,7 +960,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.0331,
+      "baseline": 0.0242,
       "max_multiplier": 1.6,
       "additive_floor": 0.01
     },
@@ -976,7 +975,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.5091,
+      "baseline": 0.4038,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -991,7 +990,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.4039,
+      "baseline": 0.2983,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     },
@@ -1006,7 +1005,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 1.6817,
+      "baseline": 1.467,
       "max_multiplier": 1.45,
       "additive_floor": 0.05
     },
@@ -1021,7 +1020,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 0.235,
+      "baseline": 0.2026,
       "max_multiplier": 1.45,
       "additive_floor": 0.015
     }
@@ -1037,7 +1036,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.7201,
+      "baseline": 10.1348,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1051,7 +1050,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 12.6602,
+      "baseline": 11.0741,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1065,7 +1064,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.2523,
+      "baseline": 8.5675,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1079,7 +1078,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.1283,
+      "baseline": 9.791,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1093,7 +1092,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.7308,
+      "baseline": 4.2729,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1107,7 +1106,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.0038,
+      "baseline": 8.7763,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1121,7 +1120,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 6.5816,
+      "baseline": 6.4445,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1135,7 +1134,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.9745,
+      "baseline": 9.1124,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1149,7 +1148,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.2283,
+      "baseline": 10.4883,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1163,7 +1162,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 7.6182,
+      "baseline": 7.5076,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1177,7 +1176,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.2929,
+      "baseline": 10.7768,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1191,7 +1190,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 12.5571,
+      "baseline": 9.5198,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1205,7 +1204,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 8.9518,
+      "baseline": 7.7779,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1219,7 +1218,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 12.5313,
+      "baseline": 10.9299,
       "max_multiplier": 1.6,
       "additive_floor": 2
     },
@@ -1233,7 +1232,7 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 9.2892,
+      "baseline": 8.8574,
       "max_multiplier": 1.6,
       "additive_floor": 2
     }
