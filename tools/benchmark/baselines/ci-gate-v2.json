@@ -3,8 +3,8 @@
   "schema_version": 2,
   "name": "ci-gate-v2",
   "provenance": {
-    "updated_at_utc": "2026-12-09T02:05:01Z",
-    "commit": "cf7e7bb81a1492deaaa4eac389fa0441e55f9442",
+    "updated_at_utc": "2026-12-09T02:24:30Z",
+    "commit": "5712c3bb32f4d860de860f7178e42675b92ed309",
     "boris_version": "boris/2026.12.0",
     "binary_sha256": "39bab48a776711ad2ef8ca720149ec0333497232a9f6d9d4ed32ebf39d9bb39f",
     "zig_version": "0.17.1",
@@ -16,7 +16,7 @@
     "measured_hosts": [
       {
         "os": "Linux runnervm5g69j 7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64 GNU/Linux",
-        "cpu": "unspecified (ubuntu-latest run 48202780360)",
+        "cpu": "unspecified",
         "logical_cpus": 4
       },
       {
@@ -25,7 +25,7 @@
         "logical_cpus": 10
       }
     ],
-    "update_reason": "Schema v2 paired-ratio migration and tightening from integrated main (after #1225/#1226/#1229/#1234) calibrated with Ubuntu CI run 48202780360 raw dispersion and local ReleaseFast measurement; parent-500-cold-graph-validate-vs-render tightened to post-#1225/#1226/#1229 integrated measurement.",
+    "update_reason": "Calibrate schema v2 cross-host baseline from ubuntu-latest run 48202780360 + clean integrated main (5712c3bb32f4 after #1225/#1226/#1229/#1234); tighten graph_validate to post-optimization integrated measurement (0.0025)",
     "update_procedure": "On a clean ReleaseFast checkout, run `bash scripts/gate-benchmark.sh`, then run `./tools/benchmark/zig-out/bin/boris-benchmark update-baseline --report .zig-cache/benchmark-gate/report.json --baseline tools/benchmark/baselines/ci-gate-v2.json --reason \"<why>\"`. Loosening any check is refused by default: pass `--only-tighten` after an optimization win, `--keep-slower` when consciously merging across host classes, or `--allow-loosen` only for a deliberate re-anchor. Never loosen a baseline to mask an unexplained regression."
   },
   "host_assumptions": {
@@ -686,7 +686,7 @@
       "pairing": "per_iteration",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 6.0318,
+      "baseline": 6.1466,
       "max_multiplier": 1.55,
       "additive_floor": 0.25
     },
@@ -702,7 +702,7 @@
       "statistic": "median",
       "unit": "ratio",
       "baseline": 0.0025,
-      "max_multiplier": 2.0,
+      "max_multiplier": 2,
       "additive_floor": 0.01
     },
     {
@@ -867,7 +867,7 @@
       "statistic": "median",
       "unit": "ratio",
       "baseline": 0.0021,
-      "max_multiplier": 2.0,
+      "max_multiplier": 2,
       "additive_floor": 0.005
     },
     {
@@ -1034,7 +1034,7 @@
       "unit": "ratio",
       "baseline": 9.7201,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-render-50-to-500",
@@ -1048,7 +1048,7 @@
       "unit": "ratio",
       "baseline": 12.6602,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-search-50-to-500",
@@ -1062,7 +1062,7 @@
       "unit": "ratio",
       "baseline": 9.2523,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-link-audit-50-to-500",
@@ -1076,7 +1076,7 @@
       "unit": "ratio",
       "baseline": 10.1283,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-inventory-50-to-500",
@@ -1090,7 +1090,7 @@
       "unit": "ratio",
       "baseline": 8.7308,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-checks-50-to-500",
@@ -1104,7 +1104,7 @@
       "unit": "ratio",
       "baseline": 9.0038,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-proof-pack-50-to-500",
@@ -1118,7 +1118,7 @@
       "unit": "ratio",
       "baseline": 6.5816,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cold-total-50-to-500",
@@ -1132,7 +1132,7 @@
       "unit": "ratio",
       "baseline": 9.9745,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-leaf-fingerprint-50-to-500",
@@ -1144,9 +1144,9 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.7793,
+      "baseline": 10.2283,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-leaf-total-50-to-500",
@@ -1160,7 +1160,7 @@
       "unit": "ratio",
       "baseline": 7.6182,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cascade-fingerprint-50-to-500",
@@ -1172,9 +1172,9 @@
       "pairing": "unpaired_summary",
       "statistic": "median",
       "unit": "ratio",
-      "baseline": 10.295,
+      "baseline": 10.2929,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cascade-render-50-to-500",
@@ -1188,7 +1188,7 @@
       "unit": "ratio",
       "baseline": 12.5571,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-cascade-total-50-to-500",
@@ -1202,7 +1202,7 @@
       "unit": "ratio",
       "baseline": 8.9518,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-include-dependency-expand-50-to-500",
@@ -1216,7 +1216,7 @@
       "unit": "ratio",
       "baseline": 96.8011,
       "max_multiplier": 1.5,
-      "additive_floor": 5.0
+      "additive_floor": 5
     },
     {
       "id": "parent-include-render-50-to-500",
@@ -1230,7 +1230,7 @@
       "unit": "ratio",
       "baseline": 12.5313,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     },
     {
       "id": "parent-include-total-50-to-500",
@@ -1244,7 +1244,7 @@
       "unit": "ratio",
       "baseline": 10.7988,
       "max_multiplier": 1.6,
-      "additive_floor": 2.0
+      "additive_floor": 2
     }
   ]
 }
