@@ -411,14 +411,17 @@ jobs:
           echo "release-html-smoke result: ${release_html_smoke}"
           echo "benchmark-gate result: ${benchmark_gate}"
           failed_lanes=""
-          non_exec_lanes=""
+          abandoned_lanes=""
+          cancelled_lanes=""
           other_failed_lanes=""
           record_failure() {
             lane="$1"
             result="$2"
             failed_lanes="${failed_lanes:+${failed_lanes}, }${lane}=${result}"
-            if [ "${result}" = "abandoned" ] || [ "${result}" = "cancelled" ]; then
-              non_exec_lanes="${non_exec_lanes:+${non_exec_lanes}, }${lane}=${result}"
+            if [ "${result}" = "abandoned" ]; then
+              abandoned_lanes="${abandoned_lanes:+${abandoned_lanes}, }${lane}=${result}"
+            elif [ "${result}" = "cancelled" ]; then
+              cancelled_lanes="${cancelled_lanes:+${cancelled_lanes}, }${lane}=${result}"
             else
               other_failed_lanes="${other_failed_lanes:+${other_failed_lanes}, }${lane}=${result}"
             fi
@@ -439,13 +442,13 @@ jobs:
           # if it fails, those lanes skip and the skips read green below, so a
           # failed `changes` must fail the aggregate outright.
           [ "${changes}" = "success" ] || record_failure "changes" "${changes}"
-          if [ -n "${non_exec_lanes}" ]; then
-            if [ -n "${other_failed_lanes}" ]; then
-              echo "::error::Required CI lane(s) failed (${other_failed_lanes}) and lane(s) did not execute (${non_exec_lanes}). Hosted-runner capacity non-execution ('The job was not acquired by Runner of type hosted even after multiple attempts') does not clear product failures; inspect zero-step child annotations and retry only after confirming no product lane failed."
-            else
-              echo "::error::Required CI lane(s) did not execute (${non_exec_lanes}) while no other required lane reported a product failure. On macos-latest this commonly indicates GitHub hosted-runner capacity exhaustion (check-run annotation: 'The job was not acquired by Runner of type hosted even after multiple attempts') rather than a product failure. Inspect zero-step child annotations and retry only after confirming no product lane failed."
-            fi
-          elif [ -n "${other_failed_lanes}" ]; then
+          if [ -n "${abandoned_lanes}" ]; then
+            echo "::error::Required CI lane(s) abandoned before execution (${abandoned_lanes}). On macos-latest this commonly indicates GitHub hosted-runner capacity exhaustion (check-run annotation: 'The job was not acquired by Runner of type hosted even after multiple attempts') rather than a product failure. Inspect zero-step child annotations and retry only after confirming no product lane failed."
+          fi
+          if [ -n "${cancelled_lanes}" ]; then
+            echo "::error::Required CI lane(s) cancelled before completion (${cancelled_lanes}). Cancellation has several causes with opposite meanings: concurrency supersession of lanes that may already have executed, manual cancellation, or pre-assignment hosted-runner acquisition failure. Do not assume capacity: inspect each child job's steps and annotations (a zero-step job with no runner and the annotation 'The job was not acquired by Runner of type hosted even after multiple attempts' is the capacity signature). Retry only after confirming no product lane failed."
+          fi
+          if [ -n "${other_failed_lanes}" ]; then
             echo "::error::Required CI lane(s) did not succeed: ${other_failed_lanes}."
           fi
           [ -z "${failed_lanes}" ]

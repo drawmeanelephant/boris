@@ -14,8 +14,23 @@
 # Optional offline test seam (unused in GitHub Actions):
 #   CI_RETRY_FIXTURE_DIR       Directory with run.json, jobs.json, optional
 #                              branch.json / branch.404 / branch.error, and
-#                              annotations-<check_run_id>.json
+#                              annotations-<check_run_id>.json. Optional
+#                              run.final.json / branch.final.json /
+#                              branch.final.error simulate state at the
+#                              pre-POST revalidation moment (falling back to
+#                              the initial files), so tests can move the
+#                              branch or advance the attempt between
+#                              classification and POST.
 #   CI_RETRY_FIXTURE_POST_LOG  File path to record POST endpoint in fixture mode
+#
+# Residual race, honestly documented: the pre-POST revalidation narrows the
+# supersession window from minutes (annotation fetching) to the sub-second
+# gap between revalidation and the rerun request being queued, but the check
+# and the rerun cannot be atomic. In the worst remaining case a stale partial
+# rerun shares the per-ref CI concurrency group with a fresh current-head run
+# and may cancel in-progress lanes. That outcome never converts non-execution
+# into green: the fresh run's casualty surfaces as infrastructure evidence
+# and is itself retriable, and no product failure is ever retried away.
 #
 # Compatible with both macOS /bin/bash (3.2) and Linux bash (5.x).
 # Exit codes: 0 = evaluated (retried, dry-run eligible, or declined);
@@ -92,13 +107,20 @@ fetch_branch_sha() {
   : >"$out_err_file"
 
   if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
-    if [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.json" ]]; then
-      jq -r '.commit.sha // ""' "${CI_RETRY_FIXTURE_DIR}/branch.json" >"$out_sha_file"
+    local fx_prefix="branch"
+    if [[ "${4:-initial}" == "final" ]] \
+      && { [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.final.json" ]] \
+        || [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.final.error" ]] \
+        || [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.final.404" ]]; }; then
+      fx_prefix="branch.final"
+    fi
+    if [[ -f "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" ]]; then
+      jq -r '.commit.sha // ""' "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.json" >"$out_sha_file"
       [[ -s "$out_sha_file" ]] && return 0
-      printf 'fixture branch.json missing .commit.sha\n' >"$out_err_file"
+      printf 'fixture %s missing .commit.sha\n' "${fx_prefix}.json" >"$out_err_file"
       return 1
-    elif [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.error" ]]; then
-      cp "${CI_RETRY_FIXTURE_DIR}/branch.error" "$out_err_file"
+    elif [[ -f "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.error" ]]; then
+      cp "${CI_RETRY_FIXTURE_DIR}/${fx_prefix}.error" "$out_err_file"
       return 1
     else
       printf 'Branch not found (HTTP 404)\n' >"$out_err_file"
@@ -192,6 +214,63 @@ request_partial_rerun() {
   if ! gh api -X POST "$endpoint" >/dev/null 2>"$err_file"; then
     die "failed to request partial rerun via POST ${endpoint}: $(sanitize_inline "$(cat "$err_file")")"
   fi
+}
+
+# Revalidates run attempt/state and same-repo branch head immediately before
+# the rerun POST, so a stale automatic retry cannot revive work superseded
+# during classification. Prints the failure reason on stdout and returns 1
+# when revalidation fails; returns 0 only when nothing moved.
+revalidate_before_post() {
+  local expected_branch="$1" expected_sha="$2"
+  local final_run="${TMPDIR_WORK}/run-final.json"
+  local final_err="${TMPDIR_WORK}/run-final.err"
+
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    if [[ -f "${CI_RETRY_FIXTURE_DIR}/run.final.json" ]]; then
+      cp "${CI_RETRY_FIXTURE_DIR}/run.final.json" "$final_run"
+    else
+      cp "${CI_RETRY_FIXTURE_DIR}/run.json" "$final_run"
+    fi
+  else
+    if ! gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" >"$final_run" 2>"$final_err"; then
+      printf 'could not re-fetch run metadata before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$final_err")")"
+      return 1
+    fi
+  fi
+
+  local final_attempt final_status final_conclusion
+  final_attempt="$(jq -r '.run_attempt // ""' "$final_run")"
+  final_status="$(jq -r '.status // ""' "$final_run")"
+  final_conclusion="$(jq -r '.conclusion // ""' "$final_run")"
+
+  if [[ "$final_attempt" != "$RUN_ATTEMPT" ]]; then
+    printf 'run attempt advanced from %s to %s before POST (another rerun already started); declining' "$RUN_ATTEMPT" "${final_attempt:-<empty>}"
+    return 1
+  fi
+  if [[ "$final_status" != "completed" || "$final_conclusion" != "failure" ]]; then
+    printf 'run state changed before POST (status=%s conclusion=%s); declining conservatively' "${final_status:-<empty>}" "${final_conclusion:-<empty>}"
+    return 1
+  fi
+
+  local final_sha_file="${TMPDIR_WORK}/branch-final.sha"
+  local final_berr="${TMPDIR_WORK}/branch-final.err"
+  local branch_rc branch_sha
+  fetch_branch_sha "$expected_branch" "$final_sha_file" "$final_berr" final && branch_rc=0 || branch_rc=$?
+  if [[ $branch_rc -eq 0 ]]; then
+    branch_sha="$(cat "$final_sha_file")"
+    if [[ "$branch_sha" != "$expected_sha" ]]; then
+      printf 'branch moved from %s to %s between classification and POST (superseded); declining' "$expected_sha" "$branch_sha"
+      return 1
+    fi
+  elif [[ $branch_rc -eq 4 ]]; then
+    printf 'branch no longer exists at revalidation time (merged or deleted); declining'
+    return 1
+  else
+    printf 'could not re-resolve branch before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$final_berr")")"
+    return 1
+  fi
+
+  return 0
 }
 
 emit_summary() {
@@ -373,8 +452,13 @@ main() {
   local decision=""
   if [[ "$leaf_eligible" == "true" ]] && [[ ${#guard_blocks[@]} -eq 0 ]]; then
     if [[ "$APPLY_MODE" == "true" ]]; then
-      request_partial_rerun
-      decision="APPLIED: requested partial rerun via POST ${rerun_endpoint}"
+      local revalidate_reason
+      if revalidate_reason="$(revalidate_before_post "$head_branch" "$head_sha")"; then
+        request_partial_rerun
+        decision="APPLIED: requested partial rerun via POST ${rerun_endpoint} after pre-POST revalidation"
+      else
+        decision="DECLINED: pre-POST revalidation failed: ${revalidate_reason} (no rerun requested)"
+      fi
     else
       decision="DRY-RUN ELIGIBLE: would request partial rerun via POST ${rerun_endpoint}"
     fi
