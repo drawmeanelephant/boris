@@ -471,6 +471,18 @@ Tokens are bounded to 16 KiB at this layer. DPoP nonces use the RFC header-value
 alphabet and are bounded to 1 KiB. These bounds are rejection rules, not
 truncation rules.
 
+### Algorithm boundary
+
+ES256 is the interoperable DPoP algorithm required by the current AT Protocol
+OAuth profile, not a Boris-selected preference. A proof authenticates one
+request or token use; it does not encrypt the request, token, or record payload.
+A post-quantum migration must use a recognized post-quantum JOSE algorithm,
+negotiate that algorithm from authorization-server metadata, and retain the
+mandatory ES256 baseline. Until such an algorithm exists and is advertised, a
+Boris-only replacement cannot interoperate with servers. A migration must
+update this contract and fixtures in the same change and never smuggle an
+unregistered `alg` value into a proof.
+
 ## Interactive client profile
 
 The first host integration is a native public client with authorization code,
