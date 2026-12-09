@@ -181,10 +181,14 @@ fetch_attempt_jobs_json() {
     fi
   fi
   if ! jq -s -e '
-    # Mathematical-integer contract: integral within safe range; input
-    # spelling (3e0 vs 3) is irrelevant because values are canonically
-    # reserialized before shell consumers. Coherent under both jq flavors.
-    def isint: (type == "number") and (. == floor) and (. < 9007199254740993) and (. > -9007199254740993);
+    # Mathematical-integer contract: integral within +/-2^52 (exactly
+    # representable in both jq numeric flavors); every numeric is canonically
+    # reserialized before crossing into shell. Residual documented limitation:
+    # jq parses before validation, so on double-precision builds a near-integer
+    # fractional spelling collapses at parse time and is then coherently
+    # treated as that integer within that flavor — uniqueness checks catch
+    # resulting collisions. Real serializers emit canonical integer spellings.
+    def isint: (type == "number") and (. == floor) and (. < 4503599627370496) and (. > -4503599627370496);
     def jobok: type == "object"
       and (has("id")) and (.id | isint)
       and (has("name")) and ((.name | type) == "string")
@@ -299,7 +303,7 @@ revalidate_before_post() {
     return 1
   fi
   local final_attempt final_status final_conclusion
-  final_attempt="$(jq -r '.run_attempt // ""' "$final_run")"
+  final_attempt="$(jq -r '(.run_attempt // "") | if type == "number" then floor else . end' "$final_run")"
   final_status="$(jq -r '.status // ""' "$final_run")"
   final_conclusion="$(jq -r '.conclusion // ""' "$final_run")"
 
@@ -368,7 +372,7 @@ revalidate_before_post() {
   # does not exactly match a complete unpaginated result all decline.
   local newer_count newer_desc
   if ! newer_count="$(jq -e -r --argjson rn "$orig_run_number" --argjson rid "$RUN_ID" '
-    def isint: (type == "number") and (. == floor) and (. < 9007199254740993) and (. > -9007199254740993);
+    def isint: (type == "number") and (. == floor) and (. < 4503599627370496) and (. > -4503599627370496);
     if (type != "object") or ((.total_count | isint) | not) or ((.workflow_runs | type) != "array") then null
     elif (.workflow_runs | length) != .total_count then null
     elif ([.workflow_runs[] | select(type != "object" or ((.id | isint) | not) or ((.run_number | isint) | not) or ((.status | type) != "string"))] | length) > 0 then null
@@ -422,10 +426,10 @@ main() {
   run_name="$(jq -r '.name // ""' "$run_file")"
   run_status="$(jq -r '.status // ""' "$run_file")"
   run_conclusion="$(jq -r '.conclusion // ""' "$run_file")"
-  current_attempt="$(jq -r '.run_attempt // ""' "$run_file")"
+  current_attempt="$(jq -r '(.run_attempt // "") | if type == "number" then floor else . end' "$run_file")"
   run_event="$(jq -r '.event // ""' "$run_file")"
-  run_number="$(jq -r '.run_number // ""' "$run_file")"
-  workflow_id="$(jq -r '.workflow_id // ""' "$run_file")"
+  run_number="$(jq -r '(.run_number // "") | if type == "number" then floor else . end' "$run_file")"
+  workflow_id="$(jq -r '(.workflow_id // "") | if type == "number" then floor else . end' "$run_file")"
   head_branch="$(jq -r '.head_branch // ""' "$run_file")"
   head_sha="$(jq -r '.head_sha // ""' "$run_file")"
   head_repo="$(jq -r '.head_repository.full_name // ""' "$run_file")"
@@ -543,7 +547,7 @@ main() {
         and ((.runner_name // "") == "")
         and ((.labels // []) | any(. == $label))
       )
-    | {id, name, check_run_url}
+    | {id: (.id | floor), name, check_run_url}
   ' "$jobs_file" >"$cand_file" 2>>"$err_file"; then
     disqualifying_leaves+=("jobs response candidates could not be classified (jq error); declining conservatively")
     : >"$cand_file"
