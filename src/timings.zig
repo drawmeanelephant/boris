@@ -18,6 +18,12 @@
 //!   `proof_pack` are the HTML publication pipeline phases. Non-HTML modes
 //!   never record them; `dependency_expand` runs in every incremental HTML
 //!   build to attribute reverse-dependency expansion.
+//! - `evidence_state` measures publication evidence-reuse state validation
+//!   (before evidence derivation, unless `--refresh-evidence` is set) and
+//!   post-derivation state recording (on incremental builds), not evidence
+//!   derivation itself. It may aggregate disjoint pre-derivation and
+//!   post-derivation spans. When reuse succeeds, `checks`, `claims`,
+//!   `touches`, and `proof_pack` do not run and are omitted from `phases`.
 //!
 //! Counter semantics:
 //! - `page_reads`: number of page source file reads (load, dependency/shared
@@ -75,6 +81,7 @@ pub const Phase = enum {
     link_audit,
     inventory,
     stage_commit,
+    evidence_state,
     checks,
     claims,
     touches,
@@ -408,10 +415,12 @@ test "disjoint phases remain load-invariant under simulated scheduler contention
         .{ .phase = .link_audit, .work_ns = 600, .gap_ns = 50 },
         .{ .phase = .inventory, .work_ns = 400, .gap_ns = 50 },
         .{ .phase = .stage_commit, .work_ns = 250, .gap_ns = 50 },
+        .{ .phase = .evidence_state, .work_ns = 180, .gap_ns = 50 },
         .{ .phase = .checks, .work_ns = 300, .gap_ns = 50 },
         .{ .phase = .claims, .work_ns = 250, .gap_ns = 50 },
         .{ .phase = .touches, .work_ns = 200, .gap_ns = 50 },
-        .{ .phase = .proof_pack, .work_ns = 350, .gap_ns = 0 },
+        .{ .phase = .proof_pack, .work_ns = 350, .gap_ns = 50 },
+        .{ .phase = .evidence_state, .work_ns = 120, .gap_ns = 0 },
     };
     for (steps) |step| {
         recorder.start(step.phase);
@@ -428,6 +437,7 @@ test "disjoint phases remain load-invariant under simulated scheduler contention
     try std.testing.expect(recorder.sumPhaseNs() <= total);
     try std.testing.expectEqual(@as(u64, 550), recorder.phaseNs(.fingerprint));
     try std.testing.expectEqual(@as(u64, 75_000_000), recorder.phaseNs(.dependency_expand));
+    try std.testing.expectEqual(@as(u64, 300), recorder.phaseNs(.evidence_state));
 }
 
 fn simulateFunctionScopedGraphValidateBug(recorder: *Recorder, clk: *FakeClock) void {
@@ -662,7 +672,7 @@ test "renderJson reports only started phases in canonical order" {
     try std.testing.expect(unchanged_reuses_pos < stage_renames_pos);
 }
 
-test "renderJson places dependency_expand between fingerprint and render and stage_commit between inventory and checks" {
+test "renderJson places dependency_expand between fingerprint and render and stage_commit/evidence_state between inventory and checks" {
     const gpa = std.testing.allocator;
     var recorder = Recorder.init(std.testing.io);
     recorder.start(.fingerprint);
@@ -675,6 +685,8 @@ test "renderJson places dependency_expand between fingerprint and render and sta
     recorder.stop(.inventory);
     recorder.start(.stage_commit);
     recorder.stop(.stage_commit);
+    recorder.start(.evidence_state);
+    recorder.stop(.evidence_state);
     recorder.start(.checks);
     recorder.stop(.checks);
 
@@ -685,12 +697,14 @@ test "renderJson places dependency_expand between fingerprint and render and sta
     const render_pos = std.mem.indexOf(u8, bytes, "\"render\"").?;
     const inv_pos = std.mem.indexOf(u8, bytes, "\"inventory\"").?;
     const commit_pos = std.mem.indexOf(u8, bytes, "\"stage_commit\"").?;
+    const evidence_state_pos = std.mem.indexOf(u8, bytes, "\"evidence_state\"").?;
     const checks_pos = std.mem.indexOf(u8, bytes, "\"checks\"").?;
     try std.testing.expect(fp_pos < expand_pos);
     try std.testing.expect(expand_pos < render_pos);
     try std.testing.expect(render_pos < inv_pos);
     try std.testing.expect(inv_pos < commit_pos);
-    try std.testing.expect(commit_pos < checks_pos);
+    try std.testing.expect(commit_pos < evidence_state_pos);
+    try std.testing.expect(evidence_state_pos < checks_pos);
 }
 
 fn jsonFieldString(json: []const u8, field: []const u8) ![]const u8 {

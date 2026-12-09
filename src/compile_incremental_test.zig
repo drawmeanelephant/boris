@@ -1159,7 +1159,8 @@ test "incremental evidence reuse skips derivation and --refresh-evidence forces 
     }.go;
 
     // Unchanged tree + injected checks failure still succeeds: reuse skipped
-    // the derivation entirely.
+    // the derivation entirely while evidence-state validation stays attributed.
+    var reuse_rec = timings.Recorder.init(io);
     var reuse_options: CompileOptions = .{
         .content_root = content,
         .dist_dir = dist,
@@ -1167,19 +1168,40 @@ test "incremental evidence reuse skips derivation and --refresh-evidence forces 
         .incremental = true,
         .quiet = true,
         .test_fail_publication_checks = true,
+        .timings = &reuse_rec,
     };
     _ = try compileHtmlSite(io, gpa, reuse_options);
+    const reuse_total = reuse_rec.totalNs();
+    try kit.expectPhaseSumScope(&reuse_rec, reuse_total, &kit.incremental_reuse_html_phases, &kit.evidence_derivation_phases);
     try expectChecksEqual(gpa, io, dist, canonical_checks);
 
     // The same injection with --refresh-evidence must fail loud.
+    var refresh_fail_rec = timings.Recorder.init(io);
     reuse_options.refresh_evidence = true;
+    reuse_options.timings = &refresh_fail_rec;
     try std.testing.expectError(error.PublicationChecksFailed, compileHtmlSite(io, gpa, reuse_options));
+    const refresh_fail_total = refresh_fail_rec.totalNs();
+    try std.testing.expect(!refresh_fail_rec.ever_started[@backingInt(timings.Phase.evidence_state)]);
+    try std.testing.expect(refresh_fail_rec.ever_started[@backingInt(timings.Phase.checks)]);
+    try std.testing.expect(!refresh_fail_rec.ever_started[@backingInt(timings.Phase.claims)]);
+    try std.testing.expectEqual(@as(u64, 0), refresh_fail_rec.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), refresh_fail_rec.activePhaseCount());
+    try std.testing.expect(refresh_fail_rec.sumPhaseNs() <= refresh_fail_total);
     try expectChecksEqual(gpa, io, dist, canonical_checks);
 
     // A corrupt state file falls back to full derivation (injection fires).
+    var corrupt_fail_rec = timings.Recorder.init(io);
     reuse_options.refresh_evidence = false;
+    reuse_options.timings = &corrupt_fail_rec;
     try writeTreeFile(io, work, "dist/.boris-cache/evidence-state/default.json", "{ broken");
     try std.testing.expectError(error.PublicationChecksFailed, compileHtmlSite(io, gpa, reuse_options));
+    const corrupt_fail_total = corrupt_fail_rec.totalNs();
+    try std.testing.expect(corrupt_fail_rec.ever_started[@backingInt(timings.Phase.evidence_state)]);
+    try std.testing.expect(corrupt_fail_rec.ever_started[@backingInt(timings.Phase.checks)]);
+    try std.testing.expect(!corrupt_fail_rec.ever_started[@backingInt(timings.Phase.claims)]);
+    try std.testing.expectEqual(@as(u64, 0), corrupt_fail_rec.overlap_count);
+    try std.testing.expectEqual(@as(usize, 0), corrupt_fail_rec.activePhaseCount());
+    try std.testing.expect(corrupt_fail_rec.sumPhaseNs() <= corrupt_fail_total);
     try expectChecksEqual(gpa, io, dist, canonical_checks);
 
     // A state file with a different compiler_id forces re-derivation: an
@@ -2101,12 +2123,14 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
         .incremental = true,
         .timings = &first_rec,
     });
+    const first_total = first_rec.totalNs();
     try std.testing.expectEqual(@as(usize, 2), first_stats.pages_written);
     try std.testing.expectEqual(@as(u64, 2), first_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 0), first_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 6), first_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 23), first_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 23), first_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try kit.expectPhaseSumScope(&first_rec, first_total, &kit.incremental_html_phases, &.{});
 
     var reuse_rec = timings.Recorder.init(io);
     const reuse_stats = try compileHtmlSite(io, gpa, .{
@@ -2117,12 +2141,21 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
         .incremental = true,
         .timings = &reuse_rec,
     });
+    const reuse_total = reuse_rec.totalNs();
     try std.testing.expectEqual(@as(usize, 0), reuse_stats.pages_written);
     try std.testing.expectEqual(@as(u64, 0), reuse_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 2), reuse_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 4), reuse_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 12), reuse_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 9), reuse_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try kit.expectPhaseSumScope(&reuse_rec, reuse_total, &kit.incremental_reuse_html_phases, &kit.evidence_derivation_phases);
+    const reuse_json = try reuse_rec.renderJson(gpa, "html");
+    defer gpa.free(reuse_json);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_json, "\"evidence_state\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_json, "\"checks\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_json, "\"claims\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_json, "\"touches\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_json, "\"proof_pack\"") == null);
 
     try writeTreeFile(io, work, "content/page-1.md", "---\nid: page-1\ntitle: Child\nparent: page-0\n---\n\n# Child\n\nUpdated.\n");
     var leaf_rec = timings.Recorder.init(io);
@@ -2134,12 +2167,14 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
         .incremental = true,
         .timings = &leaf_rec,
     });
+    const leaf_total = leaf_rec.totalNs();
     try std.testing.expectEqual(@as(usize, 1), leaf_stats.pages_written);
     try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 1), leaf_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 5), leaf_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 28), leaf_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 24), leaf_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try kit.expectPhaseSumScope(&leaf_rec, leaf_total, &kit.incremental_html_phases, &.{});
 
     var refresh_rec = timings.Recorder.init(io);
     const refresh_stats = try compileHtmlSite(io, gpa, .{
@@ -2151,12 +2186,46 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
         .refresh_evidence = true,
         .timings = &refresh_rec,
     });
+    const refresh_total = refresh_rec.totalNs();
     try std.testing.expectEqual(@as(usize, 0), refresh_stats.pages_written);
     try std.testing.expectEqual(@as(u64, 0), refresh_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 2), refresh_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try std.testing.expectEqual(@as(u64, 4), refresh_rec.counters[@backingInt(timings.Counter.committed_files)]);
     try std.testing.expectEqual(@as(u64, 26), refresh_rec.counters[@backingInt(timings.Counter.output_reads)]);
     try std.testing.expectEqual(@as(u64, 23), refresh_rec.counters[@backingInt(timings.Counter.output_hashes)]);
+    try kit.expectPhaseSumScope(&refresh_rec, refresh_total, &kit.incremental_html_phases, &.{});
+    const refresh_json = try refresh_rec.renderJson(gpa, "html");
+    defer gpa.free(refresh_json);
+    try std.testing.expect(std.mem.indexOf(u8, refresh_json, "\"evidence_state\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refresh_json, "\"checks\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refresh_json, "\"claims\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refresh_json, "\"touches\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refresh_json, "\"proof_pack\"") != null);
+
+    var cold_refresh_rec = timings.Recorder.init(io);
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .incremental = false,
+        .refresh_evidence = true,
+        .timings = &cold_refresh_rec,
+    });
+    const cold_refresh_total = cold_refresh_rec.totalNs();
+    try kit.expectPhaseSumScope(
+        &cold_refresh_rec,
+        cold_refresh_total,
+        &kit.evidence_derivation_phases,
+        &.{ .dependency_expand, .evidence_state },
+    );
+    const cold_refresh_json = try cold_refresh_rec.renderJson(gpa, "html");
+    defer gpa.free(cold_refresh_json);
+    try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"evidence_state\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"checks\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"claims\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"touches\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"proof_pack\"") != null);
 }
 
 test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
@@ -3255,7 +3324,8 @@ test "timings: incremental HTML dependency_expand stays strictly scoped without 
     try std.testing.expectEqual(@as(u64, 0), seed_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
     try kit.expectPhaseSumScope(&seed_rec, seed_total, &kit.incremental_html_phases, &.{});
 
-    // 2. Unchanged incremental build: dependency_expand still attributed with zero overlap.
+    // 2. Unchanged incremental build: dependency_expand and evidence_state
+    //    attributed with zero overlap; reused evidence omits derivation phases.
     var unchanged_rec = timings.Recorder.init(io);
     const unchanged_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
@@ -3269,7 +3339,7 @@ test "timings: incremental HTML dependency_expand stays strictly scoped without 
     try std.testing.expectEqual(@as(usize, 0), unchanged_stats.pages_written);
     try std.testing.expectEqual(@as(u64, 0), unchanged_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 4), unchanged_rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
-    try kit.expectPhaseSumScope(&unchanged_rec, unchanged_total, &kit.incremental_html_phases, &.{});
+    try kit.expectPhaseSumScope(&unchanged_rec, unchanged_total, &kit.incremental_reuse_html_phases, &kit.evidence_derivation_phases);
 
     // 3. Repeated true-leaf edits: load-invariant overlap/sum check per run,
     //    plus contention-robust per-phase minima verifying graph_validate,

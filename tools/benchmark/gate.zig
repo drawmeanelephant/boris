@@ -163,6 +163,7 @@ pub const ReportSample = struct {
     link_audit_ms: ?f64 = null,
     inventory_ms: ?f64 = null,
     stage_commit_ms: ?f64 = null,
+    evidence_state_ms: ?f64 = null,
     checks_ms: ?f64 = null,
     claims_ms: ?f64 = null,
     touches_ms: ?f64 = null,
@@ -267,6 +268,7 @@ pub const known_phases = [_][]const u8{
     "link_audit",
     "inventory",
     "stage_commit",
+    "evidence_state",
     "checks",
     "claims",
     "touches",
@@ -288,6 +290,7 @@ pub const known_timing_metrics = [_][]const u8{
     "link_audit_ms",
     "inventory_ms",
     "stage_commit_ms",
+    "evidence_state_ms",
     "checks_ms",
     "claims_ms",
     "touches_ms",
@@ -1303,6 +1306,7 @@ fn sampleTimingMetric(s: ReportSample, metric: []const u8) ?f64 {
     if (std.mem.eql(u8, metric, "link_audit_ms")) return s.link_audit_ms;
     if (std.mem.eql(u8, metric, "inventory_ms")) return s.inventory_ms;
     if (std.mem.eql(u8, metric, "stage_commit_ms")) return s.stage_commit_ms;
+    if (std.mem.eql(u8, metric, "evidence_state_ms")) return s.evidence_state_ms;
     if (std.mem.eql(u8, metric, "checks_ms")) return s.checks_ms;
     if (std.mem.eql(u8, metric, "claims_ms")) return s.claims_ms;
     if (std.mem.eql(u8, metric, "touches_ms")) return s.touches_ms;
@@ -2660,6 +2664,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 0.155,
             .inventory_ms = 0.191,
             .stage_commit_ms = 0.035,
+            .evidence_state_ms = 0.02,
             .checks_ms = 2.437,
             .claims_ms = 0.12,
             .touches_ms = 0.42,
@@ -2685,6 +2690,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 0.155,
             .inventory_ms = 0.191,
             .stage_commit_ms = 0.78,
+            .evidence_state_ms = 0.25,
             .checks_ms = 2.437,
             .claims_ms = 0.12,
             .touches_ms = 0.42,
@@ -2710,6 +2716,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 0.155,
             .inventory_ms = 0.191,
             .stage_commit_ms = 0.95,
+            .evidence_state_ms = 0.25,
             .checks_ms = 2.437,
             .claims_ms = 0.12,
             .touches_ms = 0.42,
@@ -2735,6 +2742,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 0.155,
             .inventory_ms = 0.191,
             .stage_commit_ms = 5.962,
+            .evidence_state_ms = 0.25,
             .checks_ms = 2.437,
             .claims_ms = 0.12,
             .touches_ms = 0.42,
@@ -2759,6 +2767,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 1.520,
             .inventory_ms = 0.815,
             .stage_commit_ms = 0.037,
+            .evidence_state_ms = 0.02,
             .checks_ms = 21.164,
             .claims_ms = 1.151,
             .touches_ms = 4.044,
@@ -2784,6 +2793,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 1.520,
             .inventory_ms = 0.815,
             .stage_commit_ms = 0.820,
+            .evidence_state_ms = 1.10,
             .checks_ms = 21.164,
             .claims_ms = 1.151,
             .touches_ms = 4.044,
@@ -2809,6 +2819,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 1.520,
             .inventory_ms = 0.815,
             .stage_commit_ms = 1.067,
+            .evidence_state_ms = 1.10,
             .checks_ms = 21.164,
             .claims_ms = 1.151,
             .touches_ms = 4.044,
@@ -2834,6 +2845,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 1.520,
             .inventory_ms = 0.815,
             .stage_commit_ms = 55.279,
+            .evidence_state_ms = 1.10,
             .checks_ms = 21.164,
             .claims_ms = 1.151,
             .touches_ms = 4.044,
@@ -2858,6 +2870,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 3.037,
             .inventory_ms = 0.30,
             .stage_commit_ms = 0.031,
+            .evidence_state_ms = 0.02,
             .checks_ms = 14.963,
             .claims_ms = 0.25,
             .touches_ms = 0.85,
@@ -2883,6 +2896,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 3.037,
             .inventory_ms = 0.30,
             .stage_commit_ms = 0.80,
+            .evidence_state_ms = 0.40,
             .checks_ms = 14.963,
             .claims_ms = 0.25,
             .touches_ms = 0.85,
@@ -2908,6 +2922,7 @@ fn makeCheckedInSyntheticReport(a: std.mem.Allocator, base: Baseline) !Report {
             .link_audit_ms = 3.037,
             .inventory_ms = 0.30,
             .stage_commit_ms = 10.683,
+            .evidence_state_ms = 0.40,
             .checks_ms = 14.963,
             .claims_ms = 0.25,
             .touches_ms = 0.85,
@@ -3148,6 +3163,11 @@ test "checked-in CI baseline parses and rejects realistic regressions across Azu
     try std.testing.expectEqualStrings("ci-gate-v2", base.name);
     try std.testing.expectEqual(@as(usize, 3), base.corpora.len);
     try std.testing.expectEqual(@as(usize, 4), base.required_phases.len);
+    for (base.required_phases) |rp| {
+        const expected_len: usize = if (std.mem.eql(u8, rp.scenario, "cold")) 16 else 17;
+        try std.testing.expectEqual(expected_len, rp.phases.len);
+        try std.testing.expect(inList(rp.phases, "evidence_state"));
+    }
     try std.testing.expectEqual(@as(usize, 5), base.runner_profiles.len);
 
     // Baseline-matching synthetic reports across all calibrated runner classes + default must pass 100% (142/142).

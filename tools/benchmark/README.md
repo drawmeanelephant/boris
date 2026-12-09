@@ -50,8 +50,8 @@ artifacts intact. `--runs` requires at least ten; `--warmup` requires at least
 one.
 
 Read `report.json` (schema version 2) for the environment, binary hash, corpus
-hashes per profile, raw samples (including all 16 `--timings` phase durations
-(including `stage_commit_ms`), `timings_total_ms`, all 13 `--timings` counters
+hashes per profile, raw samples (including all 17 `--timings` phase durations
+(including `stage_commit_ms` and `evidence_state_ms`), `timings_total_ms`, all 13 `--timings` counters
 (including `staged_page_writes` / `unchanged_page_reuses` / `stage_renames`),
 and deterministic `rendered_html_bytes`), and median/minimum/maximum summaries.
 Warmup samples remain in the report but are excluded from summaries. RSS and
@@ -193,13 +193,18 @@ build (`--jobs 1`, `--runs 10`, `--warmup 2`):
    `0.17.1` while recording both versions in `gate-result.json` and failing
    closed on minor/major upgrades), and exact SHA-256 digests for every pinned
    corpus (`parent:50`, `parent:500`, `full-nav:100`).
-2. **Required `--timings` phase presence:** verifies all 15 cold phases and all
-   16 incremental phases (including `dependency_expand` and `stage_commit`) are
-   present across all measured samples in every scenario (`cold`,
-   `incremental-leaf`, `incremental-cascade`, `incremental-include`), catching
-   dropped or renamed phase timers. (`heading_harvest` is checked for presence
-   only because corpus v2 has no heading-fragment wiki-links and completes in
-   ~5 µs.)
+2. **Required `--timings` phase presence:** verifies all 16 cold phases and all
+   17 incremental phases (including `dependency_expand`, `stage_commit`, and
+   `evidence_state`) are present across all measured samples in every scenario
+   (`cold`, `incremental-leaf`, `incremental-cascade`, `incremental-include`),
+   catching dropped or renamed phase timers. (`evidence_state` is conditional
+   in Boris — omitted in validation-only, non-HTML, pre-commit-failed, and
+   non-incremental `--refresh-evidence` runs — and is present in all four normal
+   non-refresh CLI benchmark scenarios; on unchanged incremental builds where
+   evidence reuse succeeds, `evidence_state` attributes the reuse validation
+   while `checks`, `claims`, `touches`, and `proof_pack` are omitted.
+   `heading_harvest` is checked for presence only because corpus v2 has no
+   heading-fragment wiki-links and completes in ~5 µs.)
 3. **Deterministic counters and output bytes (zero host noise):** enforces exact
    invariants for `dirty_pages`, `cached_page_skips`, and `unchanged_page_reuses`,
    zero-slack upper bounds (`comparator: "max"`, `tolerance: 0`) for

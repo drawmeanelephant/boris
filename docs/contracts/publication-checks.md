@@ -67,7 +67,10 @@ Any mismatch, missing file, corrupt state, or unusable target name falls back
 to full derivation; reuse is an optimization and never an authority.
 `--refresh-evidence` skips reuse unconditionally. Reused builds keep the prior
 reports byte-for-byte and refresh nothing. State files are written only by
-incremental builds, best-effort, after a fully successful chain.
+incremental builds, best-effort, after a fully successful chain. Under
+`--timings`, reuse-state validation and post-derivation state recording are
+attributed to `evidence_state`, and reused builds omit `checks`, `claims`,
+`touches`, and `proof_pack` from `phases` ([`cli.md`](cli.md#timing-report---timings)).
 
 ## Fixed report shape
 
