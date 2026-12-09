@@ -1,11 +1,15 @@
 # Measure Boris builds
 
-This opt-in Zig tool implements the Boris-only measurement stage of
-[issue #1183](https://github.com/drawmeanelephant/boris/issues/1183) and the
+This standalone Zig tool implements the Boris-only measurement stage of
+[issue #1183](https://github.com/drawmeanelephant/boris/issues/1183), the
 incremental scenario split and attribution from
-[issue #1203](https://github.com/drawmeanelephant/boris/issues/1203). It is
-independent of the root build and CI gates. No comparative results are published.
-The cross-generator shootout remains separate work.
+[issue #1203](https://github.com/drawmeanelephant/boris/issues/1203), and the
+ReleaseFast CI performance regression gate and baseline maintenance from
+[issue #1218](https://github.com/drawmeanelephant/boris/issues/1218). It stays
+outside the root `zig build` / `zig build test` graph while running on CI in a
+bounded Linux-only lane (`benchmark-gate` via
+[`scripts/gate-benchmark.sh`](../../scripts/gate-benchmark.sh)). No comparative
+results are published. The cross-generator shootout remains separate work.
 
 ## Run the measurements
 
@@ -36,19 +40,27 @@ To select another configuration or include the full-nav profile:
 Defaults are 50, 500, and 2,000 pages, ten measured runs per scenario, two warmup
 runs, one worker, and the `parent` layout profile. `--pages N` selects a single
 size (`>= 2`) for tool validation. `--profile` selects `parent` (default), `full-nav`, or
-`both`. `--runs` requires at least ten; `--warmup` requires at least one.
+`both`. `--corpus PROFILE:PAGES,...` selects an explicit list of `(profile, pages)`
+targets in one report (mutually exclusive with `--pages`/`--profile`, e.g.
+`parent:50,parent:500,full-nav:100`). `--skip-watch` omits the `watch-edit`
+loop when only compiler CLI scenarios are needed. `--check-baseline PATH`
+validates `PATH` before compiling Boris, writes `gate-result.json` next to
+`report.json`, and exits `1` on a regression while keeping all report and log
+artifacts intact. `--runs` requires at least ten; `--warmup` requires at least
+one.
 
 Read `report.json` (schema version 2) for the environment, binary hash, corpus
-hashes per profile, raw samples (including `--timings` phase durations and
-`dirty_pages` / `cached_page_skips` / `output_reads` / `output_hashes` /
-`committed_files` counters), and median/minimum/maximum summaries. Warmup
-samples remain in the report but are excluded from summaries. RSS is in bytes;
-all times are in milliseconds. `environment.json` records the environment before
-compilation. Watch logs live under each corpus's ignored `.boris-cache/`
-directory, and rebuild events naming other inputs abort the run. Logs,
-`--timings` JSON captures, and generated content remain in the output directory.
-An `INCOMPLETE` marker means the run failed or was interrupted: do not use that
-directory as a completed benchmark.
+hashes per profile, raw samples (including all 15 `--timings` phase durations,
+`timings_total_ms`, all 10 `--timings` counters, and deterministic
+`rendered_html_bytes`), and median/minimum/maximum summaries. Warmup
+samples remain in the report but are excluded from summaries. RSS and byte
+counters are in bytes; all times are in milliseconds. `environment.json` records
+the environment before compilation. Watch logs live under each corpus's ignored
+`.boris-cache/` directory, and rebuild events naming other inputs abort the run.
+Logs, `--timings` JSON captures, `gate-result.json` (when gated), and generated
+content remain in the output directory. An `INCOMPLETE` marker means the run
+failed or was interrupted: do not use that directory as a completed benchmark
+(`check` and `update-baseline` refuse directories containing `INCOMPLETE`).
 
 ## Measurement boundaries
 
@@ -134,18 +146,152 @@ byte (comparing rendered page HTML rather than the full `dist/` tree with cache
 or proof metadata). Watch samples require fresh served bytes. A failed check
 aborts rather than becoming a fast sample.
 
+## CI regression gate and baselines
+
+Run the same one-shot ReleaseFast regression gate that CI runs:
+
+```bash
+bash scripts/gate-benchmark.sh
+```
+
+The CI workflow ([`.github/workflows/ci.yml`](../../.github/workflows/ci.yml))
+runs this script in a single bounded Linux lane (`benchmark-gate`,
+`ubuntu-latest`, 15-minute timeout) wired into the required `ci` aggregate,
+avoiding scarce hosted macOS runners.
+
+### What is gated (and why there are no absolute wall-time limits)
+
+Machine-absolute wall-clock thresholds flake on shared CI runners because VM CPU
+models, noisy neighbors, and filesystem latency vary across runs and hosts. The
+checked-in baseline ([`baselines/ci-gate-v1.json`](baselines/ci-gate-v1.json))
+therefore avoids host-specific absolute wall-time assertions and gates four
+orthogonal, host-speed-independent layers on a `ReleaseFast` build (`--jobs 1`,
+`--runs 10`, `--warmup 2`):
+
+1. **Report preconditions & corpus identity:** verifies `schema_version == 2`,
+   `corpus_version == 2`, `optimization == "ReleaseFast"`, matching `jobs`,
+   minimum `runs`/`warmup`, and exact SHA-256 digests for every pinned corpus
+   (`parent:50`, `parent:500`, `full-nav:100`).
+2. **Required `--timings` phase presence:** verifies all 14 cold phases and all
+   15 incremental phases (including `dependency_expand`) are present across all
+   measured samples in every scenario (`cold`, `incremental-leaf`,
+   `incremental-cascade`, `incremental-include`), catching dropped or renamed
+   phase timers. (`heading_harvest` is checked for presence only because corpus
+   v2 has no heading-fragment wiki-links and completes in ~5 µs.)
+3. **Deterministic counters and output bytes (zero host noise):** enforces exact
+   invariants for `dirty_pages` and `cached_page_skips`, zero-slack upper bounds
+   (`comparator: "max"`, `tolerance: 0`) for `page_reads`, `include_reads`,
+   `link_resolutions`, `output_reads`, `output_hashes`, `committed_files`, and
+   `rendered_html_bytes` (so optimizations stay green and can tighten the
+   baseline, while any +1 regression fails immediately), and a 5% margin on
+   `hash_bytes` to accommodate `--out` directory path-length differences.
+4. **Within-run dimensionless phase ratios and 10× scaling ratios:** uses
+   repeated-run minima (`statistic: "min"`, `n >= 10` after `>= 2` warmups) to
+   filter one-sided positive OS scheduling spikes while tracking each phase's
+   physical lower bound:
+   - `phase_ratio_checks`: compares each substantive phase against
+     `cold.render_ms` within the same run (plus `cold.render_ms / cold.parse_ms`
+     to catch `render` regressing, and `incremental-leaf.timings_total_ms /
+     cold.timings_total_ms`) using `limit = baseline * max_multiplier +
+     additive_floor`. The additive floor absorbs sub-millisecond noise and
+     Linux-vs-macOS filesystem ratio shifts while decisively failing phase-level
+     or algorithmic regressions.
+   - `scaling_checks`: compares `parent:500` against `parent:50` (10× page
+     count) on phases with `>= 0.5 ms` at 50 pages so an $O(N^2)$ regression
+     (~100×) fails loudly even if every phase slows down together.
+
+### Scenario coverage and `watch-edit` exclusion
+
+The CI gate covers all four compiler CLI scenarios from #1203 (`cold`,
+`incremental-leaf`, `incremental-cascade`, `incremental-include`) across both
+layout profiles (`parent:50`, `parent:500`, and `full-nav:100`). `watch-edit` is
+explicitly excluded from the first CI gate (`--skip-watch`) because `boris
+watch` uses a 500 ms idle poll interval and 100 ms debounce (producing ~5×
+wall-time phase-alignment jitter across runs) and does not emit `--timings`
+phase reports. Watch correctness, NDJSON schema, and live-preview lifecycle stay
+gated inside `zig build test` (`scripts/test-watch-json-contract.sh` and
+`scripts/test-watch-serve-lifecycle.sh`), and `boris-benchmark` still runs
+`watch-edit` by default when `--skip-watch` is not passed.
+
+### Failure artifacts and proving the gate fires
+
+On both pass and failure, `scripts/gate-benchmark.sh` retains
+`.zig-cache/benchmark-gate/` (never deleting it on exit), and CI uploads
+`benchmark-gate-artifacts` with `if: always()`: `report.json` (with raw
+samples and summaries), `environment.json`, `source.diff`, `gate-result.json`,
+`INCOMPLETE` (if aborted early), raw `corpus-*/*.timings.json` and
+`corpus-*/*.stderr.log`, plus the gate log and NDJSON summary.
+
+To prove the gate fails loudly on a regression without waiting on a fresh
+compile, run offline against a retained report or pass an override factor:
+
+```bash
+./tools/benchmark/zig-out/bin/boris-benchmark check \
+  --report .zig-cache/benchmark-gate/report.json \
+  --baseline tools/benchmark/baselines/ci-gate-v1.json \
+  --ratio-factor 0.0001
+
+BORIS_BENCHMARK_SCALING_FACTOR=0.0001 bash scripts/gate-benchmark.sh
+```
+
+### Baseline schema and update procedure
+
+Checked-in baselines live under `tools/benchmark/baselines/` (format
+`boris-benchmark-baseline`, `schema_version: 1`) and carry mandatory
+`provenance`, `host_assumptions`, `corpora`, `required_phases`, `counter_checks`,
+`phase_ratio_checks`, and `scaling_checks`. Unknown keys, malformed timestamps
+or digests, non-`ReleaseFast` metadata, unit-to-metric mismatches, nonzero
+tolerances on `exact` checks, or invalid ratio multipliers fail closed before
+the benchmark runs.
+
+To refresh [`baselines/ci-gate-v1.json`](baselines/ci-gate-v1.json) after a
+verified optimization or intentional corpus/host change (maintainer action):
+
+1. Run the gate on a **clean** `ReleaseFast` checkout so `report.json` carries
+   clean git provenance:
+   ```bash
+   bash scripts/gate-benchmark.sh
+   ```
+2. Apply an auditable refresh using `update-baseline` (refuses dirty checkouts
+   unless `--allow-dirty` is passed, refuses `INCOMPLETE` directories, requires
+   a non-empty `--reason`, and prints every `old -> new` metric delta):
+   ```bash
+   # Tighten improved metrics after an optimization PR (never loosens unchanged ones):
+   ./tools/benchmark/zig-out/bin/boris-benchmark update-baseline \
+     --report .zig-cache/benchmark-gate/report.json \
+     --baseline tools/benchmark/baselines/ci-gate-v1.json \
+     --only-tighten \
+     --reason "Tighten dependency_expand after #1207"
+
+   # Merge a verified measurement from another host class (retains slower host value):
+   ./tools/benchmark/zig-out/bin/boris-benchmark update-baseline \
+     --report .zig-cache/benchmark-gate/report.json \
+     --baseline tools/benchmark/baselines/ci-gate-v1.json \
+     --keep-slower \
+     --reason "Merge ubuntu-latest runner observations into cross-host baseline"
+   ```
+3. Re-run `zig build --build-file tools/benchmark/build.zig test` and
+   `bash scripts/gate-benchmark.sh`, review the `git diff` of
+   `tools/benchmark/baselines/ci-gate-v1.json`, and commit the updated baseline.
+   Never loosen a baseline to mask an unexplained regression.
+
 ## Validate the tool
 
 ```bash
 zig test tools/benchmark/main.zig
+zig build --build-file tools/benchmark/build.zig test
+bash scripts/gate-benchmark.sh
 ./tools/benchmark/zig-out/bin/boris-benchmark --out .zig-cache/benchmark-check --pages 50 --profile both
 ```
 
 The focused tests check corpus reproduction, profile separation, unreferenced
-leaf topology, `--timings` scenario count/attribution enforcement, and watch
-failure detection. They reject configurations that omit warmup, under-sample,
-exceed worker limits, select unknown profiles, or escape the output location.
-The second command exercises real compiler processes and the loopback server.
+leaf topology, `--timings` scenario count/attribution enforcement, watch failure
+detection, baseline parsing/validation (malformed provenance, host assumptions,
+units, and tolerances), gate pass/fail comparison logic, `INCOMPLETE` marker
+refusal, and `update-baseline` policies (`--keep-slower`, `--only-tighten`,
+clean-tree guard). The gate script exercises the full ReleaseFast CI check
+end-to-end; the final command exercises real compiler processes and the loopback
+watch server.
 
 ## Earn a publishable comparison
 

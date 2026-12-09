@@ -36,6 +36,7 @@ zig build run -- --input fixtures/content/valid --rag-dir .tmp/boris-rag
 zig build run -- --input test/fixtures/html/content --html-dir .tmp/boris-dist
 zig build run -- --input content --quiet   # default HTML → dist/
 zig build package              # optional; review tar under packages/ (not ship-blocking)
+bash scripts/gate-benchmark.sh # ReleaseFast benchmark + CI performance regression gate
 ./scripts/release-gate.sh      # preferred one-shot mechanical gate
 ./scripts/test-release-gate-git-detection.sh  # step 7 worktree detection smoke
 ```
@@ -122,6 +123,16 @@ verified. Do not check an item because a design doc exists.
 - [x] **CI coverage** — continuous integration exercises release-critical
       steps; see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
       for the jobs and hosts
+- [x] **ReleaseFast performance regression gate** — `scripts/gate-benchmark.sh`
+      (wired into the bounded Linux `benchmark-gate` CI lane) builds and runs
+      `boris` in `ReleaseFast` over the deterministic corpus v2
+      (`parent:50`, `parent:500`, `full-nav:100`), gates exact/upper-bound
+      counters, required `--timings` phases, within-run phase ratios, and 10×
+      scaling ratios against
+      [`tools/benchmark/baselines/ci-gate-v1.json`](../tools/benchmark/baselines/ci-gate-v1.json),
+      retains `report.json`, `environment.json`, `gate-result.json`, and raw
+      logs on failure, and provides an auditable `update-baseline` maintenance
+      command; see [`tools/benchmark/README.md`](../tools/benchmark/README.md)
 
 ## Current phase notes
 

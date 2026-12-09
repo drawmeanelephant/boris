@@ -22,4 +22,16 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the Boris benchmark harness");
     run_step.dependOn(&run_cmd.step);
+
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_tests = b.addRunArtifact(tests);
+    run_tests.setCwd(b.path("."));
+    const test_step = b.step("test", "Run Boris benchmark harness and gate tests");
+    test_step.dependOn(&run_tests.step);
 }

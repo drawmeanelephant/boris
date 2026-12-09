@@ -1,0 +1,3 @@
+### Added
+
+- Restored a bounded Linux-only ReleaseFast CI performance regression gate (`benchmark-gate` via [`scripts/gate-benchmark.sh`](/scripts/gate-benchmark.sh)) and checked-in baseline ([`tools/benchmark/baselines/ci-gate-v1.json`](/tools/benchmark/baselines/ci-gate-v1.json)) with explicit provenance, units, tolerances, host assumptions, full failure artifact retention, and an auditable `boris-benchmark update-baseline` maintenance procedure; gates deterministic counters, emitted HTML bytes, all `--timings` phases, within-run phase ratios, and 10× corpus scaling across `cold`, `incremental-leaf`, `incremental-cascade`, and `incremental-include` without flaky host-specific absolute wall-time limits — see [`tools/benchmark/README.md`](/tools/benchmark/README.md).
