@@ -320,6 +320,14 @@ fn appendFinding(
     });
 }
 
+pub fn appendMissingPageFinding(
+    gpa: std.mem.Allocator,
+    findings: *std.ArrayList(Finding),
+    path: []const u8,
+) !void {
+    try appendFinding(gpa, findings, .EROUTEMISSING, path, path, 0, "page");
+}
+
 pub fn freeFindings(gpa: std.mem.Allocator, findings: *std.ArrayList(Finding)) void {
     for (findings.items) |f| {
         gpa.free(f.source);

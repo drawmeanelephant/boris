@@ -212,6 +212,73 @@ pub fn readPriorKindPaths(
     return readPriorKindPathsCounted(io, gpa, dist_dir, target_name, kind, null);
 }
 
+pub const PriorCleanupPaths = struct {
+    static_paths: [][]const u8 = &.{},
+    feed_paths: [][]const u8 = &.{},
+
+    pub fn deinit(self: *PriorCleanupPaths, gpa: std.mem.Allocator) void {
+        freePriorStaticPaths(gpa, self.static_paths);
+        freePriorStaticPaths(gpa, self.feed_paths);
+        self.* = .{};
+    }
+};
+
+/// Read prior `static-file` and `rss` ownership paths from the committed
+/// inventory in one streaming pass so pre-commit cleanup lookup never reads or
+/// parses `artifacts.json` twice. Missing or invalid inventories declare empty
+/// ownership, matching `readPriorKindPathsCounted`.
+pub fn readPriorCleanupPathsCounted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    target_name: []const u8,
+    output_reads_counter: ?*u64,
+) !PriorCleanupPaths {
+    var file = dist_dir.openFile(io, artifact_inventory.output_path, .{}) catch
+        return .{};
+    defer file.close(io);
+    if (output_reads_counter) |c| c.* += 1;
+
+    var reader_buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &reader_buffer);
+    var inventory = artifact_inventory.parseStream(gpa, &reader.interface, target_name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    defer inventory.deinit();
+
+    var static_paths: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (static_paths.items) |p| gpa.free(p);
+        static_paths.deinit(gpa);
+    }
+    var feed_paths: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (feed_paths.items) |p| gpa.free(p);
+        feed_paths.deinit(gpa);
+    }
+
+    for (inventory.records) |record| {
+        switch (record.kind) {
+            .static_file => {
+                const copy = try gpa.dupe(u8, record.path);
+                errdefer gpa.free(copy);
+                try static_paths.append(gpa, copy);
+            },
+            .rss => {
+                const copy = try gpa.dupe(u8, record.path);
+                errdefer gpa.free(copy);
+                try feed_paths.append(gpa, copy);
+            },
+            else => {},
+        }
+    }
+    return .{
+        .static_paths = try static_paths.toOwnedSlice(gpa),
+        .feed_paths = try feed_paths.toOwnedSlice(gpa),
+    };
+}
+
 pub fn readPriorKindPathsCounted(
     io: Io,
     gpa: std.mem.Allocator,
@@ -408,4 +475,47 @@ test "checkCollisions detects duplicates and owned-output overlap" {
 
     const hits_sitemap = [_]Entry{.{ .rel_path = @constCast("sitemap.xml") }};
     try testing.expectError(error.StaticPathCollision, checkCollisions(&hits_sitemap, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml"));
+}
+
+test "readPriorCleanupPathsCounted reads committed inventory once for both static and rss paths" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var missing_reads: u64 = 0;
+    var missing = try readPriorCleanupPathsCounted(io, gpa, tmp.dir, "public", &missing_reads);
+    defer missing.deinit(gpa);
+    try testing.expectEqual(@as(u64, 0), missing_reads);
+    try testing.expectEqual(@as(usize, 0), missing.static_paths.len);
+    try testing.expectEqual(@as(usize, 0), missing.feed_paths.len);
+
+    const items = [_]artifact_inventory.PayloadSpec{
+        .{ .spec = .{ .path = "index.html", .kind = .html_page, .producer = "html-render" }, .bytes = "<main>hi</main>" },
+        .{ .spec = .{ .path = "robots.txt", .kind = .static_file, .producer = "static-files" }, .bytes = "User-agent: *\n" },
+        .{ .spec = .{ .path = "feed.xml", .kind = .rss, .producer = "rss", .format_version = "2.0" }, .bytes = "<rss/>" },
+    };
+    var inv = try artifact_inventory.collectFromPayloads(gpa, "public", &items);
+    defer inv.deinit();
+    const inv_json = try artifact_inventory.render(gpa, &inv);
+    defer gpa.free(inv_json);
+    try tmp.dir.createDirPath(io, "_boris/proof");
+    try tmp.dir.writeFile(io, .{ .sub_path = artifact_inventory.output_path, .data = inv_json });
+
+    var reads: u64 = 0;
+    var prior = try readPriorCleanupPathsCounted(io, gpa, tmp.dir, "public", &reads);
+    defer prior.deinit(gpa);
+    try testing.expectEqual(@as(u64, 1), reads);
+    try testing.expectEqual(@as(usize, 1), prior.static_paths.len);
+    try testing.expectEqualStrings("robots.txt", prior.static_paths[0]);
+    try testing.expectEqual(@as(usize, 1), prior.feed_paths.len);
+    try testing.expectEqualStrings("feed.xml", prior.feed_paths[0]);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = artifact_inventory.output_path, .data = "{corrupt" });
+    var corrupt_reads: u64 = 0;
+    var corrupt = try readPriorCleanupPathsCounted(io, gpa, tmp.dir, "public", &corrupt_reads);
+    defer corrupt.deinit(gpa);
+    try testing.expectEqual(@as(u64, 1), corrupt_reads);
+    try testing.expectEqual(@as(usize, 0), corrupt.static_paths.len);
+    try testing.expectEqual(@as(usize, 0), corrupt.feed_paths.len);
 }
