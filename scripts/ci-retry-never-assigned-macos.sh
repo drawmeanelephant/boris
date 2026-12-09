@@ -181,8 +181,20 @@ fetch_attempt_jobs_json() {
     fi
   fi
   if ! jq -s -e '
-    if (length == 0) or ([.[] | select(type != "object" or ((.total_count | type) != "number") or ((.jobs | type) != "array"))] | length) > 0 then null
-    elif ([.[].jobs[] | select(type != "object")] | length) > 0 then null
+    def isint: type == "number" and . == floor;
+    def jobok: type == "object"
+      and (.id | isint) and ((.name | type) == "string")
+      and ((.status | type) == "string")
+      and ((.conclusion == null) or ((.conclusion | type) == "string"))
+      and ((.steps | type) == "array") and ((.labels | type) == "array")
+      and ((.runner_id == null) or (.runner_id | isint))
+      and ((.runner_name == null) or ((.runner_name | type) == "string"))
+      and ((.check_run_url | type) == "string");
+    if (length == 0) or ([.[] | select(type != "object" or ((.total_count | isint) | not) or ((.jobs | type) != "array"))] | length) > 0 then null
+    elif (([.[].total_count] | unique | length) != 1) then null
+    elif ([.[].jobs[] | select(jobok | not)] | length) > 0 then null
+    elif (([.[].jobs[].id] | unique | length) != ([.[].jobs[]] | length)) then null
+    elif (([.[].jobs[]] | length) != .[0].total_count) then null
     else {total_count: .[0].total_count, jobs: ([.[].jobs[]])} end' \
     "$raw_file" >"$out_file" 2>"$err_file"; then
     die "jobs JSON malformed or schema-unexpected: $(sanitize_inline "$(cat "$err_file")")"
@@ -350,14 +362,14 @@ revalidate_before_post() {
     elif (([.workflow_runs[].id] | unique | length) != (.workflow_runs | length))
       or (([.workflow_runs[].run_number] | unique | length) != (.workflow_runs | length)) then null
     elif ([.workflow_runs[] | select(.id == $rid)] | length) != 1 then null
-    else [.workflow_runs[] | select((.run_number > $rn) or ((.id != $rid) and (.status != "completed")))] | length end' \
+    else [.workflow_runs[] | select((.run_number > $rn) or (.status != "completed"))] | length end' \
     "$runs_raw" 2>"$runs_err")" || [[ ! "$newer_count" =~ ^[0-9]+$ ]]; then
     printf 'workflow run list malformed, schema-unexpected, or inconsistent before POST (%s); declining conservatively' "$(sanitize_inline "$(cat "$runs_err")")"
     return 1
   fi
   if [[ "$newer_count" -gt 0 ]]; then
     newer_desc="$(jq -r --argjson rn "$orig_run_number" --argjson rid "$RUN_ID" \
-      '[.workflow_runs[] | select((.run_number > $rn) or ((.id != $rid) and (.status != "completed"))) | "run \(.id) (number \(.run_number), status \(.status // "unknown"))"] | join("; ")' \
+      '[.workflow_runs[] | select((.run_number > $rn) or (.status != "completed")) | "run \(.id) (number \(.run_number), status \(.status // "unknown"))"] | join("; ")' \
       "$runs_raw")"
     printf 'replacement CI work exists for this branch at the same head (%s); a newer or active run is already in progress or done, declining' "$(sanitize_inline "$newer_desc")"
     return 1
@@ -476,10 +488,8 @@ main() {
 
   # Step 5: Classify every job except the aggregate named `ci`.
   local line
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    disqualifying_leaves+=("$(sanitize_inline "$line")")
-  done < <(jq -r --arg agg "$AGGREGATE_JOB_NAME" --arg label "$TARGET_LABEL" '
+  local dq_file="${TMPDIR_WORK}/disqualifying.raw"
+  if ! jq -r --arg agg "$AGGREGATE_JOB_NAME" --arg label "$TARGET_LABEL" '
     .jobs[]
     | select(.name != $agg)
     | select(
@@ -496,9 +506,35 @@ main() {
         ) | not
       )
     | "job \(.id) (\(.name)): status=\(.status // "unknown"), conclusion=\(.conclusion // "null"), steps=\((.steps // []) | length), runner_id=\(.runner_id // "null"), runner_name=\((.runner_name // "") | @json), labels=\((.labels // []) | join(","))"
-  ' "$jobs_file")
+  ' "$jobs_file" >"$dq_file" 2>>"$err_file"; then
+    disqualifying_leaves+=("jobs response could not be classified (jq error); declining conservatively")
+    : >"$dq_file"
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    disqualifying_leaves+=("$(sanitize_inline "$line")")
+  done < "$dq_file"
 
   # Step 6: Verify each shape-matched candidate via its check_run_url annotations.
+  # The candidate classifier is materialized and its jq exit status checked;
+  # an unparseable jobs response must fail closed, never decide from partial output.
+  local cand_file="${TMPDIR_WORK}/candidates.raw"
+  if ! jq -c --arg agg "$AGGREGATE_JOB_NAME" --arg label "$TARGET_LABEL" '
+    .jobs[]
+    | select(
+        .name != $agg
+        and .status == "completed"
+        and .conclusion == "cancelled"
+        and ((.steps // []) | length) == 0
+        and (.runner_id == null or .runner_id == 0 or .runner_id == "")
+        and ((.runner_name // "") == "")
+        and ((.labels // []) | any(. == $label))
+      )
+    | {id, name, check_run_url}
+  ' "$jobs_file" >"$cand_file" 2>>"$err_file"; then
+    disqualifying_leaves+=("jobs response candidates could not be classified (jq error); declining conservatively")
+    : >"$cand_file"
+  fi
   local cand_json job_id job_name check_run_url ann_file ann_rc matched_msg observed_msgs
   while IFS= read -r cand_json; do
     [[ -n "$cand_json" ]] || continue
@@ -522,19 +558,7 @@ main() {
       observed_msgs="$(jq -r '[.[] | (.message // "") | select(length > 0)] | if length == 0 then "<none>" else join("; ") end' "$ann_file")"
       unverified_candidates+=("job ${job_id} (${job_name}): missing required annotation \"${REQUIRED_ANNOTATION}\" (observed: $(sanitize_inline "$observed_msgs"))")
     fi
-  done < <(jq -c --arg agg "$AGGREGATE_JOB_NAME" --arg label "$TARGET_LABEL" '
-    .jobs[]
-    | select(
-        .name != $agg
-        and .status == "completed"
-        and .conclusion == "cancelled"
-        and ((.steps // []) | length) == 0
-        and (.runner_id == null or .runner_id == 0 or .runner_id == "")
-        and ((.runner_name // "") == "")
-        and ((.labels // []) | any(. == $label))
-      )
-    | {id, name, check_run_url}
-  ' "$jobs_file")
+  done < "$cand_file"
 
   # Step 7: Decide and optionally apply partial rerun (NEVER full-run rerun).
   local rerun_endpoint="repos/${REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
