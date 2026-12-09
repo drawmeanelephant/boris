@@ -156,7 +156,8 @@ test "F8.3 incremental: changed page expands through parent and reference revers
 
     // Body-only target change does not alter the child's own fingerprint
     // material. The frozen reverse parent/reference edges must still dirty it;
-    // the unrelated control remains cached.
+    // the unrelated control remains cached. Because the child re-renders to
+    // identical HTML bytes, it is reused unchanged rather than rewritten.
     try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\n---\n\n# Home\nEdited body only.\n");
     {
         var layout_arena = std.heap.ArenaAllocator.init(gpa);
@@ -167,15 +168,23 @@ test "F8.3 incremental: changed page expands through parent and reference revers
         var db = PageDb.init(gpa, retain_arena.allocator());
         defer db.deinit();
         try loadAndPromote(io, gpa, &db, content);
+        var rec = timings.Recorder.init(io);
         const stats = try compilePages(io, gpa, &db, layout, .{
             .content_root = content,
             .dist_dir = dist,
             .layout_path = layout_path,
             .incremental = true,
             .quiet = true,
+            .timings = &rec,
         });
-        try std.testing.expectEqual(@as(usize, 2), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+        try std.testing.expectEqual(@as(usize, 1), stats.pages_reused);
+        try std.testing.expectEqual(@as(usize, 2), stats.pages_rendered);
         try std.testing.expectEqual(@as(usize, 3), stats.pages_attempted);
+        try std.testing.expectEqual(@as(u64, 2), rec.counters[@backingInt(timings.Counter.dirty_pages)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.cached_page_skips)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.staged_page_writes)]);
+        try std.testing.expectEqual(@as(u64, 1), rec.counters[@backingInt(timings.Counter.unchanged_page_reuses)]);
     }
 }
 
@@ -2020,7 +2029,9 @@ test "--timings attributes dependency_expand and distinguishes leaf, cascade, in
         .incremental = true,
         .timings = &cascade_rec,
     });
-    try std.testing.expectEqual(@as(usize, 4), cascade_stats.pages_written);
+    try std.testing.expectEqual(@as(usize, 1), cascade_stats.pages_written);
+    try std.testing.expectEqual(@as(usize, 3), cascade_stats.pages_reused);
+    try std.testing.expectEqual(@as(usize, 4), cascade_stats.pages_rendered);
     try std.testing.expect(cascade_rec.ever_started[@backingInt(timings.Phase.dependency_expand)]);
     try std.testing.expect(cascade_rec.ever_started[@backingInt(timings.Phase.stage_commit)]);
     try std.testing.expectEqual(@as(u64, 4), cascade_rec.counters[@backingInt(timings.Counter.dirty_pages)]);
@@ -2623,7 +2634,7 @@ test "#1211: fresh-target vs existing-target determinism, parallel counter parit
     // Body-only ring cascade: sequential and parallel both reuse the 2 unchanged pages.
     try writeTreeFile(io, work, "content/guides/two.md", "---\nid: guides/two\ntitle: Guide Two\nparent: root\n---\n\n# Two\n\nBack to [[root]].\n\nBody v2.\n\n{{include includes/shared.md}}\n");
     var casc_seq = timings.Recorder.init(io);
-    _ = try compileHtmlSite(io, gpa, .{
+    const casc_seq_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist_fresh,
         .layout_path = layout,
@@ -2633,7 +2644,7 @@ test "#1211: fresh-target vs existing-target determinism, parallel counter parit
         .timings = &casc_seq,
     });
     var casc_par = timings.Recorder.init(io);
-    _ = try compileHtmlSite(io, gpa, .{
+    const casc_par_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist_par,
         .layout_path = layout,
@@ -2642,6 +2653,12 @@ test "#1211: fresh-target vs existing-target determinism, parallel counter parit
         .jobs = 4,
         .timings = &casc_par,
     });
+    try std.testing.expectEqual(@as(usize, 1), casc_seq_stats.pages_written);
+    try std.testing.expectEqual(@as(usize, 2), casc_seq_stats.pages_reused);
+    try std.testing.expectEqual(@as(usize, 3), casc_seq_stats.pages_rendered);
+    try std.testing.expectEqual(casc_seq_stats.pages_written, casc_par_stats.pages_written);
+    try std.testing.expectEqual(casc_seq_stats.pages_reused, casc_par_stats.pages_reused);
+    try std.testing.expectEqual(casc_seq_stats.pages_rendered, casc_par_stats.pages_rendered);
     try std.testing.expectEqual(@as(u64, 3), casc_seq.counters[@backingInt(timings.Counter.dirty_pages)]);
     try std.testing.expectEqual(@as(u64, 1), casc_seq.counters[@backingInt(timings.Counter.staged_page_writes)]);
     try std.testing.expectEqual(@as(u64, 2), casc_seq.counters[@backingInt(timings.Counter.unchanged_page_reuses)]);
@@ -2658,7 +2675,7 @@ test "#1211: fresh-target vs existing-target determinism, parallel counter parit
     // parent-dir creation in `stage_dir`.
     try writeTreeFile(io, work, "content/root.md", "---\nid: root\ntitle: Root Title Renamed\n---\n\n# Root\n\nSee [[guides/one]].\n\n{{include includes/shared.md}}\n");
     var title_rec = timings.Recorder.init(io);
-    _ = try compileHtmlSite(io, gpa, .{
+    const title_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist_fresh,
         .layout_path = layout,
@@ -2667,7 +2684,7 @@ test "#1211: fresh-target vs existing-target determinism, parallel counter parit
         .timings = &title_rec,
     });
     var title_par_rec = timings.Recorder.init(io);
-    _ = try compileHtmlSite(io, gpa, .{
+    const title_par_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist_par,
         .layout_path = layout,
@@ -2676,6 +2693,10 @@ test "#1211: fresh-target vs existing-target determinism, parallel counter parit
         .jobs = 4,
         .timings = &title_par_rec,
     });
+    try std.testing.expectEqual(@as(usize, 3), title_stats.pages_written);
+    try std.testing.expectEqual(@as(usize, 0), title_stats.pages_reused);
+    try std.testing.expectEqual(@as(usize, 3), title_stats.pages_rendered);
+    try std.testing.expectEqual(title_stats.pages_written, title_par_stats.pages_written);
     try std.testing.expectEqual(@as(u64, 3), title_rec.counters[@backingInt(timings.Counter.staged_page_writes)]);
     try std.testing.expectEqual(@as(u64, 0), title_rec.counters[@backingInt(timings.Counter.unchanged_page_reuses)]);
     try std.testing.expectEqual(@as(u64, 7), title_rec.counters[@backingInt(timings.Counter.committed_files)]);

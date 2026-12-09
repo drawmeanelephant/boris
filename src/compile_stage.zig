@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const target_mod = @import("target.zig");
 
@@ -398,11 +397,19 @@ pub fn publishStageTreeWithOptions(
     }
 }
 
+pub const FreshPublishOptions = struct {
+    stats: ?*PublishStats = null,
+    /// Test-only seam forcing `renamePreserve` to report `error.OperationUnsupported`
+    /// so tests can verify the safe fallback to per-file commit without clobbering.
+    test_force_rename_preserve_unsupported: bool = false,
+};
+
 /// Atomically publish a freshly staged tree when `dist_rel` does not exist yet
-/// by renaming `stage_rel` directly into `dist_rel` in one directory operation.
-/// Rejects symlinks along `dist_rel` and falls back to per-file commit without
-/// modifying any existing target if `dist_rel` appeared concurrently or if the
-/// host filesystem cannot complete the directory rename.
+/// by renaming `stage_rel` directly into `dist_rel` in one non-replacing
+/// directory operation (`renamePreserve`). Rejects symlinks along `dist_rel`
+/// and falls back to per-file commit without modifying any existing target if
+/// `dist_rel` appeared concurrently or if the host OS/filesystem does not
+/// support genuine non-replacing directory rename.
 pub fn tryPublishFreshStageDir(
     io: Io,
     gpa: std.mem.Allocator,
@@ -411,6 +418,20 @@ pub fn tryPublishFreshStageDir(
     dist_rel: []const u8,
     stage_dir: *?Io.Dir,
     stats: ?*PublishStats,
+) !FreshPublishResult {
+    return tryPublishFreshStageDirWithOptions(io, gpa, cwd, stage_rel, dist_rel, stage_dir, .{
+        .stats = stats,
+    });
+}
+
+pub fn tryPublishFreshStageDirWithOptions(
+    io: Io,
+    gpa: std.mem.Allocator,
+    cwd: Io.Dir,
+    stage_rel: []const u8,
+    dist_rel: []const u8,
+    stage_dir: *?Io.Dir,
+    options: FreshPublishOptions,
 ) !FreshPublishResult {
     try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, dist_rel);
     if (cwd.statFile(io, dist_rel, .{ .follow_symlinks = false })) |st| {
@@ -426,49 +447,25 @@ pub fn tryPublishFreshStageDir(
         stage_dir.* = null;
     }
 
-    if (cwd.renamePreserve(stage_rel, cwd, dist_rel, io)) |_| {
-        if (stats) |s| s.renames += 1;
+    const rename_result: Io.Dir.RenamePreserveError!void = if (options.test_force_rename_preserve_unsupported)
+        error.OperationUnsupported
+    else
+        cwd.renamePreserve(stage_rel, cwd, dist_rel, io);
+
+    if (rename_result) |_| {
+        if (options.stats) |s| s.renames += 1;
         return .published;
     } else |err| switch (err) {
-        error.PathAlreadyExists => {
-            try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, dist_rel);
-            return .fallback_needed;
-        },
-        error.OperationUnsupported, error.AccessDenied, error.PermissionDenied, error.IsDir => {
-            // Some Linux kernels/filesystems (including Ubuntu ext4) return
-            // EINVAL for renameat2(RENAME_NOREPLACE), causing Zig's
-            // renamePreserve to fall back to hard-linking a directory. On
-            // POSIX, plain rename of a directory into a non-existent path is
-            // atomic and still fails with NotDir/DirNotEmpty if a file,
-            // symlink, or non-empty directory appeared concurrently.
-            if (comptime builtin.os.tag != .windows) {
-                if (cwd.statFile(io, dist_rel, .{ .follow_symlinks = false })) |st| {
-                    if (st.kind == .sym_link) return error.TargetOutputSymlink;
-                    return .fallback_needed;
-                } else |st_err| switch (st_err) {
-                    error.FileNotFound => {},
-                    else => return .fallback_needed,
-                }
-                cwd.rename(stage_rel, cwd, dist_rel, io) catch |ren_err| switch (ren_err) {
-                    error.CrossDevice,
-                    error.DirNotEmpty,
-                    error.NotDir,
-                    error.IsDir,
-                    error.AccessDenied,
-                    error.PermissionDenied,
-                    error.FileBusy,
-                    => {
-                        try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, dist_rel);
-                        return .fallback_needed;
-                    },
-                    else => return ren_err,
-                };
-                if (stats) |s| s.renames += 1;
-                return .published;
-            }
-            return .fallback_needed;
-        },
-        error.CrossDevice, error.FileBusy, error.DirNotEmpty, error.NotDir => {
+        error.PathAlreadyExists,
+        error.OperationUnsupported,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.IsDir,
+        error.CrossDevice,
+        error.FileBusy,
+        error.DirNotEmpty,
+        error.NotDir,
+        => {
             try target_mod.rejectSymlinkAlongPath(io, cwd, gpa, dist_rel);
             return .fallback_needed;
         },
@@ -684,4 +681,73 @@ test "tryPublishFreshStageDir atomically publishes fresh target, falls back on e
         error.TargetOutputSymlink,
         tryPublishFreshStageDir(io, gpa, cwd, stage3, dist3, &stage3_dir, null),
     );
+
+    // 4. Existing EMPTY target directory must NOT be clobbered (inode preserved).
+    const stage4 = try std.fmt.allocPrint(gpa, "{s}/dist4.boris-stage", .{base});
+    defer gpa.free(stage4);
+    const dist4 = try std.fmt.allocPrint(gpa, "{s}/dist4", .{base});
+    defer gpa.free(dist4);
+    try cwd.createDirPath(io, stage4);
+    try cwd.createDirPath(io, dist4);
+    const dist4_stat_before = try cwd.statFile(io, dist4, .{ .follow_symlinks = false });
+    var stage4_dir: ?Io.Dir = try cwd.openDir(io, stage4, .{ .iterate = true });
+    defer if (stage4_dir) |d| d.close(io);
+    try stage4_dir.?.writeFile(io, .{ .sub_path = "index.html", .data = "<h1>EmptyTarget</h1>" });
+
+    var stats4: PublishStats = .{};
+    const res4 = try tryPublishFreshStageDir(io, gpa, cwd, stage4, dist4, &stage4_dir, &stats4);
+    try testing.expectEqual(FreshPublishResult.fallback_needed, res4);
+    try testing.expectEqual(@as(u64, 0), stats4.renames);
+    const dist4_stat_after = try cwd.statFile(io, dist4, .{ .follow_symlinks = false });
+    if (comptime @import("builtin").os.tag != .windows) {
+        try testing.expectEqual(dist4_stat_before.inode, dist4_stat_after.inode);
+    }
+    // Verify the underlying renamePreserve primitive itself refuses to replace an empty dir.
+    if (stage4_dir) |d| {
+        d.close(io);
+        stage4_dir = null;
+    }
+    if (cwd.renamePreserve(stage4, cwd, dist4, io)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.PathAlreadyExists, error.AccessDenied, error.OperationUnsupported => {},
+        else => return err,
+    }
+    const dist4_stat_after_direct = try cwd.statFile(io, dist4, .{ .follow_symlinks = false });
+    if (comptime @import("builtin").os.tag != .windows) {
+        try testing.expectEqual(dist4_stat_before.inode, dist4_stat_after_direct.inode);
+    }
+    const stage4_idx_path = try std.fmt.allocPrint(gpa, "{s}/index.html", .{stage4});
+    defer gpa.free(stage4_idx_path);
+    const stage4_idx = try cwd.readFileAlloc(io, stage4_idx_path, gpa, .unlimited);
+    defer gpa.free(stage4_idx);
+    try testing.expectEqualStrings("<h1>EmptyTarget</h1>", stage4_idx);
+
+    // 5. When genuine no-replace rename is unsupported (`OperationUnsupported`),
+    //    we MUST fall back to per-file commit instead of calling plain POSIX
+    //    `rename` (which would atomically clobber an empty target directory).
+    const stage5 = try std.fmt.allocPrint(gpa, "{s}/dist5.boris-stage", .{base});
+    defer gpa.free(stage5);
+    const dist5 = try std.fmt.allocPrint(gpa, "{s}/dist5", .{base});
+    defer gpa.free(dist5);
+    try cwd.createDirPath(io, stage5);
+    var stage5_dir: ?Io.Dir = try cwd.openDir(io, stage5, .{ .iterate = true });
+    defer if (stage5_dir) |d| d.close(io);
+    try stage5_dir.?.writeFile(io, .{ .sub_path = "index.html", .data = "<h1>UnsupportedFallback</h1>" });
+
+    var stats5: PublishStats = .{};
+    const res5 = try tryPublishFreshStageDirWithOptions(io, gpa, cwd, stage5, dist5, &stage5_dir, .{
+        .stats = &stats5,
+        .test_force_rename_preserve_unsupported = true,
+    });
+    try testing.expectEqual(FreshPublishResult.fallback_needed, res5);
+    try testing.expect(stage5_dir == null);
+    try testing.expectEqual(@as(u64, 0), stats5.renames);
+    // `dist5` was NOT created via plain `rename`; `stage5` stays intact for per-file publish.
+    try testing.expectError(error.FileNotFound, cwd.access(io, dist5, .{}));
+    const stage5_idx_path = try std.fmt.allocPrint(gpa, "{s}/index.html", .{stage5});
+    defer gpa.free(stage5_idx_path);
+    const stage5_idx = try cwd.readFileAlloc(io, stage5_idx_path, gpa, .unlimited);
+    defer gpa.free(stage5_idx);
+    try testing.expectEqualStrings("<h1>UnsupportedFallback</h1>", stage5_idx);
 }

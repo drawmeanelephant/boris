@@ -499,14 +499,18 @@ When `{{toc}}` is present, after body render (Oliver + Aside stream):
    verification (non-symlink parent path and file matching the prior manifest's
    size and SHA-256) compares its newly assembled segment stream's length and
    SHA-256 against the verified live file without concatenating in memory and
-   skips staging/commit when the bytes are identical.
+   skips staging/commit when the bytes are identical. Reused unchanged pages
+   are not counted in `pages_written` (or logged as `wrote` in non-quiet output,
+   where they log as `unchanged`) and are attributed separately via
+   `pages_reused` (`CompileStats`) and `unchanged_page_reuses` (`--timings`).
 4. Target commit publishes the completed staging tree into the target root:
    - When the target root did not exist prior to publication, the coordinator
      re-checks symlink safety along the target path and commits the whole
-     staging tree with a single atomic directory rename (`renamePreserve` /
-     POSIX non-clobbering directory `rename`), falling back to per-file commit
-     if the target appeared concurrently or the filesystem rejects the
-     directory rename.
+     staging tree with a single atomic non-replacing directory rename
+     (`renamePreserve`), falling back to per-file commit if the target appeared
+     concurrently or the host OS/filesystem does not support genuine
+     non-replacing directory rename (never falling back to plain POSIX
+     `rename`, which could atomically clobber an empty target directory).
    - When the target root already exists, `publishStageTree` walks the staging
      tree directory by directory, validating and opening each destination
      subdirectory once with no-follow semantics (`H-03`), renaming staged files

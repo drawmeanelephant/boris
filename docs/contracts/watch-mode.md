@@ -186,8 +186,10 @@ Common fields:
 {"event":"build-succeeded","phase":"rebuild","mode":"html","targets":["default"],"changed":["index.md"],"pages_written":1,"duration_ms":45}
 ```
 
-- `pages_written` is the number of pages written this cycle (`null` when the
-  compile path does not report it — always `null` in `validate` mode, which
+- `pages_written` is the number of pages actually written (staged and
+  committed) this cycle — excluding cache-skipped pages and dependency-expanded
+  pages whose re-rendered bytes matched their verified live output (`null` when
+  the compile path does not report it — always `null` in `validate` mode, which
   writes nothing); `duration_ms` is the elapsed wall time of the build.
 
 Validate mode uses the same event names with `mode` `"validate"`:

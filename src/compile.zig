@@ -262,6 +262,8 @@ pub const experimental: bool = true;
 /// Counts and scratch-arena capacities observed during an HTML compile.
 pub const CompileStats = struct {
     pages_written: usize = 0,
+    pages_rendered: usize = 0,
+    pages_reused: usize = 0,
     pages_attempted: usize = 0,
     peak_whiteboard_capacity: usize = 0,
     last_reset_capacity: usize = 0,
@@ -574,6 +576,7 @@ pub fn compileHtmlToSink(
         defer gpa.free(html);
         try sink.emit(page.output_path, "text/html; charset=utf-8", html);
         stats.pages_written += 1;
+        stats.pages_rendered += 1;
         stats.pages_attempted += 1;
     }
     if (sources == .memory) {
@@ -1846,6 +1849,8 @@ pub fn compileHtmlSiteMulti(
 
         if (compileOneTarget(io, gpa, &db, plan, base_options, &shared, &site, &layout_cache)) |st| {
             total_stats.pages_written += st.pages_written;
+            total_stats.pages_rendered += st.pages_rendered;
+            total_stats.pages_reused += st.pages_reused;
             total_stats.pages_attempted += st.pages_attempted;
             if (st.peak_whiteboard_capacity > total_stats.peak_whiteboard_capacity) {
                 total_stats.peak_whiteboard_capacity = st.peak_whiteboard_capacity;
@@ -2155,9 +2160,11 @@ fn parallelWorker(ctx: *ParallelContext) void {
             ctx.page_staged[page_index] = (outcome == .staged);
             const cap = doc_arena.queryCapacity();
             ctx.mutex.lockUncancelable(ctx.io);
-            ctx.pages_written += 1;
             switch (outcome) {
-                .staged => ctx.staged_page_writes += 1,
+                .staged => {
+                    ctx.pages_written += 1;
+                    ctx.staged_page_writes += 1;
+                },
                 .reused_unchanged => ctx.unchanged_page_reuses += 1,
             }
             if (cap > ctx.peak_whiteboard_capacity) {
@@ -4208,6 +4215,8 @@ fn renderPages(
 
         stats.pages_attempted = db.len();
         stats.pages_written = ctx.pages_written;
+        stats.pages_reused = @intCast(ctx.unchanged_page_reuses);
+        stats.pages_rendered = stats.pages_written + stats.pages_reused;
         staged_page_writes = ctx.staged_page_writes;
         unchanged_page_reuses = ctx.unchanged_page_reuses;
         stats.peak_whiteboard_capacity = ctx.peak_whiteboard_capacity;
@@ -4216,7 +4225,11 @@ fn renderPages(
         for (db.items(), 0..) |page, page_idx| {
             if (is_dirty[page_idx]) {
                 if (!options.quiet) {
-                    std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    if (page_staged[page_idx]) {
+                        std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    } else {
+                        std.debug.print("  unchanged {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    }
                 }
             } else {
                 if (!options.quiet) {
@@ -4262,13 +4275,22 @@ fn renderPages(
                     },
                 );
                 page_staged[page_index] = (outcome == .staged);
-                stats.pages_written += 1;
+                stats.pages_rendered += 1;
                 switch (outcome) {
-                    .staged => staged_page_writes += 1,
-                    .reused_unchanged => unchanged_page_reuses += 1,
-                }
-                if (!options.quiet) {
-                    std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                    .staged => {
+                        stats.pages_written += 1;
+                        staged_page_writes += 1;
+                        if (!options.quiet) {
+                            std.debug.print("  wrote {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                        }
+                    },
+                    .reused_unchanged => {
+                        stats.pages_reused += 1;
+                        unchanged_page_reuses += 1;
+                        if (!options.quiet) {
+                            std.debug.print("  unchanged {s}/{s}\n", .{ options.dist_dir, page.output_path });
+                        }
+                    },
                 }
             } else {
                 if (!options.quiet) {

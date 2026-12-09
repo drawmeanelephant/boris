@@ -1176,7 +1176,9 @@ test "HTML path emits deterministic escaped direct children with selected layout
         .incremental = true,
         .quiet = true,
     });
-    try std.testing.expectEqual(@as(usize, 3), incremental.pages_written);
+    try std.testing.expectEqual(@as(usize, 2), incremental.pages_written);
+    try std.testing.expectEqual(@as(usize, 1), incremental.pages_reused);
+    try std.testing.expectEqual(@as(usize, 3), incremental.pages_rendered);
     const updated_parent = try readAllFile(io, dist_dir, "index.html", gpa);
     defer gpa.free(updated_parent);
     try std.testing.expect(std.mem.indexOf(u8, updated_parent, "Alpha Updated") != null);
