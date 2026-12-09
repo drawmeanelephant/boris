@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+# Narrow infrastructure retry for GitHub Actions CI runs where one or more
+# hosted macOS lanes were cancelled before runner assignment due to hosted
+# runner capacity exhaustion (issue #1232).
+#
+# Inputs via environment:
+#   REPOSITORY   owner/repo (required)
+#   RUN_ID       GitHub Actions workflow run id (required, integer)
+#   RUN_ATTEMPT  Workflow run attempt number to inspect (required, integer)
+#   GH_TOKEN     GitHub token with actions:write (if APPLY=true), checks:read,
+#                contents:read (optional locally when gh is authenticated)
+#   APPLY        "true" to request partial rerun; default "false" (dry-run)
+#
+# Optional offline test seam (unused in GitHub Actions):
+#   CI_RETRY_FIXTURE_DIR       Directory with run.json, jobs.json, optional
+#                              branch.json / branch.404 / branch.error, and
+#                              annotations-<check_run_id>.json
+#   CI_RETRY_FIXTURE_POST_LOG  File path to record POST endpoint in fixture mode
+#
+# Compatible with both macOS /bin/bash (3.2) and Linux bash (5.x).
+# Exit codes: 0 = evaluated (retried, dry-run eligible, or declined);
+#             2 = usage, missing dependency, or API transport failure.
+
+set -euo pipefail
+
+PROG="ci-retry-never-assigned-macos"
+REQUIRED_ANNOTATION="The job was not acquired by Runner of type hosted"
+AGGREGATE_JOB_NAME="ci"
+TARGET_LABEL="macos-latest"
+MAX_RETRY_FROM_ATTEMPT=2
+API_BASE="${GITHUB_API_URL:-https://api.github.com}"
+API_BASE="${API_BASE%/}"
+
+die() {
+  printf '%s: %s\n' "$PROG" "$*" >&2
+  exit 2
+}
+
+lowercase() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+sanitize_inline() {
+  printf '%s' "$1" | tr '\r\n' '  '
+}
+
+require_inputs() {
+  [[ -n "${REPOSITORY:-}" ]] || die "REPOSITORY is required (owner/repo)"
+  [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+    || die "REPOSITORY must be in owner/repo form, got '${REPOSITORY}'"
+
+  [[ -n "${RUN_ID:-}" ]] || die "RUN_ID is required"
+  [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] \
+    || die "RUN_ID must be a positive integer, got '${RUN_ID}'"
+
+  [[ -n "${RUN_ATTEMPT:-}" ]] || die "RUN_ATTEMPT is required"
+  [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] \
+    || die "RUN_ATTEMPT must be a positive integer, got '${RUN_ATTEMPT}'"
+
+  case "${APPLY:-false}" in
+    true) APPLY_MODE="true" ;;
+    false|"") APPLY_MODE="false" ;;
+    *) die "APPLY must be 'true' or 'false' (default false), got '${APPLY}'" ;;
+  esac
+
+  command -v jq >/dev/null 2>&1 || die "jq is required but not installed"
+  if [[ -z "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    command -v gh >/dev/null 2>&1 || die "gh is required but not installed"
+  else
+    [[ -d "$CI_RETRY_FIXTURE_DIR" ]] || die "CI_RETRY_FIXTURE_DIR is not a directory: '${CI_RETRY_FIXTURE_DIR}'"
+  fi
+}
+
+fetch_run_json() {
+  local out_file="$1" err_file="$2"
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    local src="${CI_RETRY_FIXTURE_DIR}/run.json"
+    [[ -f "$src" ]] || die "fixture missing ${src}"
+    cp "$src" "$out_file"
+    return 0
+  fi
+  if ! gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" >"$out_file" 2>"$err_file"; then
+    die "failed to fetch run metadata for ${REPOSITORY} run ${RUN_ID}: $(sanitize_inline "$(cat "$err_file")")"
+  fi
+}
+
+# Returns 0 when SHA resolved into out_sha_file, 4 on HTTP 404, 1 on other error.
+fetch_branch_sha() {
+  local branch="$1" out_sha_file="$2" out_err_file="$3"
+  local resp_file="${TMPDIR_WORK}/branch.json"
+  : >"$out_sha_file"
+  : >"$out_err_file"
+
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    if [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.json" ]]; then
+      jq -r '.commit.sha // ""' "${CI_RETRY_FIXTURE_DIR}/branch.json" >"$out_sha_file"
+      [[ -s "$out_sha_file" ]] && return 0
+      printf 'fixture branch.json missing .commit.sha\n' >"$out_err_file"
+      return 1
+    elif [[ -f "${CI_RETRY_FIXTURE_DIR}/branch.error" ]]; then
+      cp "${CI_RETRY_FIXTURE_DIR}/branch.error" "$out_err_file"
+      return 1
+    else
+      printf 'Branch not found (HTTP 404)\n' >"$out_err_file"
+      return 4
+    fi
+  fi
+
+  local encoded rc
+  encoded="$(jq -rn --arg b "$branch" '$b | @uri')"
+  gh api "repos/${REPOSITORY}/branches/${encoded}" >"$resp_file" 2>"$out_err_file" && rc=0 || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    jq -r '.commit.sha // ""' "$resp_file" >"$out_sha_file"
+    [[ -s "$out_sha_file" ]] && return 0
+    printf 'branch response missing .commit.sha\n' >"$out_err_file"
+    return 1
+  fi
+  if grep -q 'HTTP 404' "$out_err_file"; then
+    return 4
+  fi
+  return 1
+}
+
+fetch_attempt_jobs_json() {
+  local out_file="$1" err_file="$2"
+  local raw_file="${TMPDIR_WORK}/jobs-raw.json"
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    local src="${CI_RETRY_FIXTURE_DIR}/jobs.json"
+    [[ -f "$src" ]] || die "fixture missing ${src}"
+    cp "$src" "$raw_file"
+  else
+    if ! gh api --paginate "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" \
+      >"$raw_file" 2>"$err_file"; then
+      die "failed to fetch jobs for ${REPOSITORY} run ${RUN_ID} attempt ${RUN_ATTEMPT}: $(sanitize_inline "$(cat "$err_file")")"
+    fi
+  fi
+  if ! jq -s '{total_count: (.[0].total_count // ((.[0].jobs // []) | length)), jobs: ([.[].jobs[]])}' \
+    "$raw_file" >"$out_file" 2>"$err_file"; then
+    die "failed to parse jobs JSON: $(sanitize_inline "$(cat "$err_file")")"
+  fi
+}
+
+# Validate check_run_url stays within expected API_BASE and REPOSITORY, then
+# fetch paginated check-run annotations into out_file.
+# Returns 0 on success, 3 on invalid/unexpected check_run_url.
+fetch_check_run_annotations_json() {
+  local check_run_url="$1" out_file="$2" err_file="$3"
+  local prefix="${API_BASE}/repos/"
+  case "$check_run_url" in
+    "${prefix}"*) ;;
+    *) return 3 ;;
+  esac
+
+  local rest="${check_run_url#"$prefix"}"
+  if [[ ! "$rest" =~ ^([^/]+/[^/]+)/check-runs/([0-9]+)$ ]]; then
+    return 3
+  fi
+
+  local url_repo="${BASH_REMATCH[1]}"
+  local check_run_id="${BASH_REMATCH[2]}"
+  if [[ "$(lowercase "$url_repo")" != "$(lowercase "$REPOSITORY")" ]]; then
+    return 3
+  fi
+
+  local raw_file="${TMPDIR_WORK}/annotations-${check_run_id}-raw.json"
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    local src="${CI_RETRY_FIXTURE_DIR}/annotations-${check_run_id}.json"
+    [[ -f "$src" ]] || die "fixture missing ${src}"
+    cp "$src" "$raw_file"
+  else
+    if ! gh api --paginate "repos/${REPOSITORY}/check-runs/${check_run_id}/annotations?per_page=100" \
+      >"$raw_file" 2>"$err_file"; then
+      die "failed to fetch annotations for check-run ${check_run_id}: $(sanitize_inline "$(cat "$err_file")")"
+    fi
+  fi
+
+  if ! jq -s 'add // []' "$raw_file" >"$out_file" 2>"$err_file"; then
+    die "failed to parse annotations JSON for check-run ${check_run_id}: $(sanitize_inline "$(cat "$err_file")")"
+  fi
+  return 0
+}
+
+request_partial_rerun() {
+  local endpoint="repos/${REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+  local err_file="${TMPDIR_WORK}/rerun.err"
+  if [[ -n "${CI_RETRY_FIXTURE_DIR:-}" ]]; then
+    if [[ -n "${CI_RETRY_FIXTURE_POST_LOG:-}" ]]; then
+      printf 'POST %s\n' "$endpoint" >>"$CI_RETRY_FIXTURE_POST_LOG"
+    fi
+    return 0
+  fi
+  if ! gh api -X POST "$endpoint" >/dev/null 2>"$err_file"; then
+    die "failed to request partial rerun via POST ${endpoint}: $(sanitize_inline "$(cat "$err_file")")"
+  fi
+}
+
+emit_summary() {
+  local summary_file="$1"
+  cat "$summary_file"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    cat "$summary_file" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+main() {
+  require_inputs
+
+  TMPDIR_WORK="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR_WORK"' EXIT
+
+  local run_file="${TMPDIR_WORK}/run.json"
+  local jobs_file="${TMPDIR_WORK}/jobs.json"
+  local err_file="${TMPDIR_WORK}/api.err"
+  local sha_file="${TMPDIR_WORK}/branch.sha"
+  local summary_file="${TMPDIR_WORK}/summary.md"
+
+  local -a guard_blocks=()
+  local -a verified_candidates=()
+  local -a unverified_candidates=()
+  local -a disqualifying_leaves=()
+
+  # Step 1: Fetch run metadata.
+  fetch_run_json "$run_file" "$err_file"
+
+  local run_name run_status run_conclusion current_attempt run_event head_branch head_sha head_repo base_repo
+  run_name="$(jq -r '.name // ""' "$run_file")"
+  run_status="$(jq -r '.status // ""' "$run_file")"
+  run_conclusion="$(jq -r '.conclusion // ""' "$run_file")"
+  current_attempt="$(jq -r '.run_attempt // ""' "$run_file")"
+  run_event="$(jq -r '.event // ""' "$run_file")"
+  head_branch="$(jq -r '.head_branch // ""' "$run_file")"
+  head_sha="$(jq -r '.head_sha // ""' "$run_file")"
+  head_repo="$(jq -r '.head_repository.full_name // ""' "$run_file")"
+  base_repo="$(jq -r '.repository.full_name // ""' "$run_file")"
+
+  [[ "$current_attempt" =~ ^[0-9]+$ ]] || die "run metadata missing numeric .run_attempt (got '${current_attempt}')"
+
+  # Step 2: Confirm supplied attempt is the current attempt and run state qualifies.
+  if [[ "$current_attempt" != "$RUN_ATTEMPT" ]]; then
+    guard_blocks+=("stale attempt: supplied RUN_ATTEMPT=${RUN_ATTEMPT} does not match current run_attempt=${current_attempt}")
+  fi
+  if [[ "$RUN_ATTEMPT" -gt "$MAX_RETRY_FROM_ATTEMPT" ]]; then
+    guard_blocks+=("attempt cap: RUN_ATTEMPT=${RUN_ATTEMPT} reached automatic retry limit (must be < $((MAX_RETRY_FROM_ATTEMPT + 1)))")
+  fi
+  if [[ "$run_status" != "completed" ]]; then
+    guard_blocks+=("run status: expected 'completed', got '${run_status:-<empty>}'")
+  fi
+  if [[ "$run_conclusion" != "failure" ]]; then
+    guard_blocks+=("run conclusion: expected 'failure', got '${run_conclusion:-<empty>}'")
+  fi
+
+  # Step 3: Freshness guard (same-repo branch head must still match head_sha).
+  local freshness_note=""
+  if [[ -z "$head_branch" || -z "$head_sha" ]]; then
+    freshness_note="unresolvable (missing head_branch or head_sha)"
+    guard_blocks+=("freshness: run metadata missing head_branch or head_sha; declining conservatively")
+  elif [[ -z "$head_repo" ]] || [[ "$(lowercase "$head_repo")" != "$(lowercase "$REPOSITORY")" ]] \
+    || ([[ -n "$base_repo" ]] && [[ "$(lowercase "$head_repo")" != "$(lowercase "$base_repo")" ]]); then
+    freshness_note="non-same-repo head ('$(sanitize_inline "${head_repo:-<none>}")')"
+    guard_blocks+=("freshness: head repository '$(sanitize_inline "${head_repo:-<none>}")' does not match '${REPOSITORY}' (fork or unresolvable); declining conservatively")
+  else
+    local branch_rc branch_sha
+    fetch_branch_sha "$head_branch" "$sha_file" "$err_file" && branch_rc=0 || branch_rc=$?
+    if [[ $branch_rc -eq 0 ]]; then
+      branch_sha="$(cat "$sha_file")"
+      if [[ "$branch_sha" == "$head_sha" ]]; then
+        freshness_note="fresh (branch '$(sanitize_inline "$head_branch")' is still at ${head_sha})"
+      else
+        freshness_note="superseded (branch '$(sanitize_inline "$head_branch")' moved from ${head_sha} to ${branch_sha})"
+        guard_blocks+=("freshness: branch '$(sanitize_inline "$head_branch")' moved from ${head_sha} to ${branch_sha} (superseded)")
+      fi
+    elif [[ $branch_rc -eq 4 ]]; then
+      freshness_note="missing (branch '$(sanitize_inline "$head_branch")' no longer exists)"
+      guard_blocks+=("freshness: branch '$(sanitize_inline "$head_branch")' no longer exists (merged or deleted)")
+    else
+      local b_err
+      b_err="$(sanitize_inline "$(cat "$err_file")")"
+      freshness_note="unresolvable (branch '$(sanitize_inline "$head_branch")' lookup failed)"
+      guard_blocks+=("freshness: could not resolve branch '$(sanitize_inline "$head_branch")' (${b_err:-unknown error}); declining conservatively")
+    fi
+  fi
+
+  # Step 4: Fetch jobs for the exact attempt.
+  fetch_attempt_jobs_json "$jobs_file" "$err_file"
+
+  local total_jobs fetched_jobs acceptable_count aggregate_summary
+  total_jobs="$(jq -r '.total_count // 0' "$jobs_file")"
+  fetched_jobs="$(jq -r '.jobs | length' "$jobs_file")"
+  acceptable_count="$(jq -r --arg agg "$AGGREGATE_JOB_NAME" \
+    '.jobs | map(select(.name != $agg and .status == "completed" and (.conclusion == "success" or .conclusion == "skipped"))) | length' \
+    "$jobs_file")"
+  aggregate_summary="$(jq -r --arg agg "$AGGREGATE_JOB_NAME" \
+    '.jobs | map(select(.name == $agg) | "job \(.id) (\(.name)): status=\(.status // "unknown"), conclusion=\(.conclusion // "null")") | join("; ")' \
+    "$jobs_file")"
+
+  if [[ "$fetched_jobs" -eq 0 ]]; then
+    disqualifying_leaves+=("no jobs returned for run ${RUN_ID} attempt ${RUN_ATTEMPT}")
+  elif [[ "$total_jobs" -gt "$fetched_jobs" ]]; then
+    disqualifying_leaves+=("truncated jobs response (${fetched_jobs} fetched of ${total_jobs} total); declining conservatively")
+  fi
+
+  # Step 5: Classify every job except the aggregate named `ci`.
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    disqualifying_leaves+=("$(sanitize_inline "$line")")
+  done < <(jq -r --arg agg "$AGGREGATE_JOB_NAME" --arg label "$TARGET_LABEL" '
+    .jobs[]
+    | select(.name != $agg)
+    | select(
+        (
+          (.status == "completed" and (.conclusion == "success" or .conclusion == "skipped"))
+          or (
+            .status == "completed"
+            and .conclusion == "cancelled"
+            and ((.steps // []) | length) == 0
+            and (.runner_id == null or .runner_id == 0 or .runner_id == "")
+            and ((.runner_name // "") == "")
+            and ((.labels // []) | any(. == $label))
+          )
+        ) | not
+      )
+    | "job \(.id) (\(.name)): status=\(.status // "unknown"), conclusion=\(.conclusion // "null"), steps=\((.steps // []) | length), runner_id=\(.runner_id // "null"), runner_name=\((.runner_name // "") | @json), labels=\((.labels // []) | join(","))"
+  ' "$jobs_file")
+
+  # Step 6: Verify each shape-matched candidate via its check_run_url annotations.
+  local cand_json job_id job_name check_run_url ann_file ann_rc matched_msg observed_msgs
+  while IFS= read -r cand_json; do
+    [[ -n "$cand_json" ]] || continue
+    job_id="$(printf '%s\n' "$cand_json" | jq -r '.id')"
+    job_name="$(sanitize_inline "$(printf '%s\n' "$cand_json" | jq -r '.name // ""')")"
+    check_run_url="$(printf '%s\n' "$cand_json" | jq -r '.check_run_url // ""')"
+    ann_file="${TMPDIR_WORK}/annotations-${job_id}.json"
+
+    fetch_check_run_annotations_json "$check_run_url" "$ann_file" "$err_file" && ann_rc=0 || ann_rc=$?
+    if [[ $ann_rc -eq 3 ]]; then
+      unverified_candidates+=("job ${job_id} (${job_name}): invalid or unexpected check_run_url '$(sanitize_inline "$check_run_url")'")
+      continue
+    fi
+
+    matched_msg="$(jq -r --arg needle "$REQUIRED_ANNOTATION" \
+      '[.[] | (.message // "") | select(contains($needle))] | first // ""' \
+      "$ann_file")"
+    if [[ -n "$matched_msg" ]]; then
+      verified_candidates+=("job ${job_id} (${job_name}): verified annotation \"$(sanitize_inline "$matched_msg")\"")
+    else
+      observed_msgs="$(jq -r '[.[] | (.message // "") | select(length > 0)] | if length == 0 then "<none>" else join("; ") end' "$ann_file")"
+      unverified_candidates+=("job ${job_id} (${job_name}): missing required annotation \"${REQUIRED_ANNOTATION}\" (observed: $(sanitize_inline "$observed_msgs"))")
+    fi
+  done < <(jq -c --arg agg "$AGGREGATE_JOB_NAME" --arg label "$TARGET_LABEL" '
+    .jobs[]
+    | select(
+        .name != $agg
+        and .status == "completed"
+        and .conclusion == "cancelled"
+        and ((.steps // []) | length) == 0
+        and (.runner_id == null or .runner_id == 0 or .runner_id == "")
+        and ((.runner_name // "") == "")
+        and ((.labels // []) | any(. == $label))
+      )
+    | {id, name, check_run_url}
+  ' "$jobs_file")
+
+  # Step 7: Decide and optionally apply partial rerun (NEVER full-run rerun).
+  local rerun_endpoint="repos/${REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+  local leaf_eligible="false"
+  if [[ ${#verified_candidates[@]} -gt 0 ]] \
+    && [[ ${#unverified_candidates[@]} -eq 0 ]] \
+    && [[ ${#disqualifying_leaves[@]} -eq 0 ]]; then
+    leaf_eligible="true"
+  fi
+
+  local decision=""
+  if [[ "$leaf_eligible" == "true" ]] && [[ ${#guard_blocks[@]} -eq 0 ]]; then
+    if [[ "$APPLY_MODE" == "true" ]]; then
+      request_partial_rerun
+      decision="APPLIED: requested partial rerun via POST ${rerun_endpoint}"
+    else
+      decision="DRY-RUN ELIGIBLE: would request partial rerun via POST ${rerun_endpoint}"
+    fi
+  elif [[ "$leaf_eligible" == "true" ]]; then
+    decision="DECLINED: verified acquisition-failure candidate(s) found with no disqualifying leaf, but run-level guard(s) prevented retry (would otherwise use POST ${rerun_endpoint})"
+  else
+    decision="DECLINED: run disqualified from narrow hosted-macOS acquisition retry (no rerun requested)"
+  fi
+
+  # Step 8: Write concise summary (stdout and GITHUB_STEP_SUMMARY when set).
+  {
+    printf '## CI infrastructure retry (never-assigned hosted macOS)\n\n'
+    printf -- '- Repository: `%s`\n' "$REPOSITORY"
+    printf -- '- Run: `%s` (workflow: `%s`, event: `%s`, status: `%s`, conclusion: `%s`)\n' \
+      "$RUN_ID" "$(sanitize_inline "${run_name:-<unknown>}")" "$(sanitize_inline "${run_event:-<unknown>}")" \
+      "$(sanitize_inline "${run_status:-<unknown>}")" "$(sanitize_inline "${run_conclusion:-<unknown>}")"
+    printf -- '- Attempt: requested `%s`, current `%s`\n' "$RUN_ATTEMPT" "$current_attempt"
+    printf -- '- Head: branch `%s`, sha `%s`, repo `%s`\n' \
+      "$(sanitize_inline "${head_branch:-<none>}")" "$(sanitize_inline "${head_sha:-<none>}")" "$(sanitize_inline "${head_repo:-<none>}")"
+    printf -- '- Freshness: %s\n' "$freshness_note"
+    printf -- '- Mode: `%s`\n' "$( [[ "$APPLY_MODE" == "true" ]] && printf 'apply' || printf 'dry-run' )"
+    printf -- '- Leaf jobs inspected: `%s` total (`%s` acceptable success/skipped; aggregate: %s)\n' \
+      "$fetched_jobs" "$acceptable_count" "${aggregate_summary:-none}"
+    printf '\n### Verified acquisition-failure candidates (%s)\n' "${#verified_candidates[@]}"
+    if [[ ${#verified_candidates[@]} -gt 0 ]]; then
+      local item
+      for item in "${verified_candidates[@]}"; do
+        printf -- '- %s\n' "$item"
+      done
+    else
+      printf -- '- None\n'
+    fi
+    if [[ ${#unverified_candidates[@]} -gt 0 ]]; then
+      printf '\n### Unverified zero-step macOS candidates (%s)\n' "${#unverified_candidates[@]}"
+      local uitem
+      for uitem in "${unverified_candidates[@]}"; do
+        printf -- '- %s\n' "$uitem"
+      done
+    fi
+    printf '\n### Disqualifying leaf jobs (%s)\n' "${#disqualifying_leaves[@]}"
+    if [[ ${#disqualifying_leaves[@]} -gt 0 ]]; then
+      local ditem
+      for ditem in "${disqualifying_leaves[@]}"; do
+        printf -- '- %s\n' "$ditem"
+      done
+    else
+      printf -- '- None\n'
+    fi
+    printf '\n### Run-level guard blocks (%s)\n' "${#guard_blocks[@]}"
+    if [[ ${#guard_blocks[@]} -gt 0 ]]; then
+      local gitem
+      for gitem in "${guard_blocks[@]}"; do
+        printf -- '- %s\n' "$gitem"
+      done
+    else
+      printf -- '- None\n'
+    fi
+    printf '\n### Decision\n- %s\n' "$decision"
+  } >"$summary_file"
+
+  emit_summary "$summary_file"
+}
+
+main "$@"
