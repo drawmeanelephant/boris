@@ -51,7 +51,7 @@
 set -euo pipefail
 
 PROG="ci-retry-never-assigned-macos"
-REQUIRED_ANNOTATION="The job was not acquired by Runner of type hosted"
+REQUIRED_ANNOTATION="The job was not acquired by Runner of type hosted even after multiple attempts"
 AGGREGATE_JOB_NAME="ci"
 TARGET_LABEL="macos-latest"
 MAX_RETRY_FROM_ATTEMPT=2
@@ -181,7 +181,10 @@ fetch_attempt_jobs_json() {
     fi
   fi
   if ! jq -s -e '
-    def isint: (type == "number") and ((tostring) | test("^-?[0-9]+$"));
+    # Mathematical-integer contract: integral within safe range; input
+    # spelling (3e0 vs 3) is irrelevant because values are canonically
+    # reserialized before shell consumers. Coherent under both jq flavors.
+    def isint: (type == "number") and (. == floor) and (. < 9007199254740993) and (. > -9007199254740993);
     def jobok: type == "object"
       and (has("id")) and (.id | isint)
       and (has("name")) and ((.name | type) == "string")
@@ -198,7 +201,7 @@ fetch_attempt_jobs_json() {
     elif (([.[].jobs[].id] | unique | length) != ([.[].jobs[]] | length)) then null
     elif (([.[].jobs[].check_run_url] | unique | length) != ([.[].jobs[]] | length)) then null
     elif (([.[].jobs[]] | length) != .[0].total_count) then null
-    else {total_count: .[0].total_count, jobs: ([.[].jobs[]])} end' \
+    else {total_count: (.[0].total_count | floor), jobs: ([.[].jobs[]])} end' \
     "$raw_file" >"$out_file" 2>"$err_file"; then
     die "jobs JSON malformed or schema-unexpected: $(sanitize_inline "$(cat "$err_file")")"
   fi
@@ -208,7 +211,7 @@ fetch_attempt_jobs_json() {
 # fetch paginated check-run annotations into out_file.
 # Returns 0 on success, 3 on invalid/unexpected check_run_url.
 fetch_check_run_annotations_json() {
-  local check_run_url="$1" out_file="$2" err_file="$3"
+  local check_run_url="$1" out_file="$2" err_file="$3" expected_job_id="${4:-}"
   local prefix="${API_BASE}/repos/"
   case "$check_run_url" in
     "${prefix}"*) ;;
@@ -223,6 +226,13 @@ fetch_check_run_annotations_json() {
   local url_repo="${BASH_REMATCH[1]}"
   local check_run_id="${BASH_REMATCH[2]}"
   if [[ "$(lowercase "$url_repo")" != "$(lowercase "$REPOSITORY")" ]]; then
+    return 3
+  fi
+  # Canonical binding: in every observed production shape the check-run id in
+  # the url equals the job id. Requiring equality rejects case/leading-zero
+  # url aliases and unrelated donor check-runs whose annotations cannot be
+  # evidence for this candidate. Divergence is treated as invalid evidence.
+  if [[ -z "$expected_job_id" || "$check_run_id" != "$expected_job_id" ]]; then
     return 3
   fi
 
@@ -358,7 +368,7 @@ revalidate_before_post() {
   # does not exactly match a complete unpaginated result all decline.
   local newer_count newer_desc
   if ! newer_count="$(jq -e -r --argjson rn "$orig_run_number" --argjson rid "$RUN_ID" '
-    def isint: (type == "number") and ((tostring) | test("^-?[0-9]+$"));
+    def isint: (type == "number") and (. == floor) and (. < 9007199254740993) and (. > -9007199254740993);
     if (type != "object") or ((.total_count | isint) | not) or ((.workflow_runs | type) != "array") then null
     elif (.workflow_runs | length) != .total_count then null
     elif ([.workflow_runs[] | select(type != "object" or ((.id | isint) | not) or ((.run_number | isint) | not) or ((.status | type) != "string"))] | length) > 0 then null
@@ -546,14 +556,14 @@ main() {
     check_run_url="$(printf '%s\n' "$cand_json" | jq -r '.check_run_url // ""')"
     ann_file="${TMPDIR_WORK}/annotations-${job_id}.json"
 
-    fetch_check_run_annotations_json "$check_run_url" "$ann_file" "$err_file" && ann_rc=0 || ann_rc=$?
+    fetch_check_run_annotations_json "$check_run_url" "$ann_file" "$err_file" "$job_id" && ann_rc=0 || ann_rc=$?
     if [[ $ann_rc -eq 3 ]]; then
       unverified_candidates+=("job ${job_id} (${job_name}): invalid or unexpected check_run_url '$(sanitize_inline "$check_run_url")'")
       continue
     fi
 
     matched_msg="$(jq -r --arg needle "$REQUIRED_ANNOTATION" \
-      '[.[] | (.message // "") | select(contains($needle))] | first // ""' \
+      '[.[] | (.message // "") | select(. == $needle)] | first // ""' \
       "$ann_file")"
     if [[ -n "$matched_msg" ]]; then
       verified_candidates+=("job ${job_id} (${job_name}): verified annotation \"$(sanitize_inline "$matched_msg")\"")
