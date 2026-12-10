@@ -51,7 +51,25 @@ failure preserves the previous report.
 ## Incremental evidence reuse
 
 The full derivation chain is deterministic: identical committed bytes produce
-identical reports. A build may therefore **reuse** the on-disk evidence
+identical reports. During full derivation, an incremental build may reuse
+compact per-page Doctor scan and rendered-search reduction state only when it
+is keyed by the exact SHA-256 of the post-commit HTML bytes just read by
+`artifact-integrity`. This cache never skips the committed-file open, byte
+count, digest comparison, or whole-scope audit; it only avoids repeating
+deterministic per-payload derivation, including malformedness validation, for
+bytes already analyzed by the same compiler identity and cache format. Malformed
+payloads have no reusable valid analysis entry and are scanned again. Cache
+state lives under `dist/.boris-cache/doctor-analysis/<target>.bin`, is
+best-effort, is bounded to the current target's committed HTML digests, and
+malformed or checksum-mismatched cache bytes are ignored. The checksum is an
+accidental-corruption guard; as with other local incremental-cache metadata, a
+writer that can coherently replace both cache bytes and checksum is outside that
+guard. The post-commit payload digest gate remains the exact-byte binding for
+committed-output drift. `--refresh-evidence` forces full re-derivation
+of the evidence chain and records fresh analysis-cache entries in
+an incremental build, but does not make payload verification optional.
+
+A build may therefore **reuse** the on-disk evidence
 reports unchanged when all of the following hold:
 
 1. `dist/.boris-cache/evidence-state/<target>.json` parses with format
@@ -270,9 +288,10 @@ SHA-256, and a byte counter. At most the current HTML payload and the selected
 rendered-search payload are transiently retained; non-HTML artifacts are never
 retained as complete payloads. The inventory is parsed with a strict streaming
 parser and only canonical inventory metadata is retained. This bounds working
-memory by canonical inventory metadata, Doctor’s compact derived state, the
-selected search artifact, and report construction rather than by the sum of all
-committed payload sizes.
+memory by canonical inventory metadata, Doctor’s compact derived state (whether
+derived in memory or reused from the digest-keyed incremental analysis cache),
+the selected search artifact, and report construction rather than by the sum of
+all committed payload sizes.
 
 The report establishes only what these three named checks observed within the
 declared target-local scope. It does not establish deployment behavior,

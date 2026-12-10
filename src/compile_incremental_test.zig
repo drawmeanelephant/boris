@@ -3482,3 +3482,55 @@ test "renderAndPublishPage counts intra-stage atomic replace in stage_renames on
     defer gpa.free(atomic_bytes);
     try std.testing.expectEqualStrings(direct_bytes, atomic_bytes);
 }
+
+test "incremental search cache rebinds path fallback titles for identical pages" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/incremental-search-title-rebind", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><body><main data-boris-search-root>{{content}}</main></body></html>");
+    try writeTreeFile(io, work, "content/a.md", "---\ntitle: Alpha\n---\n\nSame prose.\n");
+    try writeTreeFile(io, work, "content/b.md", "---\ntitle: Beta\n---\n\nSame prose.\n");
+
+    const layout = try std.fmt.allocPrint(gpa, "{s}/theme/layouts/main.html", .{work});
+    defer gpa.free(layout);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist_cold = try std.fmt.allocPrint(gpa, "{s}/dist-cold", .{work});
+    defer gpa.free(dist_cold);
+    const dist_inc = try std.fmt.allocPrint(gpa, "{s}/dist-inc", .{work});
+    defer gpa.free(dist_inc);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist_cold,
+        .layout_path = layout,
+        .quiet = true,
+    });
+    const cold_search = try readTargetPayload(io, gpa, dist_cold, search_index.output_path);
+    defer gpa.free(cold_search);
+    try std.testing.expect(std.mem.indexOf(u8, cold_search, "\"title\": \"a.html\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cold_search, "\"title\": \"b.html\"") != null);
+
+    const inc_options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist_inc,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, inc_options);
+    var search_cache_hits: usize = 0;
+    var reuse_options = inc_options;
+    reuse_options.test_analysis_cache_hits = &search_cache_hits;
+    _ = try compileHtmlSite(io, gpa, reuse_options);
+    try std.testing.expectEqual(@as(usize, 2), search_cache_hits);
+    const inc_search = try readTargetPayload(io, gpa, dist_inc, search_index.output_path);
+    defer gpa.free(inc_search);
+    try std.testing.expectEqualStrings(cold_search, inc_search);
+}

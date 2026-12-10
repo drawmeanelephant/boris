@@ -247,7 +247,17 @@ fn decodeNormalize(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return normalize(a, decoded.items);
 }
 
+pub const IndexedHtml = struct {
+    document: Document,
+    title_is_path: bool,
+};
+
 pub fn indexHtml(a: std.mem.Allocator, path: []const u8, html: []const u8, require_marker: bool) !Document {
+    const indexed = try indexHtmlWithMetadata(a, path, html, require_marker);
+    return indexed.document;
+}
+
+pub fn indexHtmlWithMetadata(a: std.mem.Allocator, path: []const u8, html: []const u8, require_marker: bool) !IndexedHtml {
     const found = try findRoot(html, require_marker) orelse ExtractRoot{
         .range = .{ .start = 0, .end = html.len },
         .declared = false,
@@ -377,7 +387,11 @@ pub fn indexHtml(a: std.mem.Allocator, path: []const u8, html: []const u8, requi
             ti = t.end + 1;
         }
     }
-    if (title == null) title = try a.dupe(u8, path);
+    var title_is_path = false;
+    if (title == null) {
+        title = try a.dupe(u8, path);
+        title_is_path = true;
+    }
     if (sections.items.len > 1 and sections.items[0].heading.items.len == 0 and
         isAsciiWhitespaceOnly(sections.items[0].prose.items) and
         isAsciiWhitespaceOnly(sections.items[0].code.items))
@@ -418,7 +432,7 @@ pub fn indexHtml(a: std.mem.Allocator, path: []const u8, html: []const u8, requi
         const frag = try a.dupe(u8, s.fragment.items);
         final[si] = .{ .level = s.level, .heading = h, .fragment = frag, .text = text, .code = code };
     }
-    return .{ .path = try a.dupe(u8, path), .title = title.?, .sections = final };
+    return .{ .document = .{ .path = try a.dupe(u8, path), .title = title.?, .sections = final }, .title_is_path = title_is_path };
 }
 
 /// Delegates to `json_out`, which is the one JSON escaper in this codebase.
@@ -1146,4 +1160,16 @@ test "search streaming cleans up its temporary file after atomic replacement fai
         try std.testing.expectEqualStrings("search-index.json", entry.name);
     }
     try std.testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "index metadata marks only path-derived fallback titles" {
+    const fallback = try indexHtmlWithMetadata(std.testing.allocator, "a.html", "<main data-boris-search-root><p>Same prose.</p></main>", true);
+    defer freeDocument(std.testing.allocator, fallback.document);
+    try std.testing.expect(fallback.title_is_path);
+    try std.testing.expectEqualStrings("a.html", fallback.document.title);
+
+    const headed = try indexHtmlWithMetadata(std.testing.allocator, "b.html", "<main data-boris-search-root><h1>Named</h1><p>Same prose.</p></main>", true);
+    defer freeDocument(std.testing.allocator, headed.document);
+    try std.testing.expect(!headed.title_is_path);
+    try std.testing.expectEqualStrings("Named", headed.document.title);
 }

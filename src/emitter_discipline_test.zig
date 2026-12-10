@@ -205,6 +205,7 @@ const modules = [_]Module{
     .{ .name = "diagnostic.zig", .class = .other },
     .{ .name = "doclink.zig", .class = .other },
     .{ .name = "doctor.zig", .class = .other },
+    .{ .name = "doctor_analysis_cache.zig", .class = .other },
     .{ .name = "embed.zig", .class = .other },
     .{ .name = "embed_evidence.zig", .class = .other },
     .{ .name = "embed_wasm.zig", .class = .other },

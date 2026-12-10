@@ -37,6 +37,7 @@ const source_io = @import("source_io.zig");
 const source_provider = @import("source_provider.zig");
 const artifact_sink = @import("artifact_sink.zig");
 const search_index = @import("search_index.zig");
+const doctor_analysis_cache = @import("doctor_analysis_cache.zig");
 const site_url = @import("site_url.zig");
 const github_pages = @import("github_pages.zig");
 const sitemap = @import("sitemap.zig");
@@ -310,6 +311,9 @@ pub const CompileOptions = struct {
     /// freshness verification into the post-render overlay pass. Production
     /// callers leave this `null` (`default_max_retained_output_bytes`).
     test_max_retained_output_bytes: ?usize = null,
+    /// Test-only count of digest-keyed search-document cache hits in the
+    /// post-render overlay. Production callers leave this null.
+    test_analysis_cache_hits: ?*usize = null,
     /// Bounded parallel rendering worker count.
     jobs: usize = 1,
     /// Optional thread-safe collector for the HTML-path diagnostics report
@@ -3474,6 +3478,7 @@ fn publishEvidenceReports(
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
     options: CompileOptions,
+    analysis_cache_reuse_possible: bool,
 ) !void {
     // Evidence reuse (Option A, #728): when the committed artifact set is
     // byte-identical to the set the on-disk evidence was derived from — and
@@ -3510,6 +3515,9 @@ fn publishEvidenceReports(
         .outcomes_out = &check_outcomes,
         .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
         .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
+        .incremental_analysis_cache = options.incremental and !options.refresh_evidence and analysis_cache_reuse_possible,
+        .incremental_analysis_cache_write = options.incremental,
+        .compiler_id = pipeline.compiler_id,
     }) catch |err| {
         // Prose suppression is active under --watch-json and in unit-test
         // binaries (#768): the same failure still fails the compile and
@@ -4508,6 +4516,19 @@ fn runPostRenderOverlay(
     const live_overlay_dir = dist_dir_opt orelse stage_dir;
     var staged_files: u64 = 0;
 
+    var analysis_cache_arena = std.heap.ArenaAllocator.init(gpa);
+    defer analysis_cache_arena.deinit();
+    var analysis_cache: ?doctor_analysis_cache.Cache = null;
+    var analysis_cache_reuse_possible = false;
+    for (page_staged) |staged| {
+        if (!staged) analysis_cache_reuse_possible = true;
+    }
+    if (options.incremental and analysis_cache_reuse_possible) {
+        if (options.timings) |t| t.start(.search);
+        analysis_cache = doctor_analysis_cache.load(io, live_overlay_dir, analysis_cache_arena.allocator(), options.target_name, pipeline.compiler_id);
+        if (options.timings) |t| t.stop(.search);
+    }
+
     var feed_precomputed: ?artifact_inventory.Precomputed = null;
     if (options.feed) |feed| {
         const bytes = try renderTargetFeed(gpa, db, options);
@@ -4539,11 +4560,16 @@ fn runPostRenderOverlay(
     if (options.feed) |feed| try intended.put(gpa, feed.path, {});
 
     var search_docs: std.ArrayList(search_index.Document) = .empty;
+    var search_docs_owned: std.ArrayList(bool) = .empty;
     defer {
-        for (search_docs.items) |doc| search_index.freeDocument(gpa, doc);
+        for (search_docs.items, search_docs_owned.items) |doc, owned| {
+            if (owned) search_index.freeDocument(gpa, doc);
+        }
         search_docs.deinit(gpa);
+        search_docs_owned.deinit(gpa);
     }
     try search_docs.ensureTotalCapacity(gpa, db.len());
+    try search_docs_owned.ensureTotalCapacity(gpa, db.len());
 
     var sitemap_page_paths: std.ArrayList([]const u8) = .empty;
     defer sitemap_page_paths.deinit(gpa);
@@ -4571,10 +4597,12 @@ fn runPostRenderOverlay(
     for (db.items(), 0..) |page, page_idx| {
         var owned_html: ?[]u8 = null;
         defer if (owned_html) |b| gpa.free(b);
+        var html_digest_exact = false;
 
         if (verified_outputs[page_idx].bytes) |retained| {
             std.debug.assert(!page_staged[page_idx] and verified_outputs[page_idx].has_digest);
             owned_html = retained;
+            html_digest_exact = true;
             verified_outputs[page_idx].bytes = null;
         } else if (page_staged[page_idx]) {
             const bytes = readFileAlloc(io, stage_dir, page.output_path, gpa) catch |err| switch (err) {
@@ -4599,6 +4627,7 @@ fn runPostRenderOverlay(
                 .digest = digest,
                 .bytes = null,
             };
+            html_digest_exact = true;
         } else {
             // Unstaged page (clean cached or unchanged cascade reuse) spilled
             // past the retained-bytes cap: read once directly from `dist_dir`
@@ -4627,6 +4656,7 @@ fn runPostRenderOverlay(
                     .digest = digest,
                     .bytes = null,
                 };
+                html_digest_exact = true;
             }
         }
 
@@ -4635,9 +4665,29 @@ fn runPostRenderOverlay(
             {
                 if (options.timings) |t| t.start(.search);
                 defer if (options.timings) |t| t.stop(.search);
-                const doc = try search_index.indexHtml(gpa, page.output_path, html, false);
-                errdefer search_index.freeDocument(gpa, doc);
-                try search_docs.append(gpa, doc);
+                var doc: ?search_index.Document = null;
+                if (analysis_cache) |*entries_cache| {
+                    if (html_digest_exact) {
+                        if (entries_cache.lookup(verified_outputs[page_idx].digest)) |cached| {
+                            if (cached.search_document) |cached_document| {
+                                if (options.test_analysis_cache_hits) |hits| hits.* += 1;
+                                doc = .{
+                                    .path = page.output_path,
+                                    .title = if (cached.search_title_is_path) page.output_path else cached_document.title,
+                                    .sections = cached_document.sections,
+                                };
+                            }
+                        }
+                    }
+                }
+                var doc_owned = true;
+                if (doc == null) {
+                    doc = try search_index.indexHtml(gpa, page.output_path, html, false);
+                } else {
+                    doc_owned = false;
+                }
+                search_docs.appendAssumeCapacity(doc.?);
+                search_docs_owned.appendAssumeCapacity(doc_owned);
             }
             if (options.sitemap_path != null) {
                 sitemap_page_paths.appendAssumeCapacity(page.output_path);
@@ -5435,6 +5485,11 @@ fn compilePagesInner(
         }
     }
 
+    var analysis_cache_reuse_possible = false;
+    for (page_staged) |staged| {
+        if (!staged) analysis_cache_reuse_possible = true;
+    }
+
     var site_overlay = try runPostRenderOverlay(
         io,
         gpa,
@@ -5571,7 +5626,7 @@ fn compilePagesInner(
         cwd.deleteTree(io, stage_rel) catch {};
     }
 
-    try publishEvidenceReports(io, gpa, dist_dir, options);
+    try publishEvidenceReports(io, gpa, dist_dir, options, analysis_cache_reuse_possible);
 
     return stats;
 }

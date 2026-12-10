@@ -10,6 +10,7 @@ const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
 const cache = @import("cache.zig");
 const doctor = @import("doctor.zig");
+const doctor_analysis_cache = @import("doctor_analysis_cache.zig");
 const evidence_mod = @import("publication_evidence.zig");
 const json_out = @import("json_out.zig");
 const search_index = @import("search_index.zig");
@@ -85,6 +86,16 @@ pub const Options = struct {
     /// Optional observation-only counters for committed output reads and hashes.
     output_reads_counter: ?*u64 = null,
     output_hashes_counter: ?*u64 = null,
+    /// Incremental builds may reuse compact per-page Doctor analysis keyed by
+    /// the exact post-commit payload digest. Payload bytes are still opened,
+    /// counted, and hashed for artifact integrity on every derivation.
+    incremental_analysis_cache: bool = false,
+    /// Incremental builds refresh the cache from the current full derivation
+    /// even when reuse is disabled by `--refresh-evidence`.
+    incremental_analysis_cache_write: bool = false,
+    /// Compiler identity bound into the analysis cache. Required for reuse in
+    /// production; tests that leave the cache disabled may keep this empty.
+    compiler_id: []const u8 = "",
 };
 
 pub const Error = std.mem.Allocator.Error || error{
@@ -445,6 +456,9 @@ fn buildReport(
     outcomes_out: ?*std.ArrayList(Outcome),
     output_reads_counter: ?*u64,
     output_hashes_counter: ?*u64,
+    incremental_analysis_cache: bool,
+    incremental_analysis_cache_write: bool,
+    options_compiler_id: []const u8,
 ) Error![]u8 {
     var findings: std.ArrayList(doctor.Finding) = .empty;
     defer findings.deinit(report_gpa);
@@ -492,11 +506,22 @@ fn buildReport(
     defer if (search_payload) |bytes| payload_gpa.free(bytes);
     const integrity_offset = findings.items.len;
 
+    var analysis_cache: ?doctor_analysis_cache.Cache = null;
+    var current_analysis_entries: std.AutoHashMapUnmanaged([64]u8, doctor.PageAnalysis) = .empty;
+    if (incremental_analysis_cache) {
+        analysis_cache = doctor_analysis_cache.load(io, root, report_gpa, target, options_compiler_id);
+    }
+    if (incremental_analysis_cache_write) {
+        current_analysis_entries.ensureTotalCapacity(report_gpa, @intCast(page_paths.items.len)) catch return error.OutOfMemory;
+    }
+
     // Post-commit verification boundary (docs/contracts/publication-checks.md):
     // checks must reopen each committed subject beneath `root` with no-follow
     // semantics after `commitStagedTree` and `cleanupStaleOutputs`, rather than
     // trusting pre-commit staged bytes, so missing files, symlinks, size drift,
     // and same-size digest mismatches on the committed target are always caught.
+    // Only the compact analysis derived from those exact post-commit bytes is
+    // cacheable; the read/hash boundary itself is never skipped.
     for (inventory.records) |record| {
         if (record.status != .committed) continue;
         committed_count += 1;
@@ -549,10 +574,29 @@ fn buildReport(
         if (record.kind == .html_page) {
             const bytes = streamed.payload.?;
             defer payload_gpa.free(bytes);
-            analysis_builder.addPage(record.path, bytes) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.CheckerExecutionFailed,
-            };
+            var reused_analysis = false;
+            if (analysis_cache) |*entries_cache| {
+                if (entries_cache.lookup(streamed.sha256)) |cached| {
+                    if (doctor.cachedAnalysisValid(bytes.len, cached)) {
+                        analysis_builder.addCachedPage(record.path, cached) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => return error.CheckerExecutionFailed,
+                        };
+                        reused_analysis = true;
+                    }
+                }
+            }
+            if (!reused_analysis) {
+                analysis_builder.addPage(record.path, bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CheckerExecutionFailed,
+                };
+            }
+            if (incremental_analysis_cache_write) {
+                if (analysis_builder.analysisForPage(record.path)) |analysis| {
+                    current_analysis_entries.put(report_gpa, streamed.sha256, analysis) catch return error.OutOfMemory;
+                }
+            }
         } else if (record.kind == .rendered_search) {
             search_payload = streamed.payload.?;
             search_checked = true;
@@ -675,6 +719,10 @@ fn buildReport(
         };
     }
 
+    if (incremental_analysis_cache_write) {
+        doctor_analysis_cache.write(io, root, report_gpa, target, options_compiler_id, &current_analysis_entries, if (analysis_cache) |entries_cache| entries_cache.source_bytes else null) catch {};
+    }
+
     const checks = [_]Check{ integrity_check, html_check, search_check };
     try appendOutcomes(outcomes_out, payload_gpa, &checks);
     return writeReport(report_gpa, target, inventory_binding, inventory, &checks, findings.items) catch |err| switch (err) {
@@ -696,6 +744,7 @@ pub fn writeAfterCommit(
     options: Options,
 ) Error!void {
     if (options.test_fail_execution) return error.CheckerExecutionFailed;
+    if ((options.incremental_analysis_cache or options.incremental_analysis_cache_write) and options.compiler_id.len == 0) return error.CheckerExecutionFailed;
     var report_arena = std.heap.ArenaAllocator.init(gpa);
     defer report_arena.deinit();
     const report_gpa = report_arena.allocator();
@@ -719,7 +768,7 @@ pub fn writeAfterCommit(
     const report = try buildReport(io, report_gpa, gpa, root, target, &inventory, .{
         .bytes = inventory_binding.bytes,
         .sha256 = inventory_binding.sha256,
-    }, options.outcomes_out, options.output_reads_counter, options.output_hashes_counter);
+    }, options.outcomes_out, options.output_reads_counter, options.output_hashes_counter, options.incremental_analysis_cache, options.incremental_analysis_cache_write, options.compiler_id);
 
     var atomic = root.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true }) catch {
         return error.ChecksWriteFailed;
@@ -1773,4 +1822,48 @@ test "writeAfterCommit reads and hashes artifacts.json once while checking commi
     defer gpa.free(report_bytes);
     const expected_inv_digest = cache.hexDigest(cache.hashBytes(inv_bytes));
     try std.testing.expect(std.mem.indexOf(u8, report_bytes, &expected_inv_digest) != null);
+}
+
+test "incremental Doctor analysis cache preserves byte-identical checks across reuse and cache corruption" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const index_html = "<!doctype html><html><body><main data-boris-search-root><h1 id=home>Home</h1><p>Alpha body.</p><a href=\"guide.html#guide\">Guide</a><span id=dup>x</span><span id=dup>y</span></main></body></html>";
+    const guide_html = "<!doctype html><html><body><main data-boris-search-root><h1 id=guide>Guide</h1><p>Beta body.</p><a href=\"index.html#home\">Home</a></main></body></html>";
+    try writePayload(io, tmp.dir, "guide.html", guide_html);
+    try writePayload(io, tmp.dir, "index.html", index_html);
+    const records = [_]artifact_inventory.Record{
+        recordFor("guide.html", .html_page, guide_html),
+        recordFor("index.html", .html_page, index_html),
+    };
+    const inv_bytes = try writeInventory(io, gpa, tmp.dir, "public", &records);
+    defer gpa.free(inv_bytes);
+
+    try writeAfterCommit(io, gpa, tmp.dir, "public", .{ .incremental_analysis_cache = true, .incremental_analysis_cache_write = true, .compiler_id = "boris/test" });
+    const first = try readPayload(io, tmp.dir, gpa, output_path);
+    defer gpa.free(first);
+
+    const cache_path = ".boris-cache/doctor-analysis/public.bin";
+    const initial_cache = try readPayload(io, tmp.dir, gpa, cache_path);
+    defer gpa.free(initial_cache);
+    try std.testing.expect(initial_cache.len > 64);
+
+    try writeAfterCommit(io, gpa, tmp.dir, "public", .{ .incremental_analysis_cache = true, .incremental_analysis_cache_write = true, .compiler_id = "boris/test" });
+    const reused = try readPayload(io, tmp.dir, gpa, output_path);
+    defer gpa.free(reused);
+    try std.testing.expectEqualStrings(first, reused);
+
+    // Same-size cache corruption is not semantic authority: the checksum gate
+    // discards it, the payload read/hash boundary still runs, and the report is
+    // byte-identical to uncached derivation.
+    const tampered = try gpa.dupe(u8, initial_cache);
+    defer gpa.free(tampered);
+    tampered[tampered.len - 1] ^= 0x01;
+    try writePayload(io, tmp.dir, cache_path, tampered);
+    try writeAfterCommit(io, gpa, tmp.dir, "public", .{ .incremental_analysis_cache = true, .incremental_analysis_cache_write = true, .compiler_id = "boris/test" });
+    const recovered = try readPayload(io, tmp.dir, gpa, output_path);
+    defer gpa.free(recovered);
+    try std.testing.expectEqualStrings(first, recovered);
 }
