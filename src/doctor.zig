@@ -339,6 +339,7 @@ pub const PageAnalysis = struct {
     references: []const Reference = &.{},
     search_document: ?search_index.Document = null,
     search_index_failed: bool = false,
+    search_title_is_path: bool = false,
 };
 
 /// Cheap structural guard for cached page analysis. The digest key binds the
@@ -368,6 +369,7 @@ const PageState = struct {
     references: std.ArrayList(Reference) = .empty,
     search_document: ?search_index.Document = null,
     search_index_failed: bool = false,
+    search_title_is_path: bool = false,
 };
 
 fn uniqueSearchRoot(html: []const u8) ?html_scan.Range {
@@ -1190,14 +1192,17 @@ pub const TargetAnalysisBuilder = struct {
         var builder: Builder = .{ .allocator = a, .findings = self.findings };
         try duplicateIdFindings(&builder, state, self.target_name);
         self.findings = builder.findings;
-        state.search_document = search_index.indexHtml(a, path, html, false) catch |err| switch (err) {
+        const indexed = search_index.indexHtmlWithMetadata(a, path, html, false) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => blk: {
+            else => {
                 state.search_index_failed = true;
                 self.html_status = .incomplete;
-                break :blk null;
+                state.page.html = &.{};
+                return;
             },
         };
+        state.search_title_is_path = indexed.title_is_path;
+        state.search_document = indexed.document;
         // The caller owns the exact payload and may release it immediately.
         state.page.html = &.{};
     }
@@ -1225,12 +1230,13 @@ pub const TargetAnalysisBuilder = struct {
             .ids = std.ArrayList(IdOccurrence).fromOwnedSlice(owned_ids),
             .references = std.ArrayList(Reference).fromOwnedSlice(owned_references),
             .search_index_failed = analysis.search_index_failed,
+            .search_title_is_path = analysis.search_title_is_path,
         });
         var state = &self.states.items[index];
         if (analysis.search_document) |document| {
             state.search_document = .{
                 .path = state.page.path,
-                .title = document.title,
+                .title = if (analysis.search_title_is_path) state.page.path else document.title,
                 .sections = document.sections,
             };
         }
@@ -1253,6 +1259,7 @@ pub const TargetAnalysisBuilder = struct {
             .references = state.references.items,
             .search_document = state.search_document,
             .search_index_failed = state.search_index_failed,
+            .search_title_is_path = state.search_title_is_path,
         };
     }
 

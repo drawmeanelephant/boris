@@ -311,6 +311,9 @@ pub const CompileOptions = struct {
     /// freshness verification into the post-render overlay pass. Production
     /// callers leave this `null` (`default_max_retained_output_bytes`).
     test_max_retained_output_bytes: ?usize = null,
+    /// Test-only count of digest-keyed search-document cache hits in the
+    /// post-render overlay. Production callers leave this null.
+    test_analysis_cache_hits: ?*usize = null,
     /// Bounded parallel rendering worker count.
     jobs: usize = 1,
     /// Optional thread-safe collector for the HTML-path diagnostics report
@@ -4667,9 +4670,10 @@ fn runPostRenderOverlay(
                     if (html_digest_exact) {
                         if (entries_cache.lookup(verified_outputs[page_idx].digest)) |cached| {
                             if (cached.search_document) |cached_document| {
+                                if (options.test_analysis_cache_hits) |hits| hits.* += 1;
                                 doc = .{
                                     .path = page.output_path,
-                                    .title = cached_document.title,
+                                    .title = if (cached.search_title_is_path) page.output_path else cached_document.title,
                                     .sections = cached_document.sections,
                                 };
                             }

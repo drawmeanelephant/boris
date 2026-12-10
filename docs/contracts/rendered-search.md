@@ -190,7 +190,9 @@ selected for that page in the current build and bound to the same compiler
 identity. The reuse cache is the same checksummed
 `dist/.boris-cache/doctor-analysis/<target>.bin` store described by the
 publication-checks contract; malformed cache bytes are ignored and the
-producer re-indexes from HTML. Reuse never changes document selection, path
+producer re-indexes from HTML. When extraction used the output path as its
+fallback title, the cache records that fact and rebinds the fallback title to
+the current page path as well. Reuse never changes document selection, path
 binding, ordering, normalization, or the emitted v1 bytes.
 
 ## Determinism, escaping, and trust boundary

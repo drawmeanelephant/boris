@@ -19,7 +19,7 @@ const max_string_bytes: usize = 64 * 1024 * 1024;
 const min_entry_bytes: usize = 64 + 1 + 4 + 4;
 const min_id_bytes: usize = 4 + 8 + 4 + 4 + 1;
 const min_reference_bytes: usize = 4 + 4 + 8 + 4 + 4 + 1;
-const min_section_bytes: usize = 1 + 5 * 4;
+const min_section_bytes: usize = 1 + 4 * 4;
 pub const cache_dir_sub_path = ".boris-cache/doctor-analysis";
 
 pub const Cache = struct {
@@ -78,6 +78,7 @@ fn appendAnalysis(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, digest: [64]u
     if (analysis.root != null) flags |= 1;
     if (analysis.search_document != null) flags |= 2;
     if (analysis.search_index_failed) flags |= 4;
+    if (analysis.search_title_is_path) flags |= 8;
     try buf.append(gpa, flags);
 
     if (analysis.root) |root| {
@@ -105,7 +106,7 @@ fn appendAnalysis(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, digest: [64]u
     }
 
     if (analysis.search_document) |document| {
-        try appendString(buf, gpa, document.title);
+        try appendString(buf, gpa, if (analysis.search_title_is_path) &.{} else document.title);
         try appendInt(buf, gpa, u32, std.math.cast(u32, document.sections.len) orelse return error.FileTooBig);
         for (document.sections) |section| {
             try buf.append(gpa, section.level);
@@ -146,7 +147,7 @@ fn readAnalysis(reader: *Reader, gpa: std.mem.Allocator) !struct { digest: [64]u
     var digest: [64]u8 = undefined;
     @memcpy(&digest, digest_bytes);
     const flags = (reader.int(u8) orelse return error.InvalidCache);
-    if ((flags & ~@as(u8, 7)) != 0) return error.InvalidCache;
+    if ((flags & ~@as(u8, 15)) != 0) return error.InvalidCache;
 
     var analysis: doctor.PageAnalysis = .{};
     if ((flags & 1) != 0) {
@@ -156,6 +157,7 @@ fn readAnalysis(reader: *Reader, gpa: std.mem.Allocator) !struct { digest: [64]u
         analysis.root = .{ .start = @intCast(start), .end = @intCast(end) };
     }
     analysis.search_index_failed = (flags & 4) != 0;
+    analysis.search_title_is_path = (flags & 8) != 0;
 
     const id_count = reader.int(u32) orelse return error.InvalidCache;
     if (id_count > (reader.bytes.len - reader.pos) / min_id_bytes) return error.InvalidCache;
@@ -314,4 +316,29 @@ pub fn write(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const 
     writer.interface.writeAll(out.items) catch return;
     writer.interface.flush() catch return;
     atomic.replace(io) catch {};
+}
+
+test "empty search section round-trips through cache" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var digest: [64]u8 = undefined;
+    for (&digest) |*byte| byte.* = '0';
+    const sections = try gpa.alloc(search_index.Section, 1);
+    sections[0] = .{ .level = 0, .heading = "", .fragment = "", .text = "", .code = "" };
+    var entries: std.AutoHashMapUnmanaged([64]u8, doctor.PageAnalysis) = .empty;
+    try entries.put(gpa, digest, .{
+        .search_document = .{ .path = "", .title = "", .sections = sections },
+    });
+
+    try write(io, tmp.dir, gpa, "public", "boris/test", &entries, null);
+    const loaded = load(io, tmp.dir, gpa, "public", "boris/test") orelse return error.TestUnexpectedResult;
+    const cached = loaded.lookup(digest) orelse return error.TestUnexpectedResult;
+    const document = cached.search_document orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), document.sections.len);
+    try std.testing.expectEqual(@as(u8, 0), document.sections[0].level);
 }
