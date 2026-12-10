@@ -9,8 +9,8 @@ a Boris product/compiler contract.
 Use a **scheduled scan** (`.github/workflows/ci-macos-recovery.yml`), not a
 manual-only runbook and not immediate `workflow_run` automation.
 
-- A manual-only runbook rejects no incorrect retries because GitHub's manual
-  rerun control does not classify the failure shape first.
+- A manual-only runbook cannot enforce the classifier before GitHub's manual
+  rerun control, so it leaves incorrect partial retries possible.
 - Immediate `workflow_run` automation reacts during the same hosted-macOS
   capacity wave and can re-queue every failed PR at once.
 - A twice-hourly scheduled scan supplies backoff by design, can examine a
@@ -57,8 +57,9 @@ A run is eligible only when every condition holds:
    exact annotation is present.
 
 Anything malformed, unavailable, stale, superseded, partially verified, or
-outside that shape is declined. API or fixture-schema failures fail closed:
-they make the scan nonzero before any write rather than guessing.
+outside that shape is declined. Per-run API or evidence-schema failures decline
+that run without a write; top-level scan or fixture failures exit nonzero
+rather than guessing.
 
 ## Fixture tests
 
@@ -70,6 +71,7 @@ is offline and covers:
 - genuine product failure mixed with an acquisition casualty;
 - unverified zero-step macOS candidate;
 - stale branch head;
+- an unexpected skip of a required lane;
 - second-attempt retry-cap exhaustion;
 - replacement by a newer same-head CI run.
 
