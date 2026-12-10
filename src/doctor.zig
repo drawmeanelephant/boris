@@ -313,7 +313,7 @@ fn pageId(path: []const u8) []const u8 {
     return path;
 }
 
-const IdOccurrence = struct {
+pub const IdOccurrence = struct {
     value: []const u8,
     offset: usize,
     line: u32 = 1,
@@ -321,7 +321,7 @@ const IdOccurrence = struct {
     owner: Owner,
 };
 
-const Reference = struct {
+pub const Reference = struct {
     target: []const u8,
     attribute: []const u8,
     offset: usize,
@@ -329,6 +329,35 @@ const Reference = struct {
     column: u32 = 1,
     owner: Owner,
 };
+
+/// Serializable path-independent analysis derived from one exact HTML payload.
+/// The payload digest key lives in the cache layer; `search_document.path` is
+/// ignored there and rebound to the current page path when inserted.
+pub const PageAnalysis = struct {
+    root: ?html_scan.Range = null,
+    ids: []const IdOccurrence = &.{},
+    references: []const Reference = &.{},
+    search_document: ?search_index.Document = null,
+    search_index_failed: bool = false,
+};
+
+/// Cheap structural guard for cached page analysis. The digest key binds the
+/// analysis to exact HTML bytes; this guard only rejects malformed cache
+/// geometry before it enters Doctor. Semantic cache corruption remains outside
+/// the trust boundary in the same way as other incremental-cache metadata.
+pub fn cachedAnalysisValid(html_len: usize, analysis: PageAnalysis) bool {
+    if (!analysis.search_index_failed and analysis.search_document == null) return false;
+    if (analysis.root) |root| {
+        if (root.start > root.end or root.end > html_len) return false;
+    }
+    for (analysis.ids) |id| {
+        if (id.offset > html_len) return false;
+    }
+    for (analysis.references) |reference| {
+        if (reference.offset > html_len) return false;
+    }
+    return true;
+}
 
 const PageState = struct {
     page: PageInput,
@@ -1171,6 +1200,60 @@ pub const TargetAnalysisBuilder = struct {
         };
         // The caller owns the exact payload and may release it immediately.
         state.page.html = &.{};
+    }
+
+    /// Insert analysis derived elsewhere from the exact HTML bytes selected for
+    /// this page. The caller must bind the analysis to those bytes (the
+    /// publication-checks cache uses the post-commit payload digest) and run
+    /// `cachedAnalysisValid` first. Scalar/lists are copied into the builder
+    /// arena; string bytes may borrow the cache backing store.
+    pub fn addCachedPage(self: *TargetAnalysisBuilder, path: []const u8, analysis: PageAnalysis) Error!void {
+        const a = self.arena.allocator();
+        try safeSnapshotPath(a, path);
+        if (!std.mem.endsWith(u8, path, ".html")) return error.UnsafeSnapshotPath;
+        const entry = try self.page_index.getOrPut(a, path);
+        if (entry.found_existing) return error.DuplicateSnapshotPath;
+        const index = self.states.items.len;
+        entry.value_ptr.* = index;
+
+        const owned_ids = try a.dupe(IdOccurrence, analysis.ids);
+        const owned_references = try a.dupe(Reference, analysis.references);
+        try self.states.append(a, .{
+            .page = .{ .path = try a.dupe(u8, path), .html = &.{} },
+            .intended = self.intended.contains(path),
+            .root = analysis.root,
+            .ids = std.ArrayList(IdOccurrence).fromOwnedSlice(owned_ids),
+            .references = std.ArrayList(Reference).fromOwnedSlice(owned_references),
+            .search_index_failed = analysis.search_index_failed,
+        });
+        var state = &self.states.items[index];
+        if (analysis.search_document) |document| {
+            state.search_document = .{
+                .path = state.page.path,
+                .title = document.title,
+                .sections = document.sections,
+            };
+        }
+        if (analysis.search_index_failed) self.html_status = .incomplete;
+
+        var builder: Builder = .{ .allocator = a, .findings = self.findings };
+        try duplicateIdFindings(&builder, state, self.target_name);
+        self.findings = builder.findings;
+    }
+
+    /// Borrow the compact canonical analysis for a page already added to this
+    /// builder. The result lives in the builder arena and must not outlive it.
+    pub fn analysisForPage(self: *const TargetAnalysisBuilder, path: []const u8) ?PageAnalysis {
+        const state_index = self.page_index.get(path) orelse return null;
+        const state = self.states.items[state_index];
+        if (!state.valid) return null;
+        return .{
+            .root = state.root,
+            .ids = state.ids.items,
+            .references = state.references.items,
+            .search_document = state.search_document,
+            .search_index_failed = state.search_index_failed,
+        };
     }
 
     pub fn finish(self: *TargetAnalysisBuilder, search: SearchInput) Error!Report {

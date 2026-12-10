@@ -184,6 +184,15 @@ stays `1`. Documents are sorted by canonical
 `path` using bytewise ordering. The producer emits documents and sections in
 that order and emits the fixed v1 keys in a stable order.
 
+Incremental compiler builds may reuse a previously derived per-page search
+document only when it is keyed by the exact SHA-256 of the final HTML bytes
+selected for that page in the current build and bound to the same compiler
+identity. The reuse cache is the same checksummed
+`dist/.boris-cache/doctor-analysis/<target>.bin` store described by the
+publication-checks contract; malformed cache bytes are ignored and the
+producer re-indexes from HTML. Reuse never changes document selection, path
+binding, ordering, normalization, or the emitted v1 bytes.
+
 ## Determinism, escaping, and trust boundary
 
 For the same ordered set of bytes in the selected HTML pages, the same options,
