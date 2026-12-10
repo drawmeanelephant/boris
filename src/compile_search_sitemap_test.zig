@@ -932,6 +932,30 @@ test "HTML sitemap rejects output ownership collisions and ambiguous multi-targe
         .sitemap_path = search_index.output_path,
         .site_url = "https://example.test",
     }));
+    try std.testing.expectError(error.SitemapOutputCollision, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .sitemap_path = "INDEX.HTML",
+        .site_url = "https://example.test",
+    }));
+    try std.testing.expectError(error.SitemapOutputCollision, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .sitemap_path = "index.assets",
+        .site_url = "https://example.test",
+    }));
+    try std.testing.expectError(error.SitemapOutputCollision, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .quiet = true,
+        .sitemap_path = "_BORIS/PROOF/PROOF-PACK.JSON",
+        .site_url = "https://example.test",
+    }));
 
     const targets = [_]target_mod.TargetSpec{
         .{ .name = "public", .output_dir = dist },

@@ -73,7 +73,7 @@ Before starting any source discovery, page rendering, cache mutation, cleanup, o
 - Must not be `.` or `..`.
 
 ### Path Overlap & Safety Rules:
-To guarantee absolute directory isolation, we resolve all target output directories to absolute paths relative to the current working directory (lexically resolving `.` and `..` segments, normalizing separators to `/`, stripping a trailing `/`, and preserving letter-case matching semantics of the target platform).
+To guarantee absolute directory isolation, we resolve all target output directories to absolute paths relative to the current working directory (lexically resolving `.` and `..` segments, normalizing separators to `/`, stripping a trailing `/`, and preserving letter-case matching semantics of the target platform). On case-insensitive host filesystems, overlap checks use the Unicode portable filesystem case-fold key from [identity-and-paths](identity-and-paths.md), so Unicode and full case-fold variants are rejected as well as ASCII case variants; case-sensitive hosts retain byte-exact host path semantics. Host paths that are not valid UTF-8 cannot participate in Unicode folding; their comparison conservatively lowercases ASCII bytes and preserves non-ASCII bytes exactly.
 We enforce:
 1. **Unique Target Names:** Duplicate target names are strictly rejected (`error.DuplicateTargetName`).
 2. **No Output Root Overlap:**

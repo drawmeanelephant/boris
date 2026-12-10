@@ -206,6 +206,15 @@ Default Caseless Matching:
 - **Byte-domain consistency:** pure ASCII ids lowercase directly into the same
   UTF-8 byte domain as the full Unicode pipeline.
 
+The same portable key predicate is reused for target-relative **output path**
+collision validation. Unlike entity ids, output paths are not bounded to 255
+bytes; validators use allocator-aware keys rather than the fixed entity-id key
+buffer. For output paths, equality of two folded keys is a file collision, and
+equality or a `/`-bounded prefix in either direction is a file-vs-directory
+collision. A prefix that ends inside the next path segment is not a collision: `meta-discovery.xml`
+may coexist with `meta/discovery.xml/index.html`, while `meta` may not coexist
+with `meta/discovery.xml/index.html`.
+
 ---
 
 ## Deterministic ordering

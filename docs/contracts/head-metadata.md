@@ -105,7 +105,11 @@ Standard.site and Nostr fragments compose before this fragment, unchanged.
 Every configured image, even an unused default/override, must occur in the
 selected target's matching theme, static or content-local inventory. The
 path names the **emitted** asset (for example
-`guides/intro.assets/hero.png`), not a workspace/source path.
+`guides/intro.assets/hero.png`), not a workspace/source path. Image paths use
+the shared target-relative output-path grammar; compiler-owned namespaces are
+rejected under the portable filesystem key in
+[identity-and-paths](identity-and-paths.md), with the broader `_boris`
+namespace remaining unavailable to declared head images.
 The existing deterministic image-header probe must recognize nonzero dimensions
 (PNG/GIF/JPEG/WebP/BMP/SVG). This is bounded header validation, not full image
 decoding, resizing, or crawler-format certification. Existing inventory safety

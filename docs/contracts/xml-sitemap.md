@@ -44,6 +44,9 @@ relative, valid UTF-8, slash-separated, and contain no absolute root,
 backslash, empty segment, `.` segment, `..` segment, control byte, or trailing
 slash. It must not equal or nest with a page, theme/content asset, rendered
 search output, `.boris-cache`, or `_boris/search` compiler-owned namespace.
+Collision validation uses the portable filesystem key in
+[identity-and-paths](identity-and-paths.md), including folded equality and
+segment-wise file-vs-directory overlap in either direction.
 
 The shared URL validator accepts bounded absolute `http://` or `https://`
 deployment URLs only. It rejects relative and non-HTTP(S) URLs, empty or

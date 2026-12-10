@@ -59,6 +59,7 @@ const compile_heading = @import("compile_heading.zig");
 const head_metadata = @import("head_metadata.zig");
 const rss = @import("rss.zig");
 const image_dimensions = @import("image_dimensions.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 /// Durable page store shared with the discovery/IR pipeline.
 pub const PageDb = page_mod.PageDb;
@@ -440,7 +441,7 @@ fn validateSitemapConfig(gpa: std.mem.Allocator, options: CompileOptions) !void 
         }
     }
     if (options.sitemap_path) |path| {
-        try sitemap.validateOutputPath(path);
+        try sitemap.validateOutputPath(gpa, path);
         const raw_url = options.site_url orelse return error.SitemapSiteUrlRequired;
         const normalized = try site_url.normalized(gpa, raw_url);
         gpa.free(normalized);
@@ -3059,7 +3060,7 @@ fn prepareThemeBundle(
         defer outs.deinit(gpa);
         try outs.ensureTotalCapacity(gpa, db.len());
         for (db.items()) |p| try outs.append(gpa, p.output_path);
-        try theme_mod.checkAssetPageCollisions(theme_bundle.assets, outs.items);
+        try theme_mod.checkAssetPageCollisions(gpa, theme_bundle.assets, outs.items);
     }
     return theme_bundle;
 }
@@ -3196,12 +3197,14 @@ fn preflightHead(
         // The feed path is authored as `rss.path`; remap the shared output-path
         // validator's sitemap error names so downstream diagnostics blame the
         // RSS declaration, not a sitemap the target may not declare (#1036).
-        sitemap.validateOutputPath(feed.path) catch |err| return switch (err) {
+        sitemap.validateOutputPath(gpa, feed.path) catch |err| return switch (err) {
             error.InvalidSitemapPath => error.InvalidRssPath,
             error.SitemapOutputCollision => error.RssOutputCollision,
             else => err,
         };
-        if (std.mem.startsWith(u8, feed.path, "_boris/")) return error.InvalidHead;
+        const feed_key = try unicode_caseless.allocPortablePathKey(gpa, feed.path);
+        defer gpa.free(feed_key);
+        if (unicode_caseless.pathKeyHasPrefix(feed_key, "_boris")) return error.InvalidHead;
         var paths: std.ArrayList([]const u8) = .empty;
         defer paths.deinit(gpa);
         for (db.items()) |p| try paths.append(gpa, p.output_path);
@@ -3209,8 +3212,9 @@ fn preflightHead(
         for (content.pages) |p| for (p.entries) |a| try paths.append(gpa, a.output_rel);
         for (static) |a| try paths.append(gpa, a.rel_path);
         try paths.append(gpa, search_index.output_path);
+        try paths.appendSlice(gpa, &artifact_inventory.reserved_paths);
         if (options.sitemap_path) |path| try paths.append(gpa, path);
-        sitemap.rejectOutputCollisions(feed.path, paths.items) catch |err| return switch (err) {
+        sitemap.rejectOutputCollisions(gpa, feed.path, paths.items) catch |err| return switch (err) {
             error.InvalidSitemapPath => error.InvalidRssPath,
             error.SitemapOutputCollision => error.RssOutputCollision,
             else => err,
@@ -3248,7 +3252,7 @@ fn reportPublishedPathCollision(
     }
     var buf: [2048]u8 = undefined;
     for (db.items()) |p| {
-        if (std.mem.eql(u8, p.output_path, path)) {
+        if (unicode_caseless.portablePathsOverlap(gpa, p.output_path, path) catch std.mem.eql(u8, p.output_path, path)) {
             const detail = std.fmt.bufPrint(&buf, "\"{s}\" from \"{s}\" collides with page \"{s}\" ({s})", .{ path, asset_owner, p.entity_id, p.source_path }) catch path;
             fail.set(1, 1, detail, p.source_path);
             content_asset.printDiagnostic(gpa, error.AssetCollision, "", fail.*, sink);
@@ -3256,7 +3260,7 @@ fn reportPublishedPathCollision(
         }
     }
     for (theme_outs) |t| {
-        if (std.mem.eql(u8, t, path)) {
+        if (unicode_caseless.portablePathsOverlap(gpa, t, path) catch std.mem.eql(u8, t, path)) {
             const detail = std.fmt.bufPrint(&buf, "\"{s}\" from \"{s}\" collides with theme output", .{ path, asset_owner }) catch path;
             fail.set(1, 1, detail, asset_owner);
             content_asset.printDiagnostic(gpa, error.AssetCollision, "", fail.*, sink);
@@ -3308,7 +3312,7 @@ fn discoverContentAssets(
         try theme_outs.ensureTotalCapacity(gpa, theme_bundle.assets.len);
         for (theme_bundle.assets) |a| try theme_outs.append(gpa, a.rel_path);
         var collision_fail: content_asset.FailInfo = .{};
-        content_asset.checkCollisions(content_outs, page_outs.items, theme_outs.items, &collision_fail) catch |err| {
+        content_asset.checkCollisions(gpa, content_outs, page_outs.items, theme_outs.items, &collision_fail) catch |err| {
             if (err == error.AssetCollision) {
                 reportPublishedPathCollision(gpa, db, &content_assets, theme_outs.items, &collision_fail, options.diagnostics);
             }
@@ -3324,27 +3328,25 @@ fn discoverContentAssets(
         try inventory_owned_paths.appendSlice(gpa, page_outs.items);
         try inventory_owned_paths.appendSlice(gpa, theme_outs.items);
         try inventory_owned_paths.appendSlice(gpa, content_outs);
-        try inventory_owned_paths.append(gpa, search_index.output_path);
         if (options.sitemap_path) |sitemap_path| try inventory_owned_paths.append(gpa, sitemap_path);
-        try artifact_inventory.rejectOutputCollision(artifact_inventory.output_path, inventory_owned_paths.items);
-        try artifact_inventory.rejectOutputCollision(publication_checks.output_path, inventory_owned_paths.items);
-        try artifact_inventory.rejectOutputCollision(publication_claims.output_path, inventory_owned_paths.items);
-        try artifact_inventory.rejectOutputCollision(publication_touches.output_path, inventory_owned_paths.items);
+        try artifact_inventory.rejectOutputCollision(gpa, search_index.output_path, inventory_owned_paths.items);
+        try inventory_owned_paths.append(gpa, search_index.output_path);
 
         if (options.sitemap_path) |sitemap_path| {
             var owned_paths: std.ArrayList([]const u8) = .empty;
             defer owned_paths.deinit(gpa);
             try owned_paths.ensureTotalCapacity(
                 gpa,
-                page_outs.items.len + theme_outs.items.len + content_outs.len + 1,
+                page_outs.items.len + theme_outs.items.len + content_outs.len + 1 + artifact_inventory.reserved_paths.len,
             );
             try owned_paths.appendSlice(gpa, page_outs.items);
             try owned_paths.appendSlice(gpa, theme_outs.items);
             try owned_paths.appendSlice(gpa, content_outs);
             try owned_paths.append(gpa, search_index.output_path);
-            try owned_paths.append(gpa, artifact_inventory.output_path);
-            try sitemap.rejectOutputCollisions(sitemap_path, owned_paths.items);
+            try owned_paths.appendSlice(gpa, &artifact_inventory.reserved_paths);
+            try sitemap.rejectOutputCollisions(gpa, sitemap_path, owned_paths.items);
         }
+        try artifact_inventory.rejectOutputCollisions(gpa, &artifact_inventory.reserved_paths, inventory_owned_paths.items);
     }
     return content_assets;
 }
@@ -3380,6 +3382,7 @@ fn discoverStaticFiles(
     defer gpa.free(content_outs);
 
     try static_files.checkCollisions(
+        gpa,
         entries,
         page_outs.items,
         theme_outs.items,

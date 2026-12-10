@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const assemble = @import("assemble.zig");
 const diag = @import("diag.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 pub const ThemeError = error{
     ThemeRootMissing,
@@ -250,6 +251,15 @@ pub fn loadThemeBundle(
                 return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
             }
         }.less);
+        if (list.items.len > 1) {
+            const paths = try gpa.alloc([]const u8, list.items.len);
+            defer gpa.free(paths);
+            for (list.items, 0..) |asset, i| paths[i] = asset.rel_path;
+            switch (try unicode_caseless.findPortablePathSetViolation(gpa, paths)) {
+                .none => {},
+                else => return error.AssetCollision,
+            }
+        }
 
         bundle.assets = try list.toOwnedSlice(gpa);
     } else |err| switch (err) {
@@ -337,15 +347,27 @@ pub fn requireReferencedAssets(bundle: *const ThemeBundle, referenced_paths: []c
     }
 }
 
-/// Fail when any page output path equals a theme asset path (preflight).
+fn overlapsAny(key: []const u8, owned_keys: []const []u8) bool {
+    for (owned_keys) |owned| {
+        if (unicode_caseless.pathKeysOverlap(key, owned)) return true;
+    }
+    return false;
+}
+
+/// Fail when any page output path overlaps a theme asset path under portable
+/// filesystem folding, including segment-wise file-vs-directory overlap.
 pub fn checkAssetPageCollisions(
+    gpa: std.mem.Allocator,
     assets: []const AssetEntry,
     page_output_paths: []const []const u8,
 ) !void {
-    for (assets) |a| {
-        for (page_output_paths) |out| {
-            if (std.mem.eql(u8, a.rel_path, out)) return error.AssetCollision;
-        }
+    const page_keys = try unicode_caseless.allocPortablePathKeys(gpa, page_output_paths);
+    defer unicode_caseless.freePortablePathKeys(gpa, page_keys);
+    for (assets) |asset| {
+        const key = try unicode_caseless.allocPortablePathKey(gpa, asset.rel_path);
+        const overlaps = overlapsAny(key, page_keys);
+        gpa.free(key);
+        if (overlaps) return error.AssetCollision;
     }
 }
 
@@ -564,10 +586,18 @@ test "loadThemeBundle and copy with collision detection" {
     try requireReferencedAssets(&bundle, &.{"assets/css/docs.css"});
     try std.testing.expectError(error.AssetNotFound, requireReferencedAssets(&bundle, &.{"assets/missing.css"}));
 
-    try checkAssetPageCollisions(bundle.assets, &.{"index.html"});
+    try checkAssetPageCollisions(gpa, bundle.assets, &.{"index.html"});
     try std.testing.expectError(
         error.AssetCollision,
-        checkAssetPageCollisions(bundle.assets, &.{"assets/css/docs.css"}),
+        checkAssetPageCollisions(gpa, bundle.assets, &.{"assets/css/docs.css"}),
+    );
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkAssetPageCollisions(gpa, bundle.assets, &.{"ASSETS/CSS/DOCS.CSS"}),
+    );
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkAssetPageCollisions(gpa, bundle.assets, &.{"assets/css/docs.css/index.html"}),
     );
 
     const out_rel = try std.fmt.allocPrint(gpa, "{s}/out", .{work});

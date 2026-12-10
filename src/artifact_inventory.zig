@@ -9,6 +9,7 @@ const Io = std.Io;
 const cache = @import("cache.zig");
 const image_dimensions = @import("image_dimensions.zig");
 const json_out = @import("json_out.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 pub const output_path = "_boris/proof/artifacts.json";
 /// Reserved evidence path. It is kept out of the inventory so the later
@@ -204,15 +205,6 @@ pub const Inventory = struct {
     }
 };
 
-fn pathPrefix(path: []const u8, prefix: []const u8) bool {
-    return std.mem.eql(u8, path, prefix) or
-        (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
-}
-
-fn pathsOverlap(left: []const u8, right: []const u8) bool {
-    return pathPrefix(left, right) or pathPrefix(right, left);
-}
-
 /// Every producer-reserved target-relative path: evidence reports plus the
 /// Proof Pack presentation pair and its temporary/recovery siblings. A
 /// user-produced artifact colliding with any of these is rejected by the
@@ -230,11 +222,26 @@ pub const reserved_paths = [_][]const u8{
     proof_index_prev_path,
 };
 
-fn isReservedPath(path: []const u8) bool {
+fn keyOverlapsReserved(key: []const u8) bool {
     for (reserved_paths) |reserved| {
-        if (pathsOverlap(path, reserved)) return true;
+        // Reserved paths are lowercase ASCII, so their portable keys are their
+        // exact bytes. Segment-boundary overlap covers both exact file reuse
+        // and file-vs-directory collisions after Unicode folding.
+        if (unicode_caseless.pathKeysOverlap(key, reserved)) return true;
     }
     return false;
+}
+
+fn isReservedPath(gpa: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!bool {
+    if (path.len <= 255) {
+        var key_buf: [unicode_caseless.key_buffer_bytes]u8 = undefined;
+        if (unicode_caseless.writePortableKey(path, &key_buf)) |key| {
+            return keyOverlapsReserved(key);
+        } else |_| {}
+    }
+    const key = try unicode_caseless.allocPortablePathKey(gpa, path);
+    defer gpa.free(key);
+    return keyOverlapsReserved(key);
 }
 
 /// Validate a target-relative payload path without consulting the filesystem.
@@ -252,14 +259,30 @@ pub fn validateRelativePath(path: []const u8) bool {
     return true;
 }
 
-/// Reject a producer-owned path that would collide with the inventory file.
-/// This keeps the self-reference rule structural rather than relying on the
-/// current set of producer kinds.
-pub fn rejectOutputCollision(path: []const u8, owned_paths: []const []const u8) !void {
-    if (!validateRelativePath(path)) return error.InvalidArtifactPath;
-    for (owned_paths) |owned| {
-        if (pathsOverlap(path, owned)) return error.InventoryPathCollision;
+/// Reject producer-owned paths that overlap reserved inventory/evidence files
+/// or other already-owned outputs under portable filesystem keys. This keeps
+/// the self-reference rule structural rather than relying on the current set
+/// of producer kinds.
+pub fn rejectOutputCollisions(gpa: std.mem.Allocator, paths: []const []const u8, owned_paths: []const []const u8) !void {
+    const owned_keys = try unicode_caseless.allocPortablePathKeys(gpa, owned_paths);
+    defer unicode_caseless.freePortablePathKeys(gpa, owned_keys);
+    for (paths) |path| {
+        if (!validateRelativePath(path)) return error.InvalidArtifactPath;
+        const key = try unicode_caseless.allocPortablePathKey(gpa, path);
+        var collides = false;
+        for (owned_keys) |owned_key| {
+            if (unicode_caseless.pathKeysOverlap(key, owned_key)) {
+                collides = true;
+                break;
+            }
+        }
+        gpa.free(key);
+        if (collides) return error.InventoryPathCollision;
     }
+}
+
+pub fn rejectOutputCollision(gpa: std.mem.Allocator, path: []const u8, owned_paths: []const []const u8) !void {
+    return rejectOutputCollisions(gpa, &.{path}, owned_paths);
 }
 
 fn readFileAlloc(io: Io, dir: Io.Dir, path: []const u8, gpa: std.mem.Allocator) ![]u8 {
@@ -536,8 +559,8 @@ fn parseRecordStreamAfterBegin(gpa: std.mem.Allocator, reader: *std.json.Reader)
     }
 
     if (!have_path) return error.InvalidInventory;
-    if (!validateRelativePath(record.path) or isReservedPath(record.path))
-        return error.InvalidInventoryPath;
+    if (!validateRelativePath(record.path)) return error.InvalidInventoryPath;
+    if (try isReservedPath(gpa, record.path)) return error.InvalidInventoryPath;
     if (!have_kind or !have_producer or !have_required or !have_status or !have_bytes or
         !have_sha256 or !have_format_version) return error.InvalidInventory;
     if (!std.mem.eql(u8, record.producer, record.kind.producerName())) return error.InvalidInventory;
@@ -628,6 +651,11 @@ pub fn parseStream(
         if (std.mem.eql(u8, record.path, previous.path)) return error.DuplicateInventoryPath;
         if (recordLess({}, record, previous)) return error.NonCanonicalInventoryOrder;
     }
+    switch (try findRecordPathSetViolation(gpa, records.items)) {
+        .none => {},
+        .duplicate => return error.DuplicateInventoryPath,
+        .overlap => return error.InvalidInventoryPath,
+    }
 
     return .{
         .gpa = gpa,
@@ -635,6 +663,20 @@ pub fn parseStream(
         .records = try records.toOwnedSlice(gpa),
         .owns_strings = true,
     };
+}
+
+fn findRecordPathSetViolation(gpa: std.mem.Allocator, records: []const Record) std.mem.Allocator.Error!unicode_caseless.PortablePathSetViolation {
+    if (records.len < 2) return .none;
+    var small_paths: [128][]const u8 = undefined;
+    if (records.len <= small_paths.len) {
+        const paths = small_paths[0..records.len];
+        for (records, 0..) |record, i| paths[i] = record.path;
+        return unicode_caseless.findPortablePathSetViolation(gpa, paths);
+    }
+    const paths = try gpa.alloc([]const u8, records.len);
+    defer gpa.free(paths);
+    for (records, 0..) |record, i| paths[i] = record.path;
+    return unicode_caseless.findPortablePathSetViolation(gpa, paths);
 }
 
 fn validDigest(value: []const u8) bool {
@@ -687,9 +729,9 @@ pub const Input = struct {
     source: Source = .overlay,
 };
 
-fn validateSpec(spec: Spec) !void {
+fn validateSpec(gpa: std.mem.Allocator, spec: Spec) !void {
     if (!validateRelativePath(spec.path)) return error.InvalidArtifactPath;
-    if (isReservedPath(spec.path)) return error.InventoryPathCollision;
+    if (try isReservedPath(gpa, spec.path)) return error.InventoryPathCollision;
     if (!std.mem.eql(u8, spec.producer, spec.kind.producerName())) return error.InvalidArtifactProducer;
     if (spec.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
 }
@@ -725,6 +767,11 @@ fn finalizeRecords(gpa: std.mem.Allocator, target: []const u8, records: []Record
         for (records[1..], records[0 .. records.len - 1]) |current, previous| {
             if (std.mem.eql(u8, current.path, previous.path)) return error.DuplicateArtifactPath;
         }
+        switch (try findRecordPathSetViolation(gpa, records)) {
+            .none => {},
+            .duplicate => return error.DuplicateArtifactPath,
+            .overlap => return error.InventoryPathCollision,
+        }
     }
     return .{ .gpa = gpa, .target = target, .records = records };
 }
@@ -755,7 +802,7 @@ pub fn collectCounted(
     errdefer gpa.free(records);
 
     for (specs, 0..) |spec, idx| {
-        try validateSpec(spec);
+        try validateSpec(gpa, spec);
 
         const bytes = try readOverlay(io, staged_dir, live_dir, gpa, spec);
         if (hooks.output_reads) |c| c.* += 1;
@@ -784,7 +831,7 @@ pub fn collectInputsCounted(
 
     for (inputs, 0..) |input, idx| {
         const spec = input.spec;
-        try validateSpec(spec);
+        try validateSpec(gpa, spec);
 
         switch (input.source) {
             .precomputed => |pre| {
@@ -831,7 +878,7 @@ pub fn collectFromPayloads(
     for (items) |item| {
         const spec = item.spec;
         if (!validateRelativePath(spec.path)) return error.InvalidArtifactPath;
-        if (isReservedPath(spec.path)) return error.InventoryPathCollision;
+        if (try isReservedPath(gpa, spec.path)) return error.InventoryPathCollision;
         if (!std.mem.eql(u8, spec.producer, spec.kind.producerName())) return error.InvalidArtifactProducer;
         if (spec.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
 
@@ -856,14 +903,7 @@ pub fn collectFromPayloads(
         filled += 1;
     }
 
-    std.mem.sort(Record, records, {}, recordLess);
-    if (records.len > 1) {
-        for (records[1..], records[0 .. records.len - 1]) |current, previous| {
-            if (std.mem.eql(u8, current.path, previous.path)) return error.DuplicateArtifactPath;
-        }
-    }
-
-    return .{ .gpa = gpa, .target = target, .records = records };
+    return finalizeRecords(gpa, target, records);
 }
 
 pub fn render(gpa: std.mem.Allocator, inventory: *const Inventory) ![]u8 {
@@ -879,7 +919,8 @@ pub fn render(gpa: std.mem.Allocator, inventory: *const Inventory) ![]u8 {
     try out.appendSlice(gpa, ",\n  \"artifacts\": [");
 
     for (inventory.records, 0..) |record, index| {
-        if (!validateRelativePath(record.path) or isReservedPath(record.path)) return error.InvalidInventoryPath;
+        if (!validateRelativePath(record.path)) return error.InvalidInventoryPath;
+        if (try isReservedPath(gpa, record.path)) return error.InvalidInventoryPath;
         if (!std.mem.eql(u8, record.producer, record.kind.producerName())) return error.InvalidArtifactProducer;
         if (record.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
         if (index == 0) {
@@ -1095,6 +1136,28 @@ test "generated projections are staged-only and missing paths fail closed" {
     }));
 }
 
+test "portable filesystem keys reject folded duplicates reserved paths and file-directory overlap" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectError(error.InventoryPathCollision, collectFromPayloads(gpa, "public", &.{
+        .{ .spec = .{ .path = "_BORIS/PROOF/artifacts.json", .kind = .rss, .producer = "rss" }, .bytes = "x" },
+    }));
+
+    try std.testing.expectError(error.DuplicateArtifactPath, collectFromPayloads(gpa, "public", &.{
+        .{ .spec = .{ .path = "åssets/x.png", .kind = .theme_asset, .producer = "theme-assets" }, .bytes = "x" },
+        .{ .spec = .{ .path = "Åssets/x.png", .kind = .theme_asset, .producer = "theme-assets" }, .bytes = "x" },
+    }));
+
+    // `aa-x` sorts inside the byte-prefix run for `aa` but is not itself a
+    // path-prefix collision; the ordered scan must continue past it and still
+    // find `aa/file`.
+    try std.testing.expectError(error.InventoryPathCollision, collectFromPayloads(gpa, "public", &.{
+        .{ .spec = .{ .path = "aa", .kind = .html_page, .producer = "html-render" }, .bytes = "x" },
+        .{ .spec = .{ .path = "aa-x", .kind = .html_page, .producer = "html-render" }, .bytes = "x" },
+        .{ .spec = .{ .path = "aa/file", .kind = .html_page, .producer = "html-render" }, .bytes = "x" },
+    }));
+}
+
 test "asset records carry dimensions and explicit semantics (#396)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -1307,6 +1370,35 @@ test "published artifact schema matches the fixed runtime vocabulary" {
         "omitted-by-plan",
         "not-applicable",
     });
+}
+
+fn expectPortableParseError(gpa: std.mem.Allocator, left: []const u8, right: []const u8, expected: anyerror) !void {
+    const digest = cache.hexDigest(cache.hashBytes("x"));
+    const records = try gpa.alloc(Record, 2);
+    const paths = [_][]const u8{ left, right };
+    for (records, 0..) |*record, i| {
+        record.* = .{
+            .path = paths[i],
+            .kind = .theme_asset,
+            .producer = "theme-assets",
+            .required = true,
+            .status = .committed,
+            .bytes = 1,
+            .sha256 = digest,
+            .format_version = null,
+        };
+    }
+    var inventory: Inventory = .{ .gpa = gpa, .target = "public", .records = records };
+    defer inventory.deinit();
+    const bytes = try render(gpa, &inventory);
+    defer gpa.free(bytes);
+    try std.testing.expectError(expected, parse(gpa, bytes, "public"));
+}
+
+test "strict parser rejects portable folded duplicates and file-directory overlap" {
+    const gpa = std.testing.allocator;
+    try expectPortableParseError(gpa, "Åssets/x.png", "åssets/x.png", error.DuplicateInventoryPath);
+    try expectPortableParseError(gpa, "aa", "aa/file", error.InvalidInventoryPath);
 }
 
 test "collectInputsCounted matches collectCounted byte-for-byte with honest counter accounting" {

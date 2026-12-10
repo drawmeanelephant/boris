@@ -348,7 +348,10 @@ pub fn readPriorSitemapOwnershipCounted(
     if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.SitemapOwnershipCorrupt;
     const value = std.mem.trimEnd(u8, bytes, "\r\n");
     if (value.len == 0) return .{ .marker_present = true };
-    sitemap.validateOutputPath(value) catch return error.SitemapOwnershipCorrupt;
+    sitemap.validateOutputPath(gpa, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SitemapOwnershipCorrupt,
+    };
     return .{
         .marker_present = true,
         .path = try gpa.dupe(u8, value),

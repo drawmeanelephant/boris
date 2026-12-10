@@ -22,6 +22,7 @@ const identity = @import("identity.zig");
 const include_mod = @import("include.zig");
 const diag = @import("diag.zig");
 const svg_policy = @import("svg_policy.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 pub const AssetError = error{
     AssetPath,
@@ -429,35 +430,46 @@ fn svgViolationDetail(
     return std.fmt.bufPrint(buf, "{s} (file not referenced by any page)", .{base}) catch base;
 }
 
-/// Fail when a content-local asset path collides with a page HTML path or theme asset.
-/// On collision records the shared published path in `fail_out` (when given)
-/// so the caller can emit a located EASSET diagnostic (#868).
+fn overlapsAny(key: []const u8, owned_keys: []const []u8) bool {
+    for (owned_keys) |owned| {
+        if (unicode_caseless.pathKeysOverlap(key, owned)) return true;
+    }
+    return false;
+}
+
+/// Fail when a content-local asset path collides with a page HTML path or
+/// theme asset under portable filesystem folding. Cross-producer comparisons
+/// include segment-wise file-vs-directory overlap; same-producer content
+/// assets must also have non-overlapping folded keys. On collision records
+/// the content-local published path in `fail_out` (when given) so the caller
+/// can emit a located EASSET diagnostic (#868).
 pub fn checkCollisions(
+    gpa: std.mem.Allocator,
     content_outputs: []const []const u8,
     page_outputs: []const []const u8,
     theme_outputs: []const []const u8,
     fail_out: ?*FailInfo,
 ) AssetError!void {
-    for (content_outputs) |c| {
-        for (page_outputs) |p| {
-            if (std.mem.eql(u8, c, p)) {
-                if (fail_out) |f| f.set(1, 1, c, "");
-                return error.AssetCollision;
-            }
-        }
-        for (theme_outputs) |t| {
-            if (std.mem.eql(u8, c, t)) {
-                if (fail_out) |f| f.set(1, 1, c, "");
-                return error.AssetCollision;
-            }
+    const content_keys = unicode_caseless.allocPortablePathKeys(gpa, content_outputs) catch return error.OutOfMemory;
+    defer unicode_caseless.freePortablePathKeys(gpa, content_keys);
+    const page_keys = unicode_caseless.allocPortablePathKeys(gpa, page_outputs) catch return error.OutOfMemory;
+    defer unicode_caseless.freePortablePathKeys(gpa, page_keys);
+    const theme_keys = unicode_caseless.allocPortablePathKeys(gpa, theme_outputs) catch return error.OutOfMemory;
+    defer unicode_caseless.freePortablePathKeys(gpa, theme_keys);
+
+    for (content_keys, 0..) |key, index| {
+        if (overlapsAny(key, page_keys) or overlapsAny(key, theme_keys)) {
+            if (fail_out) |f| f.set(1, 1, content_outputs[index], "");
+            return error.AssetCollision;
         }
     }
-    // Content-local paths must also be unique across pages.
+    // Content-local paths must also be unique across pages, including
+    // file-vs-directory overlap between assets rooted at different pages.
     var i: usize = 0;
-    while (i < content_outputs.len) : (i += 1) {
+    while (i < content_keys.len) : (i += 1) {
         var j = i + 1;
-        while (j < content_outputs.len) : (j += 1) {
-            if (std.mem.eql(u8, content_outputs[i], content_outputs[j])) {
+        while (j < content_keys.len) : (j += 1) {
+            if (unicode_caseless.pathKeysOverlap(content_keys[i], content_keys[j])) {
                 if (fail_out) |f| f.set(1, 1, content_outputs[i], "");
                 return error.AssetCollision;
             }
@@ -1619,14 +1631,39 @@ test "checkCollisions detects page and theme clashes" {
     var fail: FailInfo = .{};
     try std.testing.expectError(
         error.AssetCollision,
-        checkCollisions(&.{"index.assets/x.svg"}, &.{"index.assets/x.svg"}, &.{}, &fail),
+        checkCollisions(std.testing.allocator, &.{"index.assets/x.svg"}, &.{"index.assets/x.svg"}, &.{}, &fail),
     );
     try std.testing.expectEqualStrings("index.assets/x.svg", fail.detail());
     try std.testing.expectError(
         error.AssetCollision,
-        checkCollisions(&.{"assets/css/docs.css"}, &.{}, &.{"assets/css/docs.css"}, null),
+        checkCollisions(std.testing.allocator, &.{"assets/css/docs.css"}, &.{}, &.{"assets/css/docs.css"}, null),
     );
-    try checkCollisions(&.{"index.assets/x.svg"}, &.{"index.html"}, &.{"assets/css/docs.css"}, null);
+    try checkCollisions(std.testing.allocator, &.{"index.assets/x.svg"}, &.{"index.html"}, &.{"assets/css/docs.css"}, null);
+}
+
+test "checkCollisions uses portable filesystem keys and path-boundary overlap" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkCollisions(gpa, &.{"INDEX.ASSETS/x.svg"}, &.{"index.assets/x.svg"}, &.{}, null),
+    );
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkCollisions(gpa, &.{"åssets/x.svg"}, &.{}, &.{"Åssets/x.svg"}, null),
+    );
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkCollisions(gpa, &.{"Assets"}, &.{"assets/image.png"}, &.{}, null),
+    );
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkCollisions(gpa, &.{ "åssets/x.svg", "Åssets/x.svg" }, &.{}, &.{}, null),
+    );
+    try std.testing.expectError(
+        error.AssetCollision,
+        checkCollisions(gpa, &.{ "one.assets/x", "ONE.ASSETS/x/y" }, &.{}, &.{}, null),
+    );
+    try checkCollisions(gpa, &.{"assets-image.png"}, &.{"assets/image.png"}, &.{}, null);
 }
 
 test "id override rewrites to entity-scoped asset URL" {

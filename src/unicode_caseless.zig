@@ -76,35 +76,276 @@ pub fn writePortableKey(input: []const u8, out: []u8) KeyError![]const u8 {
     return writePortableKeyUnicode(input, out);
 }
 
-noinline fn writePortableKeyUnicode(input: []const u8, out: []u8) KeyError![]const u8 {
-    var stage_a: [max_scratch_scalars]u21 = undefined;
-    var stage_b: [max_scratch_scalars]u21 = undefined;
+pub const AllocKeyError = KeyError || std.mem.Allocator.Error;
 
+fn expandedScalarCapacity(input_len: usize) std.mem.Allocator.Error!usize {
+    // Unicode 17.0.0's worst scalar expansion for this pipeline is 1.5 scalars
+    // per input UTF-8 byte. Twice the input plus a small constant is therefore
+    // conservative while remaining linear for arbitrary output paths.
+    const scaled = std.math.mul(usize, input_len, 2) catch return error.OutOfMemory;
+    return std.math.add(usize, scaled, 8) catch return error.OutOfMemory;
+}
+
+fn expandedByteCapacity(input_len: usize) std.mem.Allocator.Error!usize {
+    // Unicode 17.0.0's worst measured UTF-8 expansion for this pipeline is 3x
+    // input bytes (12 bytes for a 4-byte scalar).
+    const scaled = std.math.mul(usize, input_len, 3) catch return error.OutOfMemory;
+    return std.math.add(usize, scaled, 8) catch return error.OutOfMemory;
+}
+
+fn allocAsciiLower(gpa: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error![]u8 {
+    const key = try gpa.alloc(u8, input.len);
+    for (input, 0..) |c, i| key[i] = std.ascii.toLower(c);
+    return key;
+}
+
+fn allocPortableKeyUnicode(gpa: std.mem.Allocator, input: []const u8) AllocKeyError![]u8 {
+    const scalar_capacity = try expandedScalarCapacity(input.len);
+    const byte_capacity = try expandedByteCapacity(input.len);
+    const stage_a = try gpa.alloc(u21, scalar_capacity);
+    defer gpa.free(stage_a);
+    const stage_b = try gpa.alloc(u21, scalar_capacity);
+    defer gpa.free(stage_b);
+    const scratch = try gpa.alloc(u8, byte_capacity);
+    defer gpa.free(scratch);
+
+    const scalars = try normalizedScalars(input, stage_a, stage_b);
+    const encoded = try encodeNormalizedScalars(scalars, scratch);
+    return try gpa.dupe(u8, encoded);
+}
+
+/// Allocate the canonical portable filesystem key for valid UTF-8 `input`.
+/// Unlike `writePortableKey`, this API has no entity-id length ceiling and is
+/// suitable for arbitrary target-relative output paths.
+pub fn allocPortableKey(gpa: std.mem.Allocator, input: []const u8) AllocKeyError![]u8 {
+    if (isAscii(input)) return allocAsciiLower(gpa, input);
+    return allocPortableKeyUnicode(gpa, input);
+}
+
+/// Allocate a conservative filesystem path key. Valid UTF-8 receives the full
+/// Unicode portable key. POSIX host paths may contain invalid UTF-8 bytes;
+/// those cannot participate in Unicode filesystem folding, so the fallback
+/// lowercases ASCII bytes and preserves non-ASCII bytes exactly.
+pub fn allocPortablePathKey(gpa: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]u8 {
+    if (isAscii(path)) return allocAsciiLower(gpa, path);
+    return allocPortableKey(gpa, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidUtf8 => try allocAsciiLower(gpa, path),
+        // The expanded capacities are sized from the Unicode 17.0.0 worst
+        // expansion used by this pipeline; exceeding it would mean the pinned
+        // tables and capacity proof disagree, which is a programming error rather than a
+        // user-input condition.
+        error.BufferTooSmall => unreachable,
+    };
+}
+
+/// Allocate portable path keys for a slice of paths. Caller frees with
+/// `freePortablePathKeys`.
+pub fn allocPortablePathKeys(gpa: std.mem.Allocator, paths: []const []const u8) std.mem.Allocator.Error![][]u8 {
+    const keys = try gpa.alloc([]u8, paths.len);
+    var filled: usize = 0;
+    errdefer {
+        for (keys[0..filled]) |key| gpa.free(key);
+        gpa.free(keys);
+    }
+    for (paths, 0..) |path, i| {
+        keys[i] = try allocPortablePathKey(gpa, path);
+        filled = i + 1;
+    }
+    return keys;
+}
+
+pub fn freePortablePathKeys(gpa: std.mem.Allocator, keys: []const []u8) void {
+    for (keys) |key| gpa.free(key);
+    if (keys.len > 0) gpa.free(keys);
+}
+
+/// True when `path_key` equals `prefix_key` or names a descendant after a
+/// `/` segment boundary. Inputs must already be portable path keys. Folding
+/// and canonical decomposition never produce or consume `/`, and canonical
+/// ordering cannot move combining marks across that starter, so path
+/// boundaries survive keying intact.
+pub fn pathKeyHasPrefix(path_key: []const u8, prefix_key: []const u8) bool {
+    return std.mem.eql(u8, path_key, prefix_key) or
+        (path_key.len > prefix_key.len and std.mem.startsWith(u8, path_key, prefix_key) and path_key[prefix_key.len] == '/');
+}
+
+pub fn pathKeysOverlap(left_key: []const u8, right_key: []const u8) bool {
+    return pathKeyHasPrefix(left_key, right_key) or pathKeyHasPrefix(right_key, left_key);
+}
+
+/// Convenience exact portable-path comparison. Prefer precomputing keys with
+/// `allocPortablePathKeys` inside batch validators.
+pub fn portablePathsEqual(gpa: std.mem.Allocator, left: []const u8, right: []const u8) std.mem.Allocator.Error!bool {
+    const left_key = try allocPortablePathKey(gpa, left);
+    defer gpa.free(left_key);
+    const right_key = try allocPortablePathKey(gpa, right);
+    defer gpa.free(right_key);
+    return std.mem.eql(u8, left_key, right_key);
+}
+
+/// Convenience file-vs-directory portable-path comparison. Prefer
+/// precomputing keys with `allocPortablePathKeys` inside batch validators.
+pub fn portablePathsOverlap(gpa: std.mem.Allocator, left: []const u8, right: []const u8) std.mem.Allocator.Error!bool {
+    const left_key = try allocPortablePathKey(gpa, left);
+    defer gpa.free(left_key);
+    const right_key = try allocPortablePathKey(gpa, right);
+    defer gpa.free(right_key);
+    return pathKeysOverlap(left_key, right_key);
+}
+
+pub const PortablePathSetViolation = enum {
+    none,
+    duplicate,
+    overlap,
+};
+
+fn portableKeyIndexLess(keys: []const []u8, left: usize, right: usize) bool {
+    return std.mem.order(u8, keys[left], keys[right]) == .lt;
+}
+
+fn asciiLowerByte(c: u8) u8 {
+    return std.ascii.toLower(c);
+}
+
+fn asciiFoldLess(a: []const u8, b: []const u8) bool {
+    const len = @min(a.len, b.len);
+    for (0..len) |i| {
+        const ca = asciiLowerByte(a[i]);
+        const cb = asciiLowerByte(b[i]);
+        if (ca != cb) return ca < cb;
+    }
+    return a.len < b.len;
+}
+
+fn asciiFoldEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (asciiLowerByte(ca) != asciiLowerByte(cb)) return false;
+    }
+    return true;
+}
+
+fn asciiFoldStartsWith(path: []const u8, prefix: []const u8) bool {
+    if (path.len < prefix.len) return false;
+    for (prefix, 0..) |pc, i| {
+        if (asciiLowerByte(path[i]) != asciiLowerByte(pc)) return false;
+    }
+    return true;
+}
+
+fn asciiPathIndexLess(paths: []const []const u8, left: usize, right: usize) bool {
+    return asciiFoldLess(paths[left], paths[right]);
+}
+
+fn scanAsciiPathSet(paths: []const []const u8, ordered: []usize) PortablePathSetViolation {
+    var saw_duplicate = false;
+    var saw_overlap = false;
+    for (ordered, 0..) |index, position| {
+        const key = paths[index];
+        var next_position = position + 1;
+        while (next_position < ordered.len and asciiFoldStartsWith(paths[ordered[next_position]], key)) : (next_position += 1) {
+            const candidate = paths[ordered[next_position]];
+            if (asciiFoldEql(candidate, key)) {
+                saw_duplicate = true;
+            } else if (candidate.len > key.len and candidate[key.len] == '/') {
+                saw_overlap = true;
+            }
+        }
+    }
+    if (saw_duplicate) return .duplicate;
+    if (saw_overlap) return .overlap;
+    return .none;
+}
+
+/// Detect folded duplicate file keys and file-vs-directory overlap in a path
+/// set. Runs in sorted-key order rather than quadratic input order and accepts
+/// arbitrary path lengths. Exact byte-prefix continuations that are not segment
+/// boundaries (for example `aa-x` below `aa`) do not overlap.
+pub fn findPortablePathSetViolation(gpa: std.mem.Allocator, paths: []const []const u8) std.mem.Allocator.Error!PortablePathSetViolation {
+    if (paths.len < 2) return .none;
+
+    var all_ascii = true;
+    for (paths) |path| {
+        if (!isAscii(path)) {
+            all_ascii = false;
+            break;
+        }
+    }
+    if (all_ascii) {
+        var small_ordered: [128]usize = undefined;
+        if (paths.len <= small_ordered.len) {
+            const ordered = small_ordered[0..paths.len];
+            for (ordered, 0..) |*slot, i| slot.* = i;
+            std.mem.sort(usize, ordered, paths, asciiPathIndexLess);
+            return scanAsciiPathSet(paths, ordered);
+        }
+        const ordered = try gpa.alloc(usize, paths.len);
+        defer gpa.free(ordered);
+        for (ordered, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, ordered, paths, asciiPathIndexLess);
+        return scanAsciiPathSet(paths, ordered);
+    }
+
+    const keys = try allocPortablePathKeys(gpa, paths);
+    defer freePortablePathKeys(gpa, keys);
+
+    const ordered = try gpa.alloc(usize, paths.len);
+    defer gpa.free(ordered);
+    for (ordered, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, ordered, keys, portableKeyIndexLess);
+
+    var saw_duplicate = false;
+    var saw_overlap = false;
+    for (ordered, 0..) |index, position| {
+        const key = keys[index];
+        var next_position = position + 1;
+        // Every folded key beginning with `key` is contiguous in sorted key
+        // order. Non-boundary continuations do not themselves overlap, but
+        // scanning must continue through them because a boundary child may
+        // sort later inside the same byte-prefix run.
+        while (next_position < ordered.len and std.mem.startsWith(u8, keys[ordered[next_position]], key)) : (next_position += 1) {
+            const candidate = keys[ordered[next_position]];
+            if (std.mem.eql(u8, candidate, key)) {
+                saw_duplicate = true;
+            } else if (candidate.len > key.len and candidate[key.len] == '/') {
+                saw_overlap = true;
+            }
+        }
+    }
+    if (saw_duplicate) return .duplicate;
+    if (saw_overlap) return .overlap;
+    return .none;
+}
+
+fn normalizedScalars(input: []const u8, stage_a: []u21, stage_b: []u21) KeyError![]const u21 {
     // 1. NFD(input): decode UTF-8, canonically decompose, canonically order.
     var len_a: usize = 0;
     const view = std.unicode.Utf8View.init(input) catch return error.InvalidUtf8;
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
-        try appendCanonDecomp(cp, &stage_a, &len_a);
+        try appendCanonDecomp(cp, stage_a, &len_a);
     }
     canonicallyOrder(stage_a[0..len_a]);
 
     // 2. portableFullCaseFold(stage_a) -> stage_b.
     var len_b: usize = 0;
     for (stage_a[0..len_a]) |cp| {
-        try appendCaseFold(cp, &stage_b, &len_b);
+        try appendCaseFold(cp, stage_b, &len_b);
     }
 
     // 3. NFD(stage_b) -> stage_a: canonically decompose again and canonically order.
     len_a = 0;
     for (stage_b[0..len_b]) |cp| {
-        try appendCanonDecomp(cp, &stage_a, &len_a);
+        try appendCanonDecomp(cp, stage_a, &len_a);
     }
     canonicallyOrder(stage_a[0..len_a]);
+    return stage_a[0..len_a];
+}
 
-    // 4. Encode final scalars back to UTF-8.
+fn encodeNormalizedScalars(scalars: []const u21, out: []u8) KeyError![]const u8 {
     var out_len: usize = 0;
-    for (stage_a[0..len_a]) |cp| {
+    for (scalars) |cp| {
         const enc_len = std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
         if (out_len + enc_len > out.len) return error.BufferTooSmall;
         _ = std.unicode.utf8Encode(cp, out[out_len .. out_len + enc_len]) catch unreachable;
@@ -113,13 +354,20 @@ noinline fn writePortableKeyUnicode(input: []const u8, out: []u8) KeyError![]con
     return out[0..out_len];
 }
 
-fn appendScalar(cp: u21, buf: *[max_scratch_scalars]u21, len: *usize) KeyError!void {
+noinline fn writePortableKeyUnicode(input: []const u8, out: []u8) KeyError![]const u8 {
+    var stage_a: [max_scratch_scalars]u21 = undefined;
+    var stage_b: [max_scratch_scalars]u21 = undefined;
+    const scalars = try normalizedScalars(input, stage_a[0..], stage_b[0..]);
+    return encodeNormalizedScalars(scalars, out);
+}
+
+fn appendScalar(cp: u21, buf: []u21, len: *usize) KeyError!void {
     if (len.* >= buf.len) return error.BufferTooSmall;
     buf[len.*] = cp;
     len.* += 1;
 }
 
-fn appendCanonDecomp(cp: u21, buf: *[max_scratch_scalars]u21, len: *usize) KeyError!void {
+fn appendCanonDecomp(cp: u21, buf: []u21, len: *usize) KeyError!void {
     if (cp < 0x00C0) {
         return appendScalar(cp, buf, len);
     }
@@ -140,7 +388,7 @@ fn appendCanonDecomp(cp: u21, buf: *[max_scratch_scalars]u21, len: *usize) KeyEr
     return appendScalar(cp, buf, len);
 }
 
-fn appendCaseFold(cp: u21, buf: *[max_scratch_scalars]u21, len: *usize) KeyError!void {
+fn appendCaseFold(cp: u21, buf: []u21, len: *usize) KeyError!void {
     if (cp < 0x80) {
         const folded: u21 = if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
         return appendScalar(folded, buf, len);
@@ -475,6 +723,53 @@ test "worst-case 255-byte valid Unicode entity id fits inside key_buffer_bytes" 
     const key = try writePortableKey(&worst, &buf);
     try std.testing.expectEqual(@as(usize, 127 * 6 + 1), key.len);
     try std.testing.expect(key.len < key_buffer_bytes);
+}
+
+test "allocator path keys handle arbitrary lengths and segment-wise overlap" {
+    const gpa = std.testing.allocator;
+
+    var lower: [600]u8 = undefined;
+    var upper: [600]u8 = undefined;
+    for (0..300) |i| {
+        @memcpy(lower[i * 2 .. i * 2 + 2], "å");
+        @memcpy(upper[i * 2 .. i * 2 + 2], "Å");
+    }
+    try std.testing.expect(try portablePathsEqual(gpa, &lower, &upper));
+
+    var long_ascii: [1200]u8 = @splat('a');
+    var long_ascii_upper: [1200]u8 = @splat('A');
+    long_ascii[599] = '/';
+    long_ascii_upper[599] = '/';
+    try std.testing.expect(try portablePathsEqual(gpa, &long_ascii, &long_ascii_upper));
+
+    // U+0390 is the worst measured UTF-8 expansion in this pipeline: two input
+    // bytes become six key bytes. Exercise it beyond the 255-byte entity-id
+    // ceiling so the dynamic capacity proof remains covered.
+    var expanding: [900]u8 = undefined;
+    for (0..450) |i| @memcpy(expanding[i * 2 .. i * 2 + 2], "ΐ");
+    const expanded = try allocPortableKey(gpa, &expanding);
+    defer gpa.free(expanded);
+    try std.testing.expectEqual(@as(usize, 2700), expanded.len);
+
+    const parent = try allocPortablePathKey(gpa, "Assets/å");
+    defer gpa.free(parent);
+    const child = try allocPortablePathKey(gpa, "assets/Å/image.png");
+    defer gpa.free(child);
+    const sibling = try allocPortablePathKey(gpa, "assets/å-image.png");
+    defer gpa.free(sibling);
+    try std.testing.expect(pathKeysOverlap(parent, child));
+    try std.testing.expect(!pathKeysOverlap(parent, sibling));
+}
+
+test "portable path set scanner classifies duplicates overlap and safe siblings" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqual(.duplicate, try findPortablePathSetViolation(gpa, &.{ "index.html", "INDEX.HTML" }));
+    try std.testing.expectEqual(.duplicate, try findPortablePathSetViolation(gpa, &.{ "ss.txt", "ß.txt" }));
+    try std.testing.expectEqual(.overlap, try findPortablePathSetViolation(gpa, &.{ "aa", "aa-x", "aa/file" }));
+    try std.testing.expectEqual(.overlap, try findPortablePathSetViolation(gpa, &.{ "ÅSSETS", "åssets/x.png" }));
+    try std.testing.expectEqual(.none, try findPortablePathSetViolation(gpa, &.{ "aa-x", "aa/file" }));
+    try std.testing.expectEqual(.none, try findPortablePathSetViolation(gpa, &.{ "meta-discovery.xml", "meta/discovery.xml/index.html" }));
 }
 
 test "tables are strictly sorted and well-formed" {

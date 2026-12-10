@@ -26,6 +26,7 @@ const standard_site = @import("standard_site.zig");
 const nostr = @import("nostr.zig");
 const nostr_auth = @import("nostr_auth.zig");
 const target = @import("target.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 const theme = @import("theme.zig");
 const head_metadata = @import("head_metadata.zig");
 const render = @import("render.zig");
@@ -515,7 +516,7 @@ pub fn parseBytes(allocator: std.mem.Allocator, workspace: ProfileWorkspace, byt
     var plan = try parsePlan(allocator, parsed.value);
     errdefer plan.deinit(allocator);
     try applyOverrides(allocator, &plan, overrides);
-    try validatePlan(&plan);
+    try validatePlan(allocator, &plan);
     return .{ .workspace = workspace, .plan = plan, .execution = .{
         .jobs = overrides.jobs orelse 1,
         .incremental = overrides.incremental orelse false,
@@ -1135,14 +1136,20 @@ fn parseSitemap(allocator: std.mem.Allocator, value: std.json.Value) Error!Sitem
     const obj = try object(value);
     try only(obj, &.{"path"});
     const path = try string(try required(obj, "path"));
-    sitemap.validateOutputPath(path) catch return error.InvalidPath;
+    sitemap.validateOutputPath(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    };
     return .{ .path = try dup(allocator, path) };
 }
 fn parseRss(allocator: std.mem.Allocator, value: std.json.Value) Error!RssPlan {
     const obj = try object(value);
     try only(obj, &.{ "path", "limit" });
     const path = try checkedPath(try required(obj, "path"));
-    sitemap.validateOutputPath(path) catch return error.InvalidPath;
+    sitemap.validateOutputPath(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    };
     const limit = if (field(obj, "limit")) |v| try integer(v) else 20;
     if (limit < 1 or limit > 500) return error.InvalidLimit;
     return .{ .path = try dup(allocator, path), .limit = limit };
@@ -1151,7 +1158,10 @@ fn parseLlms(allocator: std.mem.Allocator, value: std.json.Value) Error!LlmsPlan
     const obj = try object(value);
     try only(obj, &.{"path"});
     const path = try checkedPath(try required(obj, "path"));
-    sitemap.validateOutputPath(path) catch return error.InvalidPath;
+    sitemap.validateOutputPath(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    };
     return .{ .path = try dup(allocator, path) };
 }
 fn parseStatic(allocator: std.mem.Allocator, value: std.json.Value) Error!StaticPlan {
@@ -1248,7 +1258,7 @@ fn checkedScope(value: std.json.Value) Error![]const u8 {
     return v;
 }
 
-pub fn validatePlan(plan: *const PublicationPlan) Error!void {
+pub fn validatePlan(allocator: std.mem.Allocator, plan: *const PublicationPlan) Error!void {
     if (plan.targets.len == 0 and plan.ir == null and plan.rag == null and plan.context == null) return error.NoPublicationOutput;
     var public_count: usize = 0;
     for (plan.targets, 0..) |t, i| {
@@ -1285,9 +1295,15 @@ pub fn validatePlan(plan: *const PublicationPlan) Error!void {
             const site = plan.site orelse return error.PublicArtifactRequiresSiteUrl;
             if (t.sitemap != null and site.url == null) return error.PublicArtifactRequiresSiteUrl;
             if (t.rss != null and (site.url == null or site.title == null or site.description == null)) return error.RssRequiresSiteMetadata;
-            if (t.sitemap) |a| if (t.rss) |b| if (std.mem.eql(u8, a.path, b.path)) return error.OutputConflict;
-            if (t.sitemap) |a| if (t.llms) |b| if (std.mem.eql(u8, a.path, b.path)) return error.OutputConflict;
-            if (t.rss) |a| if (t.llms) |b| if (std.mem.eql(u8, a.path, b.path)) return error.OutputConflict;
+            if (t.sitemap) |a| if (t.rss) |b| {
+                if (try unicode_caseless.portablePathsOverlap(allocator, a.path, b.path)) return error.OutputConflict;
+            };
+            if (t.sitemap) |a| if (t.llms) |b| {
+                if (try unicode_caseless.portablePathsOverlap(allocator, a.path, b.path)) return error.OutputConflict;
+            };
+            if (t.rss) |a| if (t.llms) |b| {
+                if (try unicode_caseless.portablePathsOverlap(allocator, a.path, b.path)) return error.OutputConflict;
+            };
         }
         if (std.mem.eql(u8, t.output, ".boris-cache") or std.mem.startsWith(u8, t.output, "_boris/")) return error.ReservedOutputRoot;
         if (std.mem.eql(u8, t.output, plan.input) or pathNest(t.output, plan.input)) return error.OutputConflict;
@@ -1588,6 +1604,11 @@ test "static public and output validation is fail closed" {
         \\{"format":"boris-publication-profile","schema_version":1,"input":"content","targets":[{"name":"x","output":"content/site","layout":"layouts/main.html"}]}
     ;
     try std.testing.expectError(error.OutputConflict, parseBytes(std.testing.allocator, .{ .root = try std.testing.allocator.dupe(u8, "/work") }, overlap, .{}));
+
+    const folded_projection_overlap =
+        \\{"format":"boris-publication-profile","schema_version":1,"site":{"url":"https://example.com","title":"Site","description":"Desc"},"targets":[{"name":"x","output":"dist","public":true,"layout":"layouts/main.html","sitemap":{"path":"SITEMAP.XML"},"rss":{"path":"sitemap.xml","limit":20}}]}
+    ;
+    try std.testing.expectError(error.OutputConflict, parseBytes(std.testing.allocator, .{ .root = try std.testing.allocator.dupe(u8, "/work") }, folded_projection_overlap, .{}));
 }
 
 test "GitHub Pages publication metadata is normalized in the owned plan" {
