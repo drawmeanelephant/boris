@@ -1,0 +1,49 @@
+name: CI macOS acquisition recovery
+
+on:
+  schedule:
+    # Twice-hourly recovery gives failed runs a quiet period instead of
+    # re-entering the hosted macOS queue immediately during a capacity wave.
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Request partial failed-jobs reruns instead of a dry-run scan
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: ci-macos-acquisition-recovery-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    name: recover never-assigned hosted macOS lanes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default-branch recovery tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      # A write-capable operational path must prove its committed offline
+      # fixtures in the same job before it is allowed to classify live runs.
+      - name: Run offline recovery fixtures
+        run: python3 scripts/test-ci-macos-acquisition-recovery.py
+
+      - name: Scan and recover eligible CI runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          recovery_args=(--repository "$GITHUB_REPOSITORY")
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.apply }}" = "true" ]; then
+            recovery_args+=(--apply)
+          fi
+          python3 scripts/ci-macos-acquisition-recovery.py "${recovery_args[@]}"
