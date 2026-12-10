@@ -410,19 +410,34 @@ jobs:
           echo "job-runner-image result: ${job_runner_image}"
           echo "release-html-smoke result: ${release_html_smoke}"
           echo "benchmark-gate result: ${benchmark_gate}"
-          test "${build_and_test}" = "success"
-          test "${editor_test}" = "success"
+          failed_lanes=""
+          record_failure() {
+            lane="$1"
+            result="$2"
+            failed_lanes="${failed_lanes:+${failed_lanes}, }${lane}=${result}"
+          }
+          [ "${build_and_test}" = "success" ] || record_failure "build-and-test" "${build_and_test}"
+          [ "${editor_test}" = "success" ] || record_failure "editor-test" "${editor_test}"
           # The lint lane must actually succeed: a skip must never read as green.
-          test "${key_hint_lint}" = "success"
-          test "${standalone_tools_test}" = "success" || test "${standalone_tools_test}" = "skipped"
-          test "${testdata_generator_test}" = "success" || test "${testdata_generator_test}" = "skipped"
-          test "${job_runner_image}" = "success" || test "${job_runner_image}" = "skipped"
+          [ "${key_hint_lint}" = "success" ] || record_failure "key-hint-lint" "${key_hint_lint}"
+          [ "${standalone_tools_test}" = "success" ] || [ "${standalone_tools_test}" = "skipped" ] || record_failure "standalone-tools-test" "${standalone_tools_test}"
+          [ "${testdata_generator_test}" = "success" ] || [ "${testdata_generator_test}" = "skipped" ] || record_failure "testdata-generator-test" "${testdata_generator_test}"
+          [ "${job_runner_image}" = "success" ] || [ "${job_runner_image}" = "skipped" ] || record_failure "job-runner-image" "${job_runner_image}"
           # Same for the release smoke: it is the only guard against a release-only
           # crash, so a skip must never read as green.
-          test "${release_html_smoke}" = "success"
+          [ "${release_html_smoke}" = "success" ] || record_failure "release-html-smoke" "${release_html_smoke}"
           # Bounded ReleaseFast performance regression gate (Linux-only): must succeed.
-          test "${benchmark_gate}" = "success"
+          [ "${benchmark_gate}" = "success" ] || record_failure "benchmark-gate" "${benchmark_gate}"
           # Change detection is a load-bearing input for the conditional lanes:
           # if it fails, those lanes skip and the skips read green below, so a
           # failed `changes` must fail the aggregate outright.
-          test "${changes}" = "success"
+          [ "${changes}" = "success" ] || record_failure "changes" "${changes}"
+          if [ -n "${failed_lanes}" ]; then
+            echo "::error::Required CI lane(s) did not succeed: ${failed_lanes}."
+            case "${failed_lanes}" in
+              *abandoned*|*cancelled*)
+                echo "::error::An abandoned or cancelled lane may be infrastructure non-execution rather than a product failure. For macos-latest, inspect the child job before retrying: the hosted-capacity signature is zero steps, no runner, and the annotation 'The job was not acquired by Runner of type hosted even after multiple attempts'."
+                ;;
+            esac
+            exit 1
+          fi
