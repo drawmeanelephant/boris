@@ -16,6 +16,10 @@ const magic = "BORISDA1";
 const checksum_bytes = 8;
 const max_cache_bytes: usize = 128 * 1024 * 1024;
 const max_string_bytes: usize = 64 * 1024 * 1024;
+const min_entry_bytes: usize = 64 + 1 + 4 + 4;
+const min_id_bytes: usize = 4 + 8 + 4 + 4 + 1;
+const min_reference_bytes: usize = 4 + 4 + 8 + 4 + 4 + 1;
+const min_section_bytes: usize = 1 + 5 * 4;
 pub const cache_dir_sub_path = ".boris-cache/doctor-analysis";
 
 pub const Cache = struct {
@@ -154,6 +158,7 @@ fn readAnalysis(reader: *Reader, gpa: std.mem.Allocator) !struct { digest: [64]u
     analysis.search_index_failed = (flags & 4) != 0;
 
     const id_count = reader.int(u32) orelse return error.InvalidCache;
+    if (id_count > (reader.bytes.len - reader.pos) / min_id_bytes) return error.InvalidCache;
     const ids = try gpa.alloc(doctor.IdOccurrence, id_count);
     for (ids) |*id| {
         const value = reader.string() orelse return error.InvalidCache;
@@ -173,6 +178,7 @@ fn readAnalysis(reader: *Reader, gpa: std.mem.Allocator) !struct { digest: [64]u
     analysis.ids = ids;
 
     const reference_count = reader.int(u32) orelse return error.InvalidCache;
+    if (reference_count > (reader.bytes.len - reader.pos) / min_reference_bytes) return error.InvalidCache;
     const references = try gpa.alloc(doctor.Reference, reference_count);
     for (references) |*reference| {
         const target = reader.string() orelse return error.InvalidCache;
@@ -196,6 +202,7 @@ fn readAnalysis(reader: *Reader, gpa: std.mem.Allocator) !struct { digest: [64]u
     if ((flags & 2) != 0) {
         const title = reader.string() orelse return error.InvalidCache;
         const section_count = reader.int(u32) orelse return error.InvalidCache;
+        if (section_count > (reader.bytes.len - reader.pos) / min_section_bytes) return error.InvalidCache;
         const sections = try gpa.alloc(search_index.Section, section_count);
         for (sections) |*section| {
             const level = reader.int(u8) orelse return error.InvalidCache;
@@ -246,6 +253,7 @@ pub fn load(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const u
     const recorded_compiler = reader.take(compiler_id.len) orelse return null;
     if (!std.mem.eql(u8, compiler_id, recorded_compiler)) return null;
     const count = reader.int(u32) orelse return null;
+    if (count > (reader.bytes.len - reader.pos) / min_entry_bytes) return null;
     var result: Cache = .{ .source_bytes = bytes };
     result.entries.ensureTotalCapacity(gpa, count) catch return null;
     for (0..count) |_| {
