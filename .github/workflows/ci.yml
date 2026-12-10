@@ -112,6 +112,20 @@ jobs:
       - name: Run the key-hint conformance lint
         run: node editor/ui/scripts/check-key-hints.mjs
 
+  # The write-capable macOS recovery scanner is operational automation, not a
+  # product lane. Its offline fixtures stay small enough to run on every CI
+  # run before any scanner change can merge.
+  ci_recovery_test:
+    name: ci-recovery-test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run offline recovery fixtures
+        run: python3 scripts/test-ci-macos-acquisition-recovery.py
+
   editor-test:
     name: editor-test (Linux)
     runs-on: ubuntu-latest
@@ -382,6 +396,7 @@ jobs:
       - build-and-test
       - editor-test
       - key-hint-lint
+      - ci_recovery_test
       - standalone_tools_test
       - testdata_generator_test
       - job-runner-image
@@ -396,6 +411,7 @@ jobs:
           build_and_test="${{ needs.build-and-test.result }}"
           editor_test="${{ needs.editor-test.result }}"
           key_hint_lint="${{ needs.key-hint-lint.result }}"
+          ci_recovery_test="${{ needs.ci_recovery_test.result }}"
           standalone_tools_test="${{ needs.standalone_tools_test.result }}"
           testdata_generator_test="${{ needs.testdata_generator_test.result }}"
           job_runner_image="${{ needs.job-runner-image.result }}"
@@ -405,6 +421,7 @@ jobs:
           echo "build-and-test result: ${build_and_test}"
           echo "editor-test result: ${editor_test}"
           echo "key-hint lint result: ${key_hint_lint}"
+          echo "ci-recovery-test result: ${ci_recovery_test}"
           echo "standalone-tools-test result: ${standalone_tools_test}"
           echo "testdata-generator-test result: ${testdata_generator_test}"
           echo "job-runner-image result: ${job_runner_image}"
@@ -420,6 +437,7 @@ jobs:
           [ "${editor_test}" = "success" ] || record_failure "editor-test" "${editor_test}"
           # The lint lane must actually succeed: a skip must never read as green.
           [ "${key_hint_lint}" = "success" ] || record_failure "key-hint-lint" "${key_hint_lint}"
+          [ "${ci_recovery_test}" = "success" ] || record_failure "ci-recovery-test" "${ci_recovery_test}"
           [ "${standalone_tools_test}" = "success" ] || [ "${standalone_tools_test}" = "skipped" ] || record_failure "standalone-tools-test" "${standalone_tools_test}"
           [ "${testdata_generator_test}" = "success" ] || [ "${testdata_generator_test}" = "skipped" ] || record_failure "testdata-generator-test" "${testdata_generator_test}"
           [ "${job_runner_image}" = "success" ] || [ "${job_runner_image}" = "skipped" ] || record_failure "job-runner-image" "${job_runner_image}"
