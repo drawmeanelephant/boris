@@ -141,6 +141,7 @@ test "static passthrough: page collision and compiler-owned namespace fail loudl
     const content = try std.fmt.allocPrint(aa, "{s}/content", .{base});
     const dist = try std.fmt.allocPrint(aa, "{s}/dist", .{base});
     try writeFile(try std.fmt.allocPrint(aa, "{s}/index.md", .{content}), index_md);
+    try writeFile(try std.fmt.allocPrint(aa, "{s}/guides/start.md", .{content}), index_md);
 
     const static_dir = try std.fmt.allocPrint(aa, "{s}/static", .{base});
     try writeFile(try std.fmt.allocPrint(aa, "{s}/index.html", .{static_dir}), "shadow\n");
@@ -149,6 +150,24 @@ test "static passthrough: page collision and compiler-owned namespace fail loudl
         .dist_dir = dist,
         .quiet = true,
         .static_dir = static_dir,
+    }));
+
+    const case_dir = try std.fmt.allocPrint(aa, "{s}/static-case", .{base});
+    try writeFile(try std.fmt.allocPrint(aa, "{s}/INDEX.HTML", .{case_dir}), "shadow\n");
+    try std.testing.expectError(error.StaticPathCollision, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .quiet = true,
+        .static_dir = case_dir,
+    }));
+
+    const file_dir = try std.fmt.allocPrint(aa, "{s}/static-file-dir", .{base});
+    try writeFile(try std.fmt.allocPrint(aa, "{s}/Guides", .{file_dir}), "shadow\n");
+    try std.testing.expectError(error.StaticPathCollision, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .quiet = true,
+        .static_dir = file_dir,
     }));
 
     const owned_dir = try std.fmt.allocPrint(aa, "{s}/static-owned", .{base});

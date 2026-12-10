@@ -310,7 +310,9 @@ Asset ownership rules:
   file not in the current sorted theme inventory is deleted (covers remove and
   rename). Empty inventory removes the leftover `assets/` tree. Legacy
   `layouts/…` (no theme root) does **not** claim or scrub `assets/`.
-- A page output / asset path collision is a preflight usage error. The design
+- A page output / asset path collision is a preflight usage error. Collision
+  uses the portable filesystem key in [identity-and-paths](identity-and-paths.md),
+  including folded equality and segment-wise file-vs-directory overlap; the design
   does not silently prefer a page or an asset.
 - CSS `url(...)` references are kept relative to the CSS file. F9 does not
   parse or rewrite CSS; a font/image referenced by CSS must be present at the

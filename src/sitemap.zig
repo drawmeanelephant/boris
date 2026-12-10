@@ -5,6 +5,7 @@ const github_pages = @import("github_pages.zig");
 const publication_location = @import("publication_location.zig");
 const site_url = @import("site_url.zig");
 const structured_out = @import("structured_out.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 const Sink = structured_out.Sink;
 
@@ -19,16 +20,19 @@ pub const Error = error{
     SitemapUrlLimitExceeded,
     SitemapSizeLimitExceeded,
     SitemapPageMissing,
+    OutOfMemory,
 };
 
-fn isPathPrefix(path: []const u8, prefix: []const u8) bool {
+fn bytePathHasPrefix(path: []const u8, prefix: []const u8) bool {
     return std.mem.eql(u8, path, prefix) or
         (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
 }
 
-/// Sitemap paths are target-root-relative file paths. Boris's cache and search
-/// namespaces remain compiler-owned and cannot be repurposed.
-pub fn validateOutputPath(path: []const u8) Error!void {
+fn bytePathsOverlap(left: []const u8, right: []const u8) bool {
+    return bytePathHasPrefix(left, right) or bytePathHasPrefix(right, left);
+}
+
+fn validateOutputPathGrammar(path: []const u8) Error!void {
     if (path.len == 0 or path.len >= std.fs.max_path_bytes) return error.InvalidSitemapPath;
     if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidSitemapPath;
     if (std.fs.path.isAbsolute(path) or path[0] == '/' or path[path.len - 1] == '/') return error.InvalidSitemapPath;
@@ -41,23 +45,48 @@ pub fn validateOutputPath(path: []const u8) Error!void {
             return error.InvalidSitemapPath;
         }
     }
+}
 
-    if (isPathPrefix(path, ".boris-cache") or isPathPrefix(path, "_boris/search") or
-        isPathPrefix(".boris-cache", path) or isPathPrefix("_boris/search", path))
-    {
+/// Sitemap paths are target-root-relative file paths. Boris's cache and search
+/// namespaces remain compiler-owned and cannot be repurposed, including under
+/// Unicode portable filesystem folding and canonical equivalence.
+pub fn validateOutputPath(gpa: std.mem.Allocator, path: []const u8) Error!void {
+    try validateOutputPathGrammar(path);
+    const key = unicode_caseless.allocPortablePathKey(gpa, path) catch return error.OutOfMemory;
+    defer gpa.free(key);
+    if (unicode_caseless.pathKeysOverlap(key, ".boris-cache") or unicode_caseless.pathKeysOverlap(key, "_boris/search")) {
+        return error.SitemapOutputCollision;
+    }
+}
+
+/// Validate ownership metadata written before portable-key hardening. This is
+/// only for migration cleanup reads: it preserves the prior byte-exact reserved
+/// namespace rules so an old-but-readable marker does not brick replacement or
+/// removal of the output it owns. New output declarations must use
+/// `validateOutputPath`.
+pub fn validateHistoricalOutputPath(path: []const u8) Error!void {
+    try validateOutputPathGrammar(path);
+    if (bytePathsOverlap(path, ".boris-cache") or bytePathsOverlap(path, "_boris/search")) {
         return error.SitemapOutputCollision;
     }
 }
 
 /// Reject exact and file-vs-directory collisions with every output already
 /// owned by pages, theme/content assets, or another structured projection.
+/// Comparisons use portable filesystem keys with `/` segment-boundary prefix
+/// semantics rather than byte-prefix matching.
 pub fn rejectOutputCollisions(
+    gpa: std.mem.Allocator,
     sitemap_path: []const u8,
     owned_paths: []const []const u8,
 ) Error!void {
-    try validateOutputPath(sitemap_path);
-    for (owned_paths) |path| {
-        if (isPathPrefix(sitemap_path, path) or isPathPrefix(path, sitemap_path)) {
+    try validateOutputPath(gpa, sitemap_path);
+    const sitemap_key = unicode_caseless.allocPortablePathKey(gpa, sitemap_path) catch return error.OutOfMemory;
+    defer gpa.free(sitemap_key);
+    const owned_keys = unicode_caseless.allocPortablePathKeys(gpa, owned_paths) catch return error.OutOfMemory;
+    defer unicode_caseless.freePortablePathKeys(gpa, owned_keys);
+    for (owned_keys) |owned_key| {
+        if (unicode_caseless.pathKeysOverlap(sitemap_key, owned_key)) {
             return error.SitemapOutputCollision;
         }
     }
@@ -241,7 +270,7 @@ pub fn writeStagedHashed(
     raw_site_url: []const u8,
     page_paths: []const []const u8,
 ) !StagedDigest {
-    try validateOutputPath(output_path);
+    try validateOutputPath(allocator, output_path);
     var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
     defer atomic.deinit(io);
     var buffer: [64 * 1024]u8 = undefined;
@@ -265,7 +294,7 @@ pub fn writeOverlay(
     raw_site_url: []const u8,
     page_paths: []const []const u8,
 ) !void {
-    try validateOutputPath(output_path);
+    try validateOutputPath(allocator, output_path);
     for (page_paths) |path| {
         if (!try overlayContains(io, staged_dir, live_dir, path)) return error.SitemapPageMissing;
     }
@@ -387,14 +416,32 @@ test "sitemap path validation rejects empty absolute escaping and owned paths" {
                 error.SitemapOutputCollision
             else
                 error.InvalidSitemapPath,
-            validateOutputPath(path),
+            validateOutputPath(std.testing.allocator, path),
         );
     }
-    try validateOutputPath("meta/discovery.xml");
+    try validateOutputPath(std.testing.allocator, "meta/discovery.xml");
+    try std.testing.expectError(error.SitemapOutputCollision, validateOutputPath(std.testing.allocator, ".BORIS-CACHE/sitemap.xml"));
+    try std.testing.expectError(error.SitemapOutputCollision, validateOutputPath(std.testing.allocator, "_Boris/Search/sitemap.xml"));
     try std.testing.expectError(error.SitemapOutputCollision, rejectOutputCollisions(
+        std.testing.allocator,
         "meta/discovery.xml",
         &.{"meta/discovery.xml/index.html"},
     ));
+    try std.testing.expectError(error.SitemapOutputCollision, rejectOutputCollisions(
+        std.testing.allocator,
+        "META/discovery.xml",
+        &.{"meta/discovery.xml/index.html"},
+    ));
+    try std.testing.expectError(error.SitemapOutputCollision, rejectOutputCollisions(
+        std.testing.allocator,
+        "å/site.xml",
+        &.{"Å/site.xml/index.html"},
+    ));
+    try rejectOutputCollisions(
+        std.testing.allocator,
+        "meta-discovery.xml",
+        &.{"meta/discovery.xml/index.html"},
+    );
 }
 
 test "sitemap publication locations retain project-site prefixes" {

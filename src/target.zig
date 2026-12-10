@@ -12,6 +12,7 @@ const layout_select = @import("layout_select.zig");
 const render = @import("render.zig");
 const theme_mod = @import("theme.zig");
 const head_metadata = @import("head_metadata.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 
 /// User-configured target specification from the CLI.
 pub const TargetSpec = struct {
@@ -113,6 +114,46 @@ pub fn pathsNestOrEqual(a: []const u8, b: []const u8, case_insensitive: bool) bo
     return hasAbsPathPrefix(a, b, case_insensitive) or hasAbsPathPrefix(b, a, case_insensitive);
 }
 
+/// Conservative host-path containment. Portable Unicode full folding is correct
+/// for rejecting output collisions, but must not prove containment: expansion
+/// pairs such as `ß`/`ss` can name distinct host directories. ASCII case
+/// folding remains part of host identity on case-insensitive filesystems;
+/// non-ASCII spellings must match exactly here even when the host might fold
+/// them, so containment can fail safe but never escape the workspace.
+fn hasHostAbsPathPrefix(path: []const u8, prefix: []const u8, case_insensitive: bool) bool {
+    if (!case_insensitive) return hasAbsPathPrefix(path, prefix, false);
+    if (unicode_caseless.isAscii(path) and unicode_caseless.isAscii(prefix)) {
+        return hasAbsPathPrefix(path, prefix, true);
+    }
+    return hasAbsPathPrefix(path, prefix, false);
+}
+
+fn hostAbsPathsEqual(a: []const u8, b: []const u8, case_insensitive: bool) bool {
+    if (!case_insensitive) return std.mem.eql(u8, a, b);
+    if (unicode_caseless.isAscii(a) and unicode_caseless.isAscii(b)) return std.ascii.eqlIgnoreCase(a, b);
+    return std.mem.eql(u8, a, b);
+}
+
+fn hasPortableAbsPathPrefix(gpa: Allocator, path: []const u8, prefix: []const u8, case_insensitive: bool) Allocator.Error!bool {
+    if (!case_insensitive) return hasAbsPathPrefix(path, prefix, false);
+    if (prefix.len == 0) return false;
+    if (unicode_caseless.isAscii(path) and unicode_caseless.isAscii(prefix)) {
+        return hasAbsPathPrefix(path, prefix, true);
+    }
+
+    const path_key = try unicode_caseless.allocPortablePathKey(gpa, path);
+    defer gpa.free(path_key);
+    const prefix_key = try unicode_caseless.allocPortablePathKey(gpa, prefix);
+    defer gpa.free(prefix_key);
+    if (prefix_key.len == 1 and prefix_key[0] == '/') return path_key.len > 0 and path_key[0] == '/';
+    return unicode_caseless.pathKeyHasPrefix(path_key, prefix_key);
+}
+
+fn pathsNestOrEqualPortable(gpa: Allocator, a: []const u8, b: []const u8, case_insensitive: bool) Allocator.Error!bool {
+    if (try hasPortableAbsPathPrefix(gpa, a, b, case_insensitive)) return true;
+    return try hasPortableAbsPathPrefix(gpa, b, a, case_insensitive);
+}
+
 fn caseInsensitiveFs() bool {
     return builtin.os.tag == .windows or builtin.os.tag == .macos;
 }
@@ -204,10 +245,10 @@ pub fn validateExportPath(
     const case_insensitive = caseInsensitiveFs();
     const output_abs = try resolveNormalized(gpa, cwd_path, output_path);
     defer gpa.free(output_abs);
-    if (!hasAbsPathPrefix(output_abs, cwd_path, case_insensitive)) return error.WorkspaceEscape;
+    if (!hasHostAbsPathPrefix(output_abs, cwd_path, case_insensitive)) return error.WorkspaceEscape;
     const content_abs = try resolveNormalized(gpa, cwd_path, content_root);
     defer gpa.free(content_abs);
-    if (pathsNestOrEqual(output_abs, content_abs, case_insensitive)) return error.TargetOutputCollision;
+    if (try pathsNestOrEqualPortable(gpa, output_abs, content_abs, case_insensitive)) return error.TargetOutputCollision;
     try rejectSymlinkAlongPath(io, Io.Dir.cwd(), gpa, output_path);
 
     // Reserve compiler-derived IR stage path: `{output_path}.boris-stage`
@@ -215,8 +256,8 @@ pub fn validateExportPath(
     defer gpa.free(stage_path);
     const stage_abs = try resolveNormalized(gpa, cwd_path, stage_path);
     defer gpa.free(stage_abs);
-    if (!hasAbsPathPrefix(stage_abs, cwd_path, case_insensitive)) return error.WorkspaceEscape;
-    if (pathsNestOrEqual(stage_abs, content_abs, case_insensitive)) return error.TargetOutputCollision;
+    if (!hasHostAbsPathPrefix(stage_abs, cwd_path, case_insensitive)) return error.WorkspaceEscape;
+    if (try pathsNestOrEqualPortable(gpa, stage_abs, content_abs, case_insensitive)) return error.TargetOutputCollision;
     try rejectSymlinkAlongPath(io, Io.Dir.cwd(), gpa, stage_path);
 }
 
@@ -335,12 +376,12 @@ pub fn validateTargets(
         errdefer gpa.free(normalized);
 
         // Path-boundary workspace membership (rejects sibling prefixes like /ws vs /ws-evil)
-        if (!hasAbsPathPrefix(normalized, cwd_path, case_insensitive)) {
+        if (!hasHostAbsPathPrefix(normalized, cwd_path, case_insensitive)) {
             return error.WorkspaceEscape;
         }
 
         // Prevent targeting the workspace root itself
-        if (normalized.len == cwd_path.len) {
+        if (hostAbsPathsEqual(normalized, cwd_path, case_insensitive)) {
             return error.TargetOutputCollision;
         }
 
@@ -407,11 +448,11 @@ pub fn validateTargets(
         }
         const path_a = plan.resolved_output_dir;
 
-        if (pathsNestOrEqual(path_a, content_abs, case_insensitive)) {
+        if (try pathsNestOrEqualPortable(gpa, path_a, content_abs, case_insensitive)) {
             return error.TargetOutputCollision;
         }
         for (protected_layouts.items) |prot| {
-            if (pathsNestOrEqual(path_a, prot, case_insensitive)) {
+            if (try pathsNestOrEqualPortable(gpa, path_a, prot, case_insensitive)) {
                 return error.TargetOutputCollision;
             }
         }
@@ -422,14 +463,14 @@ pub fn validateTargets(
         const stage_abs = try resolveNormalized(gpa, cwd_path, stage_path);
         defer gpa.free(stage_abs);
 
-        if (!hasAbsPathPrefix(stage_abs, cwd_path, case_insensitive)) {
+        if (!hasHostAbsPathPrefix(stage_abs, cwd_path, case_insensitive)) {
             return error.WorkspaceEscape;
         }
-        if (pathsNestOrEqual(stage_abs, content_abs, case_insensitive)) {
+        if (try pathsNestOrEqualPortable(gpa, stage_abs, content_abs, case_insensitive)) {
             return error.TargetOutputCollision;
         }
         for (protected_layouts.items) |prot| {
-            if (pathsNestOrEqual(stage_abs, prot, case_insensitive)) {
+            if (try pathsNestOrEqualPortable(gpa, stage_abs, prot, case_insensitive)) {
                 return error.TargetOutputCollision;
             }
         }
@@ -442,10 +483,10 @@ pub fn validateTargets(
             if (i == j) continue;
             const path_b = other.resolved_output_dir;
 
-            if (pathsNestOrEqual(path_a, path_b, case_insensitive)) {
+            if (try pathsNestOrEqualPortable(gpa, path_a, path_b, case_insensitive)) {
                 return error.TargetOutputCollision;
             }
-            if (pathsNestOrEqual(stage_abs, path_b, case_insensitive)) {
+            if (try pathsNestOrEqualPortable(gpa, stage_abs, path_b, case_insensitive)) {
                 return error.TargetOutputCollision;
             }
         }
@@ -503,6 +544,32 @@ test "hasAbsPathPrefix boundary" {
     try std.testing.expect(hasAbsPathPrefix("/tmp/ws/dist", "/", false));
     try std.testing.expect(hasAbsPathPrefix("/", "/", false));
     try std.testing.expect(!hasAbsPathPrefix("relative", "/", false));
+}
+
+test "host containment does not use Unicode expansion identity" {
+    try std.testing.expect(hasHostAbsPathPrefix("/tmp/WSSITE/out", "/tmp/wssite", true));
+    try std.testing.expect(hasHostAbsPathPrefix("/tmp/åsite/out", "/tmp/åsite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/ssite/out", "/tmp/ßite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/Åsite/out", "/tmp/åsite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/åsite-other/out", "/tmp/åsite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/wssite/out", "/tmp/WSSITE", false));
+    try std.testing.expect(hostAbsPathsEqual("/tmp/WSSITE", "/tmp/wssite", true));
+    try std.testing.expect(!hostAbsPathsEqual("/tmp/ssite", "/tmp/ßite", true));
+}
+
+test "portable absolute path prefixes use Unicode keys for collision rejection" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/Åsite/out", "/tmp/åsite", true));
+    try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/ssite/out", "/tmp/ßite", true));
+    try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/i\u{0307}site/out", "/tmp/İsite", true));
+    try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/İsite/out", "/tmp/i\u{0307}site", true));
+    try std.testing.expect(!try hasPortableAbsPathPrefix(gpa, "/tmp/åsite-other/out", "/tmp/åsite", true));
+    try std.testing.expect(!try hasPortableAbsPathPrefix(gpa, "/tmp/Åsite/out", "/tmp/åsite", false));
+    try std.testing.expect(try pathsNestOrEqualPortable(gpa, "/tmp/Åsite", "/tmp/åsite/out", true));
+    // Invalid UTF-8 host bytes cannot be Unicode-folded; the conservative
+    // fallback still folds ASCII case while preserving those bytes exactly.
+    try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/\xffSITE/out", "/tmp/\xffsite", true));
+    try std.testing.expect(!try hasPortableAbsPathPrefix(gpa, "/tmp/\xfeSITE/out", "/tmp/\xffsite", true));
 }
 
 test "validateExportPath rejects content aliases and workspace escapes" {

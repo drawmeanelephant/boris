@@ -6,6 +6,7 @@ const render = @import("render.zig");
 const identity = @import("identity.zig");
 const site_url = @import("site_url.zig");
 const sitemap = @import("sitemap.zig");
+const unicode_caseless = @import("unicode_caseless.zig");
 const rss_date = @import("rss_date.zig");
 const html_scan = @import("html_scan.zig");
 const Sink = @import("structured_out.zig").Sink;
@@ -76,14 +77,19 @@ fn text(value: []const u8) Error!void {
     for (value) |c| if (c < 0x20 or c == 0x7f) return error.InvalidHead;
 }
 
-fn validateFields(fields: Fields) !void {
+fn validateFields(gpa: std.mem.Allocator, fields: Fields) !void {
     if (fields.title) |v| try text(v);
     if (fields.description) |v| try text(v);
     if (fields.image) |v| {
         try text(v.alt);
         if (v.path.len > 1024) return error.InvalidHead;
-        sitemap.validateOutputPath(v.path) catch return error.InvalidHead;
-        if (std.mem.startsWith(u8, v.path, "_boris/")) return error.InvalidHead;
+        sitemap.validateOutputPath(gpa, v.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidHead,
+        };
+        const key = unicode_caseless.allocPortablePathKey(gpa, v.path) catch return error.OutOfMemory;
+        defer gpa.free(key);
+        if (unicode_caseless.pathKeyHasPrefix(key, "_boris")) return error.InvalidHead;
     }
 }
 
@@ -105,7 +111,7 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) !std.json.Parsed(Dec
         defer gpa.free(normalized);
         cfg.base_url = try parsed.arena.allocator().dupe(u8, normalized);
     }
-    try validateFields(cfg.defaults);
+    try validateFields(gpa, cfg.defaults);
     if (cfg.pages.len > 256) return error.InvalidHead;
     std.mem.sort(Override, cfg.pages, {}, struct {
         fn less(_: void, a: Override, b: Override) bool {
@@ -115,7 +121,7 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) !std.json.Parsed(Dec
     for (cfg.pages, 0..) |p, i| {
         if (!identity.validateEntityId(p.id)) return error.InvalidHead;
         if (i > 0 and std.mem.eql(u8, cfg.pages[i - 1].id, p.id)) return error.InvalidHead;
-        try validateFields(p.values);
+        try validateFields(gpa, p.values);
         if (p.modified_time) |date| _ = rss_date.parse(date) catch return error.InvalidHead;
     }
     return parsed;
@@ -377,6 +383,8 @@ test "closed head declaration rejects passthrough, duplicates, unsafe URLs and m
         "{\"defaults\":{\"description\":null}}",
         "{\"defaults\":{\"type\":\"product\"}}",
         "{\"defaults\":{\"image\":{\"source\":\"theme\",\"path\":\"../x.png\",\"alt\":\"x\"}}}",
+        "{\"defaults\":{\"image\":{\"source\":\"static\",\"path\":\"_BORIS/proof/x.png\",\"alt\":\"x\"}}}",
+        "{\"defaults\":{\"image\":{\"source\":\"static\",\"path\":\".BORIS-CACHE/x.png\",\"alt\":\"x\"}}}",
         "{\"pages\":[{\"id\":\"a\",\"modified_time\":\"2026-02-30T00:00:00Z\"}]}",
         "{\"pages\":[{\"id\":\"a\"},{\"id\":\"a\"}]}",
         // Wrong JSON types fail rather than coerce (#1042): numeric and

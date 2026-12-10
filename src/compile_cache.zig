@@ -348,7 +348,7 @@ pub fn readPriorSitemapOwnershipCounted(
     if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.SitemapOwnershipCorrupt;
     const value = std.mem.trimEnd(u8, bytes, "\r\n");
     if (value.len == 0) return .{ .marker_present = true };
-    sitemap.validateOutputPath(value) catch return error.SitemapOwnershipCorrupt;
+    sitemap.validateHistoricalOutputPath(value) catch return error.SitemapOwnershipCorrupt;
     return .{
         .marker_present = true,
         .path = try gpa.dupe(u8, value),
@@ -726,4 +726,35 @@ test "expandDirtySet ring cascade stays allocation-light and does not re-walk ex
         // stack growth, by_entity_id) — never O(N) or O(N^2) per-page copies.
         try std.testing.expect(ring_counter.alloc_calls <= 16);
     }
+}
+
+test "prior sitemap ownership reads pre-hardening migration paths" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, ".boris-cache");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = sitemap_ownership_path,
+        .data = ".BORIS-CACHE/sitemap.xml\n",
+    });
+    var prior = try readPriorSitemapOwnership(io, gpa, tmp.dir);
+    defer prior.deinit(gpa);
+    try std.testing.expect(prior.marker_present);
+    try std.testing.expectEqualStrings(".BORIS-CACHE/sitemap.xml", prior.path.?);
+
+    // The historical reader still rejects paths that were invalid or reserved
+    // under the pre-hardening byte-exact rules.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = sitemap_ownership_path,
+        .data = ".boris-cache/sitemap.xml\n",
+    });
+    try std.testing.expectError(error.SitemapOwnershipCorrupt, readPriorSitemapOwnership(io, gpa, tmp.dir));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = sitemap_ownership_path,
+        .data = "../sitemap.xml\n",
+    });
+    try std.testing.expectError(error.SitemapOwnershipCorrupt, readPriorSitemapOwnership(io, gpa, tmp.dir));
 }

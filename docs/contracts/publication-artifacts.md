@@ -41,9 +41,11 @@ their projection contracts remain independent.
 
 The inventory file does not inventory itself, nor any later proof-pack
 envelope, check, claim, limitation, or touch-map file. A later envelope may
-inventory evidence files as a separately versioned artifact.
-The target-local checks path, `_boris/proof/checks.json`, is reserved for the
-separate publication-checks report and is rejected as a producer-owned path.
+inventory evidence files as a separately versioned artifact. Every
+compiler-reserved evidence, presentation, temporary, and recovery path under
+`_boris/proof/` is rejected as a producer-owned path, including the inventory
+and checks reports, claims and touch-map reports, the proof-pack JSON/HTML
+pair, and their temporary and recovery siblings.
 
 ## Format
 
@@ -92,8 +94,16 @@ Every first-slice record has these fields, in this order (the `dimensions`, `sem
 
 Records sort by target-relative `path` using bytewise ordering, then by `kind`
 when a future producer vocabulary permits multiple records at one path.
-Duplicate paths are rejected. Object key order, array order, path separators,
-and lowercase digest encoding are deterministic.
+Duplicate paths are rejected under the portable filesystem key defined in
+[identity-and-paths](identity-and-paths.md); segment-wise file-vs-directory
+overlap is rejected as an invalid inventory path. Object key order, array
+order, path separators, and lowercase digest encoding are deterministic.
+
+Strict parsing applies to current inventory evidence. A narrower migration
+compatibility parser may read a prior committed inventory under the byte-exact
+path rules accepted before portable-key hardening solely to recover prior
+static-file/RSS cleanup ownership; it never validates current evidence and
+never permits newly produced colliding outputs.
 
 ## Authoritative collection
 

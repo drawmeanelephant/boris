@@ -150,8 +150,8 @@ Before discovery, Slice 1 validates discriminator/version, types and bounds,
 site requirements, unique target names, at most one public target, public
 artifact placement, theme/layout exclusivity, selector rules, lexical path
 containment, target/edition/input/layout/theme overlaps, machine-root
-separation, target-local public-artifact collisions, and known compiler-owned
-roots (`.boris-cache`, `_boris/search`).
+separation, target-local public-artifact collisions under portable filesystem
+keys, and known compiler-owned roots (`.boris-cache`, `_boris/search`).
 
 The parser does not perform dynamic ownership validation. Executed HTML targets
 use the existing compiler checks over discovered content, layouts, assets,

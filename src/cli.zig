@@ -494,7 +494,7 @@ fn parseOptionsAccumulate(gpa: std.mem.Allocator, args: []const []const u8, st: 
         if (try parseAnalysisFlags(st, a, args, &i)) continue;
         if (try parseTargetSpecs(gpa, st, a, args, &i)) continue;
         if (try parseSessionFlags(st, a, args, &i)) continue;
-        if (try parsePathFlags(st, a, args, &i)) continue;
+        if (try parsePathFlags(gpa, st, a, args, &i)) continue;
         if (try parseHtmlFlags(st, a, args, &i)) continue;
 
         if (std.mem.startsWith(u8, a, "-")) return error.UnknownFlag;
@@ -1727,6 +1727,7 @@ fn parseSessionFlags(
 
 /// Source tree, projection directories, and publication identity flags.
 fn parsePathFlags(
+    gpa: std.mem.Allocator,
     st: *ParseState,
     a: []const u8,
     args: []const []const u8,
@@ -1788,7 +1789,10 @@ fn parsePathFlags(
     if (std.mem.eql(u8, a, "--sitemap-path") or std.mem.startsWith(u8, a, "--sitemap-path=")) {
         try markSaw(&st.saw_sitemap_path);
         st.sitemap_path = try takeValue(args, i, a, "--sitemap-path");
-        sitemap.validateOutputPath(st.sitemap_path) catch return error.InvalidValue;
+        sitemap.validateOutputPath(gpa, st.sitemap_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidValue,
+        };
         return true;
     }
 

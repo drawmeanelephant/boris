@@ -125,8 +125,11 @@ Copy rules:
 - Deterministic: sorted inventory order; exact bytes; no host paths or mtimes in
   content.
 - Theme `assets/` remains separate under the target root `assets/` prefix.
-- Preflight **collision** when a content-local published path equals a page
-  HTML output path or a theme asset path (`EASSET` / `AssetCollision`).
+- Preflight **collision** when a content-local published path overlaps a page
+  HTML output path or a theme asset path under the portable filesystem key
+  defined in [identity-and-paths](identity-and-paths.md), including folded
+  equality and segment-wise file-vs-directory overlap (`EASSET` /
+  `AssetCollision`).
 - SVG with `<script>`, `<foreignObject>`, `iframe`, `object`, `embed`, `on*`
   handlers, `javascript:` URLs, or document/entity declarations is rejected.
   The error names the asset path and first rejected construct. This is a
