@@ -3,8 +3,8 @@
 All notable changes to Boris are documented here.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/).
-Versioning: the current product release is **v2026.12.0** (2026-12-04) with
-base IR `schemaVersion` **`0.2.0`** and compiler id **`boris/2026.12.0`**.
+Versioning: the current product release is **v2026.12.1** (2026-12-10) with
+base IR `schemaVersion` **`0.2.0`** and compiler id **`boris/2026.12.1`**.
 From v2026.11.0, product releases use calendar versions `YYYY.M.PATCH`
 (release year, unpadded month, per-month counter from `0`); releases through
 v0.9.0 used `0.MINOR.PATCH`. The product version identifies provenance and
@@ -33,8 +33,192 @@ How to use going forward:
 
 New fragments land under
 [`docs/changelog.d/`](docs/changelog.d/README.md); the release owner assembles
-them into a dated section at the next release cut. The `[2026.12.0]` section
-was assembled from those fragments on 2026-12-04.
+them into a dated section at the next release cut. The `[2026.12.1]` section
+was assembled from those fragments on 2026-12-10.
+
+## [2026.12.1] — 2026-12-10
+
+v2026.12.1 packages the post-v2026.12.0 correctness and performance
+maintenance line. Base IR stays `0.2.0` (conditional semantic-relation and
+recipe artifacts keep their IR `0.3.0` / `0.4.0` schemas), while the canonical
+source-model projection remains independently schema `1.0.0`. The release
+hardens output identity validation against Unicode portable filesystem
+collisions, adds section-scoped navigation, reduces repeated source/output
+reads and incremental evidence work, restores a bounded benchmark regression
+gate, and documents the current post-quantum TLS boundary. Public artifact
+and report schema versions stay unchanged; `boris-timings` additions remain
+additive under schemaVersion `"1"`. Cache-format invalidations are called out
+below.
+
+### Upgrade notes
+
+- **Portable filesystem collision validation is stricter.** Sites that
+  previously built only because case-sensitive Linux allowed case- or
+  Unicode-colliding entity ids/output paths now fail validation before output
+  or staging. Rename one colliding id or output; Boris does not rewrite source
+  declarations or choose replacement paths automatically.
+- **Incremental cache formats intentionally advance.** The released HTML cache
+  format moves from `boris-cache-v4-table-viewport` to
+  `boris-cache-v6-content-digest`, and heading-harvest cache state moves from
+  `boris-heading-harvest-v1` to `boris-heading-harvest-v2`. Older cache state is
+  ignored and cleanly rebuilt once; output contracts do not depend on cache
+  reuse.
+
+### Added
+
+- Split the opt-in [Boris benchmark harness](/tools/benchmark/README.md) incremental measurements into distinct `incremental-leaf` (true unreferenced leaf), `incremental-cascade` (worst-case wiki-link ring cascade), and `incremental-include` (shared-include invalidation) scenarios with a separate `--profile full-nav` layout dimension, and extended `--timings` (`boris-timings` `schemaVersion` `"1"`, additive) with the `dependency_expand` phase and `dirty_pages`, `cached_page_skips`, `output_reads`, `output_hashes`, and `committed_files` counters; see [CLI contract § Timing report](/docs/contracts/cli.md#timing-report---timings).
+
+- Added explicit Windows support to the opt-in benchmark harness and fixed Windows no-follow artifact reads so HTML publication exits after evidence generation. Links:
+  [benchmark harness documentation](/tools/benchmark/README.md).
+
+- Restored a bounded Linux-only ReleaseFast CI performance regression gate (`benchmark-gate` via [`scripts/gate-benchmark.sh`](/scripts/gate-benchmark.sh)) and checked-in schema v2 baseline ([`tools/benchmark/baselines/ci-gate-v2.json`](/tools/benchmark/baselines/ci-gate-v2.json)) with explicit provenance, Zig minor-series policy, units, tolerances, host assumptions, full failure artifact retention, and a tighten-by-default `boris-benchmark update-baseline` procedure (`--allow-loosen` / `--keep-slower` opt-in); gates deterministic counters, emitted HTML bytes, all `--timings` phases, per-iteration paired phase ratios, and explicit `unpaired_summary` 10× corpus scaling across `cold`, `incremental-leaf`, `incremental-cascade`, and `incremental-include` without flaky host-specific absolute wall-time limits — see [`tools/benchmark/README.md`](/tools/benchmark/README.md).
+
+- Added a bounded scheduled CI recovery scanner for hosted macOS runner-acquisition failures: after a 30-minute quiet period it can request at most one first-attempt partial failed-jobs rerun per scan, only when every non-aggregate lane is green/skipped except exact zero-step `macos-latest` acquisition casualties, with offline fixture tests executing before any write-capable scan. Links: [CI macOS acquisition recovery](/docs/CI-MACOS-RECOVERY.md).
+
+- Layouts may now write `{{nav scope=section}}` — composable with `depth=N` in
+  either argument order (`{{nav scope=section depth=2}}` or
+  `{{nav depth=2 scope=section}}`) — to render only the current page's owning
+  root Trunk and its non-draft subtree, bounding per-page navigation bytes on
+  multi-section sites while preserving plain `{{nav}}` and `{{nav depth=N}}`
+  byte-for-byte. Malformed, unknown, or duplicate nav arguments fail layout
+  load with `ELAYOUTNAVDEPTH`. HTML compilation also skips materializing unused
+  `NavEntry.siblings` arrays (retained for IR `graph.json`), and
+  `boris-testdata` adds the `section-nav-v1` (`"nav": "section"`) profile while
+  keeping `tools/benchmark` `{{parent}}`-only. See
+  [the HTML output contract](/docs/contracts/html-output.md),
+  [the templating contract](/docs/contracts/templating-and-themes.md),
+  [the diagnostics contract](/docs/contracts/diagnostics.md),
+  [the testdata generator](/tools/testdata-generator/README.md), and
+  [the benchmark harness](/tools/benchmark/README.md).
+
+### Changed
+
+- Incremental dirty-set expansion now snapshots the fingerprint seed set before
+  mutating dirty flags and walks reverse dependencies once through a direct
+  boolean-marking traversal (`cache.markAffectedNodesIndexed`) with a shared
+  visited set instead of re-walking expansion-marked pages and copying, sorting,
+  and freeing affected entity-id lists per dirty page. Reverse traversal checks
+  both entity-id and source-path keys for each reached page node while
+  preserving parent, reference, HTML-link, include, multi-target, cache
+  migration, and `--timings` `dependency_expand` semantics
+  ([HTML output contract](/docs/contracts/html-output.md),
+  [CLI timings contract](/docs/contracts/cli.md#timing-report---timings)).
+
+- Incremental HTML fingerprinting now hashes each distinct selected layout's
+  bytes and per-layout theme material once per build and mixes fixed-size,
+  domain-separated SHA-256 digests into per-page fingerprints instead of
+  rehashing full layout and theme payloads per page. The cache manifest format
+  bumps from `boris-cache-v4-table-viewport` to
+  `boris-cache-v5-constant-digests`, causing one intentional cold rebuild on
+  existing caches ([HTML output contract](/docs/contracts/html-output.md),
+  [templating and themes contract](/docs/contracts/templating-and-themes.md),
+  [multi-target isolation contract](/docs/contracts/multi-target-isolated-output.md)).
+
+- Heading-harvest cache keys now reuse a shared per-page content digest
+  (entity id, source bytes, sorted transitive includes, wiki reference target
+  material, and input-adapter identity) computed once during fingerprinting
+  and folded into the outer page fingerprint, avoiding redundant source/include
+  hashing, disk re-reads, and fragment-target rescans without over-invalidating
+  on layout, theme, or site-nav changes; explicit cache migrations bump
+  `boris-heading-harvest-v1` → `boris-heading-harvest-v2` and
+  `boris-cache-v5-constant-digests` → `boris-cache-v6-content-digest`
+  ([heading ids contract](/docs/contracts/heading-ids.md),
+  [HTML output contract](/docs/contracts/html-output.md)).
+
+- Incremental HTML builds now reuse digest-keyed, checksummed per-page rendered-search reductions and Doctor publication-check analysis for unchanged exact output bytes, while still reopening, counting, and hashing every committed payload on every evidence derivation; malformed cache bytes fall back to full extraction/scanning and artifacts/reports remain byte-identical. Links: [rendered search](/docs/contracts/rendered-search.md), [publication checks](/docs/contracts/publication-checks.md).
+
+- Eliminated repeated page source reads across HTML, multi-target, validation, embedded-sink, IR, RAG, context, `llms.txt`, and platform projections, replaced the discarded dependency-phase documentation-link rewrite with a scan-only reference pass, and made `page_reads` count every page-source read path honestly (dropping normal builds and projections to one read per discovered page). See [the CLI timings contract](/docs/contracts/cli.md#timing-report---timings) and [the documentation-links contract](/docs/contracts/documentation-links.md).
+
+- Indexed Touch Atlas artifact, check, and edge-kind relations once per Proof Pack model instead of rescanning the edge list per artifact across JSON and HTML rendering, keeping output bytes and schema unchanged. Links:
+  [publication proof pack contract](/docs/contracts/publication-proof-pack.md).
+
+- Reduced small-file staging and commit overhead in HTML target publication by writing dirty pages directly into the private `{dist}.boris-stage` tree without a redundant intra-stage temp+rename, committing fresh non-existent targets with a single atomic non-replacing directory rename (`renamePreserve`, falling back to per-file publish whenever a target already exists or non-replacing directory rename is unavailable), caching no-follow parent-directory validation handles during per-file commits, skipping staging for cascade-dirtied pages whose assembled bytes match their verified live output (excluding them from `pages_written` and attributing them via `pages_reused` / `unchanged_page_reuses`), and exposing `stage_commit` plus exact `staged_page_writes`, `unchanged_page_reuses`, and `stage_renames` counters in `--timings` (`boris-timings` `schemaVersion` `"1"`, additive) and `tools/benchmark`. See [the HTML output contract](/docs/contracts/html-output.md#publication), [the watch mode contract](/docs/contracts/watch-mode.md#8---watch-json-ndjson-event-stream), and [the CLI timings contract](/docs/contracts/cli.md#timing-report---timings).
+
+- Unified repeated pre-commit HTML output-tree read and hash passes into a single sequential freshness-and-overlay path (with a 32 MiB retention cap for verified cached HTML bytes), eliminated duplicate committed `artifacts.json` reads in prior-ownership cleanup and `publication_checks`, and switched evidence-reuse hashing to streaming SHA-256 while preserving mandatory post-commit evidence verification, byte-identical outputs/reports, and `--jobs` determinism. See [the HTML output contract](/docs/contracts/html-output.md) and [the publication checks contract](/docs/contracts/publication-checks.md).
+
+- Dependency resolution now indexes wiki-link target entity ids once per pass
+  instead of linearly scanning all pages per hit, removing O(links × pages)
+  lookup scaling while preserving output bytes, first-wins membership,
+  did-you-mean hints, and diagnostic ordering. Links:
+  [includes and wiki-links contract](/docs/contracts/includes-and-wiki-links.md),
+  [diagnostics contract](/docs/contracts/diagnostics.md).
+
+### Fixed
+
+- Aggregate `ci` failures now evaluate every required lane before exiting and
+  explain how to distinguish hosted macOS runner-acquisition casualties from
+  product failures: inspect `abandoned` or `cancelled` child jobs for zero
+  steps, no assigned runner, and the exact hosted-runner acquisition annotation
+  before retrying. The aggregate remains fail-closed when any required lane is
+  missing, skipped unexpectedly, cancelled, abandoned, or failed. Links:
+  [CI workflow](/.github/workflows/ci.yml).
+
+- Removed synthetic zero-duration `checks`, `claims`, `touches`, and `proof_pack` entries from `--timings` when incremental publication-evidence reuse skips derivation, and added the additive `evidence_state` phase (between `stage_commit` and `checks` in `boris-timings` `schemaVersion` `"1"`) to attribute reuse-state validation and post-derivation state recording. See [the CLI timings contract](/docs/contracts/cli.md#timing-report---timings) and [the publication checks contract](/docs/contracts/publication-checks.md#incremental-evidence-reuse).
+
+- Site-freeze page synchronization now locates frozen graph nodes with binary
+  search over the id-sorted node slice instead of a linear scan per page,
+  eliminating the O(n²) freeze-sync lookup while preserving byte-identical
+  outputs ([IR schema contract](/docs/contracts/ir-schema.md)).
+
+- Graph validation now detects case-only entity id collisions with an
+  ASCII-fold hash index instead of scanning all prior ids per node, making
+  duplicate-id detection expected-linear on large corpora while preserving
+  first-wins ordering and byte-identical diagnostics and outputs
+  ([IR schema contract](/docs/contracts/ir-schema.md),
+  [diagnostics contract](/docs/contracts/diagnostics.md)).
+
+- Incremental page freshness now indexes prior cache-manifest entries once per
+  build by `(fingerprint, entity_id, output_path)` with manifest-order chains,
+  replacing the per-page linear manifest scan with expected O(1) lookup while
+  preserving duplicate-entry first-match-wins semantics and content-addressed
+  output digest verification
+  ([HTML output contract](/docs/contracts/html-output.md)).
+
+- Output collision validation now uses the Unicode portable filesystem
+  case-fold key across static passthrough files, page/theme/content assets,
+  sitemap, feed, and head image paths, reserved artifact-inventory paths, and
+  target root overlap checks on case-insensitive hosts. Arbitrary-length output
+  paths are compared with allocator-aware keys, including ASCII/Unicode case variants,
+  full case-fold expansions, canonical equivalents, and segment-wise
+  file-vs-directory overlap; byte-prefix siblings that do not align to a path
+  boundary remain valid. **Migration note:** sites previously building on
+  case-sensitive Linux with output paths that collapse under portable filesystem
+  folding now fail validation loudly rather than risking silent overwrites on
+  APFS, NTFS, or casefolded ext4; rename one colliding output; Boris does not rewrite
+  source declarations or choose replacement paths automatically. Workspace containment remains a conservative host-path identity
+  check rather than Unicode expansion identity, while portable keys are used to
+  reject target/content/layout/stage overlap. Historical sitemap ownership
+  markers and artifact inventories written under the prior byte-exact rules
+  remain readable for cleanup migration; newly declared outputs and inventories
+  use the strict portable rules. Links: [identity and paths contract](/docs/contracts/identity-and-paths.md),
+  [HTML output contract](/docs/contracts/html-output.md), and
+  [multi-target output contract](/docs/contracts/multi-target-isolated-output.md).
+
+- Made `--timings` phase-scope regression tests robust under CI scheduler contention while strengthening deterministic overlap detection across IR, single-target HTML, multi-target HTML, validate, watch, and incremental (`dependency_expand`) builds, and fixed an active-timer overlap between `render` and `link_audit` on the HTML `validate` path. `timings.Recorder` now tracks cross-phase overlaps and supports a deterministic monotonic-clock test seam without sleeps, retries, or wall-clock tolerances; see [CLI contract § Timing report](/docs/contracts/cli.md#timing-report---timings).
+
+- Graph entity-id collision validation now checks Unicode portable filesystem
+  case folding (Unicode 17.0.0 full case folding `C`+`F`, NTFS dotless `ı`→`i`,
+  canonical NFD decomposition including algorithmic Hangul, and canonical
+  combining-mark ordering) instead of ASCII-only case folding, emitting
+  `EINVALIDPATH` across `validate`, HTML, IR, and `--rag --complete` before any
+  output or staging files are written. **Migration note:** sites previously
+  building on case-sensitive Linux with ids that collapse under portable
+  filesystem folding (such as `å`/`Å`, NFC vs NFD `café`, or `ß`/`ss`) now fail
+  validation loudly rather than risking silent overwrites on APFS, NTFS, or
+  casefolded ext4; rename one colliding id (no automatic migration). Links:
+  [identity and paths contract](/docs/contracts/identity-and-paths.md),
+  [diagnostics contract](/docs/contracts/diagnostics.md),
+  [Unicode collision fixture](/docs/contracts/fixtures/unicode-id-collision/README.md).
+
+### Security
+
+- Documented Boris's post-quantum TLS behavior and the protocol-mandated ES256
+  and BIP-340 migration boundaries for AT Protocol OAuth and Nostr, with a
+  regression test that the TLS ClientHello offers hybrid key agreement first.
+  Links:
+  [security policy](/SECURITY.md),
+  [AT Protocol OAuth contract](/docs/contracts/atproto-oauth.md), and
+  [Nostr publication contract](/docs/contracts/nostr-publication.md).
 
 ## [2026.12.0] — 2026-12-04
 

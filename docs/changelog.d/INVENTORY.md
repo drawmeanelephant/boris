@@ -1,5 +1,12 @@
 # Queued-fragment inventory
 
+**Note (2026-12-10):** the 23 fragments queued since the v2026.12.0 cut
+(`allocation-light-dirty-expansion` through `wikilink-target-index` in the
+deterministic lexical list) were assembled into the `[2026.12.1]` section of
+[`CHANGELOG.md`](../../CHANGELOG.md) at the v2026.12.1 release cut. Categories
+follow the documented order (Added 5, Changed 9, Fixed 8, Security 1
+bullets) and the fragments are removed from this queue.
+
 **Note (2026-12-04):** the 5 fragments queued since the v2026.11.0 cut
 (`benchmark-harness`, `canonical-source-model`, `init-profile-build-guidance`,
 `oliver-cooklang-braced-names`, and

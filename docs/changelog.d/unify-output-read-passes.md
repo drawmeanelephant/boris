@@ -1,3 +1,0 @@
-### Changed
-
-- Unified repeated pre-commit HTML output-tree read and hash passes into a single sequential freshness-and-overlay path (with a 32 MiB retention cap for verified cached HTML bytes), eliminated duplicate committed `artifacts.json` reads in prior-ownership cleanup and `publication_checks`, and switched evidence-reuse hashing to streaming SHA-256 while preserving mandatory post-commit evidence verification, byte-identical outputs/reports, and `--jobs` determinism. See [the HTML output contract](/docs/contracts/html-output.md) and [the publication checks contract](/docs/contracts/publication-checks.md).

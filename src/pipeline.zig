@@ -27,16 +27,16 @@ const timings = @import("timings.zig");
 const source_model = @import("source_model.zig");
 
 pub const schema_version = "0.2.0";
-pub const compiler_id = "boris/2026.12.0";
+pub const compiler_id = "boris/2026.12.1";
 pub const semantic_schema_version = "0.3.0";
-pub const semantic_compiler_id = "boris/2026.12.0+semantic-relations";
+pub const semantic_compiler_id = "boris/2026.12.1+semantic-relations";
 /// IR 0.4 adds the `recipe` node facet. Like semantic relations before it, the
 /// bump is conditional: a corpus with no recipes still publishes 0.2.0 or
 /// 0.3.0, so adding Cooklang support does not reshape existing artifacts.
 pub const recipe_schema_version = "0.4.0";
-pub const recipe_compiler_id = "boris/2026.12.0+cooklang";
+pub const recipe_compiler_id = "boris/2026.12.1+cooklang";
 /// Product version string (package / catalog_meta.boris_version).
-pub const boris_version = "2026.12.0";
+pub const boris_version = "2026.12.1";
 
 pub const Options = struct {
     content_root: []const u8 = "content",
@@ -2657,7 +2657,7 @@ test "source model render exposes canonical identity, edges, and provenance" {
 
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"format\": \"boris-source-model\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"schemaVersion\": \"1.0.0\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"compiler\": \"boris/2026.12.0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"compiler\": \"boris/2026.12.1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"vcsRevision\": \"test-rev\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"id\": \"guides/cache-v1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"inputFamily\": \"md\"") != null);
