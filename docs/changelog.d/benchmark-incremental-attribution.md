@@ -1,3 +1,0 @@
-### Added
-
-- Split the opt-in [Boris benchmark harness](/tools/benchmark/README.md) incremental measurements into distinct `incremental-leaf` (true unreferenced leaf), `incremental-cascade` (worst-case wiki-link ring cascade), and `incremental-include` (shared-include invalidation) scenarios with a separate `--profile full-nav` layout dimension, and extended `--timings` (`boris-timings` `schemaVersion` `"1"`, additive) with the `dependency_expand` phase and `dirty_pages`, `cached_page_skips`, `output_reads`, `output_hashes`, and `committed_files` counters; see [CLI contract § Timing report](/docs/contracts/cli.md#timing-report---timings).

@@ -51,8 +51,8 @@ inputFormat, ok, graphFrozen, pageCount, errorCount, pages, edges, diagnostics
   independently of publication IR (`manifest.json` / `graph.json`). A breaking
   source-model change requires a deliberate schema-version change; consumers
   must not infer compatibility from the publication IR version.
-- `borisVersion` is the product version (`2026.12.0` on this line) and
-  `compiler` is the base compiler id (`boris/2026.12.0` on this line).
+- `borisVersion` is the product version (`2026.12.1` on this line) and
+  `compiler` is the base compiler id (`boris/2026.12.1` on this line).
 - `vcsRevision` is the opaque baked build revision token, or `""` when the
   binary was built without one. It is provenance only and is never part of the
   compiler id.
