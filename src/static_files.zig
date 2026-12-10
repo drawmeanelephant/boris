@@ -281,7 +281,7 @@ pub fn readPriorCleanupPathsCounted(
 
     var reader_buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(io, &reader_buffer);
-    var inventory = artifact_inventory.parseStream(gpa, &reader.interface, target_name) catch |err| switch (err) {
+    var inventory = artifact_inventory.parseStreamForMigration(gpa, &reader.interface, target_name) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
@@ -299,6 +299,7 @@ pub fn readPriorCleanupPathsCounted(
     }
 
     for (inventory.records) |record| {
+        if (pathMayAliasReservedOnCaseInsensitiveHost(gpa, record.path)) continue;
         switch (record.kind) {
             .static_file => {
                 const copy = try gpa.dupe(u8, record.path);
@@ -355,15 +356,66 @@ pub fn freePriorStaticPaths(gpa: std.mem.Allocator, paths: [][]const u8) void {
     if (paths.len > 0) gpa.free(paths);
 }
 
+fn pathsMayAlias(gpa: std.mem.Allocator, left: []const u8, right: []const u8, case_insensitive_host: bool) bool {
+    if (std.mem.eql(u8, left, right)) return true;
+    if (!case_insensitive_host) return false;
+    if (unicode_caseless.isAscii(left) and unicode_caseless.isAscii(right)) return std.ascii.eqlIgnoreCase(left, right);
+    // Portable equality is intentionally conservative here: full-fold pairs
+    // that are distinct on a particular host only retain a legacy stale file,
+    // while treating them as non-aliases could delete the current output they
+    // name on a case-insensitive or normalizing host.
+    return unicode_caseless.portablePathsEqual(gpa, left, right) catch true;
+}
+
+fn hostIsCaseInsensitive() bool {
+    return builtin.os.tag == .windows or builtin.os.tag == .macos;
+}
+
+fn byteCleanupPathHasPrefix(path: []const u8, prefix: []const u8) bool {
+    return std.mem.eql(u8, path, prefix) or
+        (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
+}
+
+fn byteCleanupPathsOverlap(left: []const u8, right: []const u8) bool {
+    return byteCleanupPathHasPrefix(left, right) or byteCleanupPathHasPrefix(right, left);
+}
+
+fn cleanupPathsConflict(gpa: std.mem.Allocator, prior: []const u8, current: []const u8, case_insensitive_host: bool) bool {
+    if (pathsMayAlias(gpa, prior, current, case_insensitive_host)) return true;
+    if (byteCleanupPathsOverlap(prior, current)) return true;
+    if (!case_insensitive_host) return false;
+    // On a case-insensitive or normalizing host, a folded parent/spelling can
+    // make the legacy path resolve into the current output tree even when the
+    // bytes do not overlap. Treat that as blocked rather than deleting live
+    // output or failing cleanup on a directory.
+    return unicode_caseless.portablePathsOverlap(gpa, prior, current) catch true;
+}
+
+/// True when a legacy cleanup path names, aliases, or cannot physically
+/// coexist with a current output path. Those paths must be left alone: either
+/// they are the current output on this host, or no separate stale file can
+/// exist beneath/above the current file in a way `deleteFile` can remove.
+pub fn hostCleanupPathsConflict(gpa: std.mem.Allocator, prior: []const u8, current: []const u8) bool {
+    return cleanupPathsConflict(gpa, prior, current, hostIsCaseInsensitive());
+}
+
+fn pathMayAliasReservedOnCaseInsensitiveHost(gpa: std.mem.Allocator, path: []const u8) bool {
+    if (!hostIsCaseInsensitive()) return false;
+    for (artifact_inventory.reserved_paths) |reserved| {
+        if (unicode_caseless.portablePathsOverlap(gpa, path, reserved) catch true) return true;
+    }
+    return false;
+}
+
 /// Delete committed passthrough files that are no longer in the current
 /// inventory. Never touches unrecorded deployment-owned files. Missing files
 /// are already gone; other deletion errors are swallowed so a successful
 /// commit is not rolled back by a cleanup hiccup (mirrors theme-asset scrub).
-pub fn scrubStaleStaticFiles(io: Io, dist_dir: Io.Dir, prior_paths: [][]const u8, current: []const Entry) void {
+pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_paths: []const []const u8) void {
     for (prior_paths) |path| {
         var live = false;
-        for (current) |entry| {
-            if (std.mem.eql(u8, entry.rel_path, path)) {
+        for (current_paths) |current| {
+            if (hostCleanupPathsConflict(gpa, path, current)) {
                 live = true;
                 break;
             }
@@ -583,4 +635,61 @@ test "readPriorCleanupPathsCounted reads committed inventory once for both stati
     try testing.expectEqual(@as(u64, 1), corrupt_reads);
     try testing.expectEqual(@as(usize, 0), corrupt.static_paths.len);
     try testing.expectEqual(@as(usize, 0), corrupt.feed_paths.len);
+}
+
+test "prior cleanup parsing preserves pre-hardening folded ownership" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+    const inventory_json = try std.fmt.allocPrint(gpa, "{{\n  \"format\": \"{s}\",\n  \"schema_version\": 1,\n  \"target\": \"public\",\n  \"artifacts\": [\n    {{\n      \"path\": \"A.txt\",\n      \"kind\": \"static-file\",\n      \"producer\": \"static-files\",\n      \"required\": true,\n      \"status\": \"committed\",\n      \"bytes\": 1,\n      \"sha256\": \"{s}\",\n      \"format_version\": null\n    }},\n    {{\n      \"path\": \"a.txt\",\n      \"kind\": \"static-file\",\n      \"producer\": \"static-files\",\n      \"required\": true,\n      \"status\": \"committed\",\n      \"bytes\": 1,\n      \"sha256\": \"{s}\",\n      \"format_version\": null\n    }}\n  ]\n}}\n", .{ artifact_inventory.artifact_format, zeros, zeros });
+    defer gpa.free(inventory_json);
+
+    var strict_input = Io.Reader.fixed(inventory_json);
+    try testing.expectError(error.DuplicateInventoryPath, artifact_inventory.parseStream(gpa, &strict_input, "public"));
+
+    try tmp.dir.createDirPath(io, "_boris/proof");
+    try tmp.dir.writeFile(io, .{ .sub_path = artifact_inventory.output_path, .data = inventory_json });
+    var reads: u64 = 0;
+    var prior = try readPriorCleanupPathsCounted(io, gpa, tmp.dir, "public", &reads);
+    defer prior.deinit(gpa);
+    try testing.expectEqual(@as(u64, 1), reads);
+    try testing.expectEqual(@as(usize, 2), prior.static_paths.len);
+    try testing.expectEqualStrings("A.txt", prior.static_paths[0]);
+    try testing.expectEqualStrings("a.txt", prior.static_paths[1]);
+}
+
+test "legacy cleanup conflict rules depend on host path identity" {
+    const gpa = testing.allocator;
+    try testing.expect(!cleanupPathsConflict(gpa, "A.txt", "a.txt", false));
+    try testing.expect(cleanupPathsConflict(gpa, "A.txt", "a.txt", true));
+    try testing.expect(cleanupPathsConflict(gpa, "foo", "foo/bar", false));
+    try testing.expect(cleanupPathsConflict(gpa, "foo", "foo/bar", true));
+    try testing.expect(!cleanupPathsConflict(gpa, "foo-x", "foo/bar", true));
+    try testing.expect(!cleanupPathsConflict(gpa, "Å", "å/x", false));
+    try testing.expect(cleanupPathsConflict(gpa, "Å", "å/x", true));
+}
+
+test "scrub preserves live aliases while cleaning distinct legacy files" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "current" });
+    if (!hostIsCaseInsensitive()) {
+        try tmp.dir.writeFile(io, .{ .sub_path = "A.txt", .data = "stale" });
+    }
+    var prior = [_][]const u8{ "A.txt", "a.txt" };
+    const current = [_][]const u8{"a.txt"};
+    scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current);
+
+    const live = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .unlimited);
+    defer gpa.free(live);
+    try testing.expectEqualStrings("current", live);
+    if (!hostIsCaseInsensitive()) {
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "A.txt", .{}));
+    }
 }

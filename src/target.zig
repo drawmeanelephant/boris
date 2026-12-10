@@ -114,6 +114,26 @@ pub fn pathsNestOrEqual(a: []const u8, b: []const u8, case_insensitive: bool) bo
     return hasAbsPathPrefix(a, b, case_insensitive) or hasAbsPathPrefix(b, a, case_insensitive);
 }
 
+/// Conservative host-path containment. Portable Unicode full folding is correct
+/// for rejecting output collisions, but must not prove containment: expansion
+/// pairs such as `ß`/`ss` can name distinct host directories. ASCII case
+/// folding remains part of host identity on case-insensitive filesystems;
+/// non-ASCII spellings must match exactly here even when the host might fold
+/// them, so containment can fail safe but never escape the workspace.
+fn hasHostAbsPathPrefix(path: []const u8, prefix: []const u8, case_insensitive: bool) bool {
+    if (!case_insensitive) return hasAbsPathPrefix(path, prefix, false);
+    if (unicode_caseless.isAscii(path) and unicode_caseless.isAscii(prefix)) {
+        return hasAbsPathPrefix(path, prefix, true);
+    }
+    return hasAbsPathPrefix(path, prefix, false);
+}
+
+fn hostAbsPathsEqual(a: []const u8, b: []const u8, case_insensitive: bool) bool {
+    if (!case_insensitive) return std.mem.eql(u8, a, b);
+    if (unicode_caseless.isAscii(a) and unicode_caseless.isAscii(b)) return std.ascii.eqlIgnoreCase(a, b);
+    return std.mem.eql(u8, a, b);
+}
+
 fn hasPortableAbsPathPrefix(gpa: Allocator, path: []const u8, prefix: []const u8, case_insensitive: bool) Allocator.Error!bool {
     if (!case_insensitive) return hasAbsPathPrefix(path, prefix, false);
     if (prefix.len == 0) return false;
@@ -127,16 +147,6 @@ fn hasPortableAbsPathPrefix(gpa: Allocator, path: []const u8, prefix: []const u8
     defer gpa.free(prefix_key);
     if (prefix_key.len == 1 and prefix_key[0] == '/') return path_key.len > 0 and path_key[0] == '/';
     return unicode_caseless.pathKeyHasPrefix(path_key, prefix_key);
-}
-
-fn portableAbsPathsEqual(gpa: Allocator, a: []const u8, b: []const u8, case_insensitive: bool) Allocator.Error!bool {
-    if (!case_insensitive) return std.mem.eql(u8, a, b);
-    if (unicode_caseless.isAscii(a) and unicode_caseless.isAscii(b)) return std.ascii.eqlIgnoreCase(a, b);
-    const a_key = try unicode_caseless.allocPortablePathKey(gpa, a);
-    defer gpa.free(a_key);
-    const b_key = try unicode_caseless.allocPortablePathKey(gpa, b);
-    defer gpa.free(b_key);
-    return std.mem.eql(u8, a_key, b_key);
 }
 
 fn pathsNestOrEqualPortable(gpa: Allocator, a: []const u8, b: []const u8, case_insensitive: bool) Allocator.Error!bool {
@@ -235,7 +245,7 @@ pub fn validateExportPath(
     const case_insensitive = caseInsensitiveFs();
     const output_abs = try resolveNormalized(gpa, cwd_path, output_path);
     defer gpa.free(output_abs);
-    if (!(try hasPortableAbsPathPrefix(gpa, output_abs, cwd_path, case_insensitive))) return error.WorkspaceEscape;
+    if (!hasHostAbsPathPrefix(output_abs, cwd_path, case_insensitive)) return error.WorkspaceEscape;
     const content_abs = try resolveNormalized(gpa, cwd_path, content_root);
     defer gpa.free(content_abs);
     if (try pathsNestOrEqualPortable(gpa, output_abs, content_abs, case_insensitive)) return error.TargetOutputCollision;
@@ -246,7 +256,7 @@ pub fn validateExportPath(
     defer gpa.free(stage_path);
     const stage_abs = try resolveNormalized(gpa, cwd_path, stage_path);
     defer gpa.free(stage_abs);
-    if (!(try hasPortableAbsPathPrefix(gpa, stage_abs, cwd_path, case_insensitive))) return error.WorkspaceEscape;
+    if (!hasHostAbsPathPrefix(stage_abs, cwd_path, case_insensitive)) return error.WorkspaceEscape;
     if (try pathsNestOrEqualPortable(gpa, stage_abs, content_abs, case_insensitive)) return error.TargetOutputCollision;
     try rejectSymlinkAlongPath(io, Io.Dir.cwd(), gpa, stage_path);
 }
@@ -366,12 +376,12 @@ pub fn validateTargets(
         errdefer gpa.free(normalized);
 
         // Path-boundary workspace membership (rejects sibling prefixes like /ws vs /ws-evil)
-        if (!(try hasPortableAbsPathPrefix(gpa, normalized, cwd_path, case_insensitive))) {
+        if (!hasHostAbsPathPrefix(normalized, cwd_path, case_insensitive)) {
             return error.WorkspaceEscape;
         }
 
         // Prevent targeting the workspace root itself
-        if (try portableAbsPathsEqual(gpa, normalized, cwd_path, case_insensitive)) {
+        if (hostAbsPathsEqual(normalized, cwd_path, case_insensitive)) {
             return error.TargetOutputCollision;
         }
 
@@ -453,7 +463,7 @@ pub fn validateTargets(
         const stage_abs = try resolveNormalized(gpa, cwd_path, stage_path);
         defer gpa.free(stage_abs);
 
-        if (!(try hasPortableAbsPathPrefix(gpa, stage_abs, cwd_path, case_insensitive))) {
+        if (!hasHostAbsPathPrefix(stage_abs, cwd_path, case_insensitive)) {
             return error.WorkspaceEscape;
         }
         if (try pathsNestOrEqualPortable(gpa, stage_abs, content_abs, case_insensitive)) {
@@ -536,7 +546,18 @@ test "hasAbsPathPrefix boundary" {
     try std.testing.expect(!hasAbsPathPrefix("relative", "/", false));
 }
 
-test "portable absolute path prefixes use Unicode keys on case-insensitive hosts" {
+test "host containment does not use Unicode expansion identity" {
+    try std.testing.expect(hasHostAbsPathPrefix("/tmp/WSSITE/out", "/tmp/wssite", true));
+    try std.testing.expect(hasHostAbsPathPrefix("/tmp/åsite/out", "/tmp/åsite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/ssite/out", "/tmp/ßite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/Åsite/out", "/tmp/åsite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/åsite-other/out", "/tmp/åsite", true));
+    try std.testing.expect(!hasHostAbsPathPrefix("/tmp/wssite/out", "/tmp/WSSITE", false));
+    try std.testing.expect(hostAbsPathsEqual("/tmp/WSSITE", "/tmp/wssite", true));
+    try std.testing.expect(!hostAbsPathsEqual("/tmp/ssite", "/tmp/ßite", true));
+}
+
+test "portable absolute path prefixes use Unicode keys for collision rejection" {
     const gpa = std.testing.allocator;
     try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/Åsite/out", "/tmp/åsite", true));
     try std.testing.expect(try hasPortableAbsPathPrefix(gpa, "/tmp/ssite/out", "/tmp/ßite", true));

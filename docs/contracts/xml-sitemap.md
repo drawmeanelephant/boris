@@ -137,6 +137,11 @@ and removed with checked I/O after successful commit. Repeated, incremental,
 parallel, watch, and failed builds therefore cannot retain an obsolete Boris
 sitemap at a previously configured path.
 
+Ownership-marker reads are migration compatibility reads: a marker written
+before portable-key hardening remains readable under the prior byte-exact
+reserved-path rules so its owned output can be replaced or removed. This does
+not relax validation of any newly declared sitemap path.
+
 Cross-volume whole-tree atomicity is not claimed beyond the qualified staged
 publication behavior in [HTML output](html-output.md).
 

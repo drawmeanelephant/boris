@@ -10,7 +10,12 @@
   boundary remain valid. **Migration note:** sites previously building on
   case-sensitive Linux with output paths that collapse under portable filesystem
   folding now fail validation loudly rather than risking silent overwrites on
-  APFS, NTFS, or casefolded ext4; rename one colliding output (no automatic
-  migration). Links: [identity and paths contract](/docs/contracts/identity-and-paths.md),
+  APFS, NTFS, or casefolded ext4; rename one colliding output; Boris does not rewrite
+  source declarations or choose replacement paths automatically. Workspace containment remains a conservative host-path identity
+  check rather than Unicode expansion identity, while portable keys are used to
+  reject target/content/layout/stage overlap. Historical sitemap ownership
+  markers and artifact inventories written under the prior byte-exact rules
+  remain readable for cleanup migration; newly declared outputs and inventories
+  use the strict portable rules. Links: [identity and paths contract](/docs/contracts/identity-and-paths.md),
   [HTML output contract](/docs/contracts/html-output.md), and
   [multi-target output contract](/docs/contracts/multi-target-isolated-output.md).

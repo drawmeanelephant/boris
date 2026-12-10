@@ -23,6 +23,15 @@ pub const Error = error{
     OutOfMemory,
 };
 
+fn bytePathHasPrefix(path: []const u8, prefix: []const u8) bool {
+    return std.mem.eql(u8, path, prefix) or
+        (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
+}
+
+fn bytePathsOverlap(left: []const u8, right: []const u8) bool {
+    return bytePathHasPrefix(left, right) or bytePathHasPrefix(right, left);
+}
+
 fn validateOutputPathGrammar(path: []const u8) Error!void {
     if (path.len == 0 or path.len >= std.fs.max_path_bytes) return error.InvalidSitemapPath;
     if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidSitemapPath;
@@ -46,6 +55,18 @@ pub fn validateOutputPath(gpa: std.mem.Allocator, path: []const u8) Error!void {
     const key = unicode_caseless.allocPortablePathKey(gpa, path) catch return error.OutOfMemory;
     defer gpa.free(key);
     if (unicode_caseless.pathKeysOverlap(key, ".boris-cache") or unicode_caseless.pathKeysOverlap(key, "_boris/search")) {
+        return error.SitemapOutputCollision;
+    }
+}
+
+/// Validate ownership metadata written before portable-key hardening. This is
+/// only for migration cleanup reads: it preserves the prior byte-exact reserved
+/// namespace rules so an old-but-readable marker does not brick replacement or
+/// removal of the output it owns. New output declarations must use
+/// `validateOutputPath`.
+pub fn validateHistoricalOutputPath(path: []const u8) Error!void {
+    try validateOutputPathGrammar(path);
+    if (bytePathsOverlap(path, ".boris-cache") or bytePathsOverlap(path, "_boris/search")) {
         return error.SitemapOutputCollision;
     }
 }

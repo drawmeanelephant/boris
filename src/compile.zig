@@ -5516,25 +5516,33 @@ fn compilePagesInner(
         );
     }
 
+    var current_asset_count: usize = 0;
+    for (content_assets.pages) |p| current_asset_count += p.entries.len;
+    var current_cleanup_paths: std.ArrayList([]const u8) = .empty;
+    defer current_cleanup_paths.deinit(gpa);
+    try current_cleanup_paths.ensureTotalCapacity(
+        gpa,
+        db.len() + theme_bundle.assets.len + current_asset_count + static_entries.len + 2,
+    );
+    for (db.items()) |p| current_cleanup_paths.appendAssumeCapacity(p.output_path);
+    for (theme_bundle.assets) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
+    for (content_assets.pages) |p| for (p.entries) |a| {
+        current_cleanup_paths.appendAssumeCapacity(a.output_rel);
+    };
+    for (static_entries) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
+    if (options.sitemap_path) |s| current_cleanup_paths.appendAssumeCapacity(s);
+    if (options.feed) |feed| current_cleanup_paths.appendAssumeCapacity(feed.path);
+
     for (prior_cleanup.feed_paths) |path| {
-        // Do not remove a route that another current producer now owns.
-        if (options.feed) |feed| if (std.mem.eql(u8, path, feed.path)) continue;
+        // Do not remove a route that another current producer now owns or a
+        // spelling that resolves into that producer's output tree on this host.
         var owned_now = false;
-        for (db.items()) |p| if (std.mem.eql(u8, path, p.output_path)) {
-            owned_now = true;
-        };
-        for (theme_bundle.assets) |a| if (std.mem.eql(u8, path, a.rel_path)) {
-            owned_now = true;
-        };
-        for (content_assets.pages) |p| for (p.entries) |a| if (std.mem.eql(u8, path, a.output_rel)) {
-            owned_now = true;
-        };
-        for (static_entries) |a| if (std.mem.eql(u8, path, a.rel_path)) {
-            owned_now = true;
-        };
-        if (options.sitemap_path) |s| if (std.mem.eql(u8, path, s)) {
-            owned_now = true;
-        };
+        for (current_cleanup_paths.items) |current| {
+            if (static_files.hostCleanupPathsConflict(gpa, path, current)) {
+                owned_now = true;
+                break;
+            }
+        }
         if (!owned_now) {
             if (std.fs.path.dirname(path)) |parent| try compile_stage.ensureValidParentDirs(io, dist_dir, parent);
             dist_dir.deleteFile(io, path) catch |err| switch (err) {
@@ -5544,7 +5552,7 @@ fn compilePagesInner(
         }
     }
 
-    static_files.scrubStaleStaticFiles(io, dist_dir, prior_cleanup.static_paths, static_entries);
+    static_files.scrubStaleStaticFiles(io, gpa, dist_dir, prior_cleanup.static_paths, current_cleanup_paths.items);
 
     // Standard.site verification evidence, derived from the exact committed
     // bytes and written post-commit like the other proof artifacts.

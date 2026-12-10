@@ -663,9 +663,16 @@ Normative rules:
   `static-files`, and `semantics: "static"`.
 - **Stale-file scrub.** After a successful commit, prior-inventory
   `static-file` records that are no longer in the current set are deleted
-  from the live target. Unrecorded deployment-owned files are never touched,
-  and a prior inventory that fails strict parsing declares no static
-  ownership (no scrub; the next successful commit self-heals).
+  from the live target. Unrecorded deployment-owned files are never touched.
+  Prior cleanup ownership is read with a migration parser that also accepts
+  inventories valid under the byte-exact path rules in effect before
+  portable-key hardening, so renaming a legacy colliding file does not strand
+  its old output; malformed or incompatible inventories still declare no
+  static ownership (no scrub; the next successful commit self-heals). This
+  compatibility read does not relax validation of newly produced inventories.
+  On case-insensitive or normalizing hosts, cleanup conservatively leaves a
+  legacy spelling that aliases the current output tree or compiler-reserved
+  evidence rather than deleting live output.
 - **Empty directory.** A declared but empty directory commits no
   `static-file` records and is not an error.
 - **One target.** `--static-dir` is invalid with non-HTML projections and

@@ -222,6 +222,22 @@ pub const reserved_paths = [_][]const u8{
     proof_index_prev_path,
 };
 
+fn legacyBytePathHasPrefix(path: []const u8, prefix: []const u8) bool {
+    return std.mem.eql(u8, path, prefix) or
+        (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
+}
+
+fn legacyBytePathsOverlap(left: []const u8, right: []const u8) bool {
+    return legacyBytePathHasPrefix(left, right) or legacyBytePathHasPrefix(right, left);
+}
+
+fn isLegacyReservedPath(path: []const u8) bool {
+    for (reserved_paths) |reserved| {
+        if (legacyBytePathsOverlap(path, reserved)) return true;
+    }
+    return false;
+}
+
 fn keyOverlapsReserved(key: []const u8) bool {
     for (reserved_paths) |reserved| {
         // Reserved paths are lowercase ASCII, so their portable keys are their
@@ -403,7 +419,9 @@ fn freeRecord(gpa: std.mem.Allocator, record: Record) void {
     if (record.format_version) |version| gpa.free(version);
 }
 
-fn parseRecordStreamAfterBegin(gpa: std.mem.Allocator, reader: *std.json.Reader) ParseError!Record {
+const ParseMode = enum { strict, migration };
+
+fn parseRecordStreamAfterBegin(gpa: std.mem.Allocator, reader: *std.json.Reader, mode: ParseMode) ParseError!Record {
     var record: Record = undefined;
     record.path = &.{};
     record.producer = &.{};
@@ -560,7 +578,11 @@ fn parseRecordStreamAfterBegin(gpa: std.mem.Allocator, reader: *std.json.Reader)
 
     if (!have_path) return error.InvalidInventory;
     if (!validateRelativePath(record.path)) return error.InvalidInventoryPath;
-    if (try isReservedPath(gpa, record.path)) return error.InvalidInventoryPath;
+    if (mode == .migration) {
+        if (isLegacyReservedPath(record.path)) return error.InvalidInventoryPath;
+    } else {
+        if (try isReservedPath(gpa, record.path)) return error.InvalidInventoryPath;
+    }
     if (!have_kind or !have_producer or !have_required or !have_status or !have_bytes or
         !have_sha256 or !have_format_version) return error.InvalidInventory;
     if (!std.mem.eql(u8, record.producer, record.kind.producerName())) return error.InvalidInventory;
@@ -573,6 +595,27 @@ pub fn parseStream(
     gpa: std.mem.Allocator,
     input: *std.Io.Reader,
     expected_target: []const u8,
+) ParseError!Inventory {
+    return parseStreamMode(gpa, input, expected_target, .strict);
+}
+
+/// Parse a committed inventory solely to recover prior cleanup ownership while
+/// migrating from builds written before portable-key hardening. This preserves
+/// the then-current byte-exact reserved-path and duplicate rules. It must never
+/// validate current evidence: strict publication parsing remains `parseStream`.
+pub fn parseStreamForMigration(
+    gpa: std.mem.Allocator,
+    input: *std.Io.Reader,
+    expected_target: []const u8,
+) ParseError!Inventory {
+    return parseStreamMode(gpa, input, expected_target, .migration);
+}
+
+fn parseStreamMode(
+    gpa: std.mem.Allocator,
+    input: *std.Io.Reader,
+    expected_target: []const u8,
+    mode: ParseMode,
 ) ParseError!Inventory {
     if (expected_target.len == 0) return error.InvalidInventory;
     var reader = std.json.Reader.init(gpa, input);
@@ -631,7 +674,7 @@ pub fn parseStream(
                 switch (try nextJsonToken(&reader)) {
                     .array_end => break,
                     .object_begin => {
-                        const record = try parseRecordStreamAfterBegin(gpa, &reader);
+                        const record = try parseRecordStreamAfterBegin(gpa, &reader, mode);
                         errdefer freeRecord(gpa, record);
                         try records.append(gpa, record);
                     },
@@ -651,10 +694,12 @@ pub fn parseStream(
         if (std.mem.eql(u8, record.path, previous.path)) return error.DuplicateInventoryPath;
         if (recordLess({}, record, previous)) return error.NonCanonicalInventoryOrder;
     }
-    switch (try findRecordPathSetViolation(gpa, records.items)) {
-        .none => {},
-        .duplicate => return error.DuplicateInventoryPath,
-        .overlap => return error.InvalidInventoryPath,
+    if (mode == .strict) {
+        switch (try findRecordPathSetViolation(gpa, records.items)) {
+            .none => {},
+            .duplicate => return error.DuplicateInventoryPath,
+            .overlap => return error.InvalidInventoryPath,
+        }
     }
 
     return .{

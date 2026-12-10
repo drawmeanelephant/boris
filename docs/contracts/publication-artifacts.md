@@ -99,6 +99,12 @@ Duplicate paths are rejected under the portable filesystem key defined in
 overlap is rejected as an invalid inventory path. Object key order, array
 order, path separators, and lowercase digest encoding are deterministic.
 
+Strict parsing applies to current inventory evidence. A narrower migration
+compatibility parser may read a prior committed inventory under the byte-exact
+path rules accepted before portable-key hardening solely to recover prior
+static-file/RSS cleanup ownership; it never validates current evidence and
+never permits newly produced colliding outputs.
+
 ## Authoritative collection
 
 The inventory is assembled from producer facts already held by the compiler:
