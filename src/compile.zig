@@ -3475,6 +3475,7 @@ fn publishEvidenceReports(
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
     options: CompileOptions,
+    analysis_cache_reuse_possible: bool,
 ) !void {
     // Evidence reuse (Option A, #728): when the committed artifact set is
     // byte-identical to the set the on-disk evidence was derived from — and
@@ -3511,7 +3512,7 @@ fn publishEvidenceReports(
         .outcomes_out = &check_outcomes,
         .output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null,
         .output_hashes_counter = if (options.timings) |t| t.counterPtr(.output_hashes) else null,
-        .incremental_analysis_cache = options.incremental and !options.refresh_evidence,
+        .incremental_analysis_cache = options.incremental and !options.refresh_evidence and analysis_cache_reuse_possible,
         .incremental_analysis_cache_write = options.incremental,
         .compiler_id = pipeline.compiler_id,
     }) catch |err| {
@@ -4515,7 +4516,11 @@ fn runPostRenderOverlay(
     var analysis_cache_arena = std.heap.ArenaAllocator.init(gpa);
     defer analysis_cache_arena.deinit();
     var analysis_cache: ?doctor_analysis_cache.Cache = null;
-    if (options.incremental) {
+    var analysis_cache_reuse_possible = false;
+    for (page_staged) |staged| {
+        if (!staged) analysis_cache_reuse_possible = true;
+    }
+    if (options.incremental and analysis_cache_reuse_possible) {
         if (options.timings) |t| t.start(.search);
         analysis_cache = doctor_analysis_cache.load(io, live_overlay_dir, analysis_cache_arena.allocator(), options.target_name, pipeline.compiler_id);
         if (options.timings) |t| t.stop(.search);
@@ -5476,6 +5481,11 @@ fn compilePagesInner(
         }
     }
 
+    var analysis_cache_reuse_possible = false;
+    for (page_staged) |staged| {
+        if (!staged) analysis_cache_reuse_possible = true;
+    }
+
     var site_overlay = try runPostRenderOverlay(
         io,
         gpa,
@@ -5612,7 +5622,7 @@ fn compilePagesInner(
         cwd.deleteTree(io, stage_rel) catch {};
     }
 
-    try publishEvidenceReports(io, gpa, dist_dir, options);
+    try publishEvidenceReports(io, gpa, dist_dir, options, analysis_cache_reuse_possible);
 
     return stats;
 }

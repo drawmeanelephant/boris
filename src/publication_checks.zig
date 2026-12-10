@@ -720,7 +720,7 @@ fn buildReport(
     }
 
     if (incremental_analysis_cache_write) {
-        doctor_analysis_cache.write(io, root, report_gpa, target, options_compiler_id, &current_analysis_entries) catch {};
+        doctor_analysis_cache.write(io, root, report_gpa, target, options_compiler_id, &current_analysis_entries, if (analysis_cache) |entries_cache| entries_cache.source_bytes else null) catch {};
     }
 
     const checks = [_]Check{ integrity_check, html_check, search_check };

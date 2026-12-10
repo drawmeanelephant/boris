@@ -61,8 +61,12 @@ bytes already analyzed by the same compiler identity and cache format. Malformed
 payloads have no reusable valid analysis entry and are scanned again. Cache
 state lives under `dist/.boris-cache/doctor-analysis/<target>.bin`, is
 best-effort, is bounded to the current target's committed HTML digests, and
-malformed or checksum-mismatched cache bytes are ignored. `--refresh-evidence` forces full
-re-derivation of the evidence chain and records fresh analysis-cache entries in
+malformed or checksum-mismatched cache bytes are ignored. The checksum is an
+accidental-corruption guard; as with other local incremental-cache metadata, a
+writer that can coherently replace both cache bytes and checksum is outside that
+guard. The post-commit payload digest gate remains the exact-byte binding for
+committed-output drift. `--refresh-evidence` forces full re-derivation
+of the evidence chain and records fresh analysis-cache entries in
 an incremental build, but does not make payload verification optional.
 
 A build may therefore **reuse** the on-disk evidence

@@ -9,17 +9,17 @@
 
 const std = @import("std");
 const Io = std.Io;
-const cache = @import("cache.zig");
 const doctor = @import("doctor.zig");
 const search_index = @import("search_index.zig");
 
 const magic = "BORISDA1";
-const checksum_bytes = 32;
+const checksum_bytes = 8;
 const max_cache_bytes: usize = 128 * 1024 * 1024;
 const max_string_bytes: usize = 64 * 1024 * 1024;
 pub const cache_dir_sub_path = ".boris-cache/doctor-analysis";
 
 pub const Cache = struct {
+    source_bytes: []const u8 = &.{},
     entries: std.AutoHashMapUnmanaged([64]u8, doctor.PageAnalysis) = .empty,
 
     pub fn lookup(self: *const Cache, digest: [64]u8) ?doctor.PageAnalysis {
@@ -235,8 +235,10 @@ pub fn load(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const u
 
     const payload = bytes[magic.len + checksum_bytes ..];
     const recorded_digest = bytes[magic.len .. magic.len + checksum_bytes];
-    const actual = cache.hashBytes(payload);
-    if (!std.mem.eql(u8, recorded_digest, &actual)) return null;
+    const actual = std.hash.XxHash3.hash(0, payload);
+    var actual_bytes: [checksum_bytes]u8 = undefined;
+    std.mem.writeInt(u64, &actual_bytes, actual, .little);
+    if (!std.mem.eql(u8, recorded_digest, &actual_bytes)) return null;
 
     var reader: Reader = .{ .bytes = payload };
     const recorded_compiler_len = reader.int(u32) orelse return null;
@@ -244,7 +246,7 @@ pub fn load(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const u
     const recorded_compiler = reader.take(compiler_id.len) orelse return null;
     if (!std.mem.eql(u8, compiler_id, recorded_compiler)) return null;
     const count = reader.int(u32) orelse return null;
-    var result: Cache = .{};
+    var result: Cache = .{ .source_bytes = bytes };
     result.entries.ensureTotalCapacity(gpa, count) catch return null;
     for (0..count) |_| {
         const item = readAnalysis(&reader, gpa) catch return null;
@@ -262,7 +264,7 @@ fn digestLess(_: void, left: [64]u8, right: [64]u8) bool {
 
 /// Persist the entries used for the current target. This is best-effort cache
 /// bookkeeping; every failure is intentionally ignored by callers.
-pub fn write(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const u8, compiler_id: []const u8, entries: *const std.AutoHashMapUnmanaged([64]u8, doctor.PageAnalysis)) !void {
+pub fn write(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const u8, compiler_id: []const u8, entries: *const std.AutoHashMapUnmanaged([64]u8, doctor.PageAnalysis), existing_bytes: ?[]const u8) !void {
     const sub = cacheSubPath(gpa, target_name) orelse return;
     defer gpa.free(sub);
 
@@ -286,9 +288,13 @@ pub fn write(io: Io, root: Io.Dir, gpa: std.mem.Allocator, target_name: []const 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try out.appendSlice(gpa, magic);
-    const digest_bytes = cache.hashBytes(payload.items);
+    var digest_bytes: [checksum_bytes]u8 = undefined;
+    std.mem.writeInt(u64, &digest_bytes, std.hash.XxHash3.hash(0, payload.items), .little);
     try out.appendSlice(gpa, &digest_bytes);
     try out.appendSlice(gpa, payload.items);
+    if (existing_bytes) |existing| {
+        if (std.mem.eql(u8, existing, out.items)) return;
+    }
 
     var atomic = root.createFileAtomic(io, sub, .{
         .replace = true,
