@@ -559,22 +559,28 @@ fn documentPathLess(_: void, left: Document, right: Document) bool {
     return std.mem.order(u8, left.path, right.path) == .lt;
 }
 
-/// Sort already-extracted documents into canonical path order, atomically stage
-/// `_boris/search/search-index.json`, and return the exact byte length and
-/// SHA-256 digest of the bytes written.
+/// Atomically stage `_boris/search/search-index.json` in canonical path order
+/// while preserving the caller's document order. Return the exact byte length
+/// and SHA-256 digest of the bytes written.
 pub fn writeDocumentsHashed(
     io: std.Io,
+    allocator: std.mem.Allocator,
     staged_dir: std.Io.Dir,
-    documents: []Document,
+    documents: []const Document,
 ) !StagedDigest {
-    std.mem.sort(Document, documents, {}, documentPathLess);
+    const sorted_copy: ?[]Document = if (std.sort.isSorted(Document, documents, {}, documentPathLess)) null else blk: {
+        const copy = try allocator.dupe(Document, documents);
+        std.mem.sort(Document, copy, {}, documentPathLess);
+        break :blk copy;
+    };
+    defer if (sorted_copy) |copy| allocator.free(copy);
 
     var atomic = try staged_dir.createFileAtomic(io, output_path, .{ .replace = true, .make_path = true });
     defer atomic.deinit(io);
     var buffer: [64 * 1024]u8 = undefined;
     var writer = atomic.file.writer(io, &buffer);
     var hashing: HashingWriter = .{ .underlying = &writer.interface };
-    try writeJsonTo(&hashing.writer, documents);
+    try writeJsonTo(&hashing.writer, if (sorted_copy) |copy| copy else documents);
     try writer.interface.flush();
     try atomic.replace(io);
     return hashing.finish();
@@ -611,7 +617,7 @@ pub fn writeOverlayCounted(
         try documents.append(allocator, document);
     }
 
-    _ = try writeDocumentsHashed(io, staged_dir, documents.items);
+    _ = try writeDocumentsHashed(io, allocator, staged_dir, documents.items);
 }
 
 pub fn freeDocument(a: std.mem.Allocator, d: Document) void {
