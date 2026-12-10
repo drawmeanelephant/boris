@@ -4715,7 +4715,7 @@ fn runPostRenderOverlay(
     const search_precomputed: artifact_inventory.Precomputed = blk: {
         if (options.timings) |t| t.start(.search);
         defer if (options.timings) |t| t.stop(.search);
-        const written = try search_index.writeDocumentsHashed(io, stage_dir, search_docs.items);
+        const written = try search_index.writeDocumentsHashed(io, gpa, stage_dir, search_docs.items);
         if (options.timings) |t| {
             t.bump(.output_hashes, 1);
             t.bump(.stage_renames, 1);

@@ -3534,3 +3534,50 @@ test "incremental search cache rebinds path fallback titles for identical pages"
     defer gpa.free(inc_search);
     try std.testing.expectEqualStrings(cold_search, inc_search);
 }
+
+test "incremental search cache mixes reused and fresh documents in canonical path order" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    // The shorter entity ID sorts first during discovery. The hyphen sorts
+    // before the dot in .html, reversing that order in the search index.
+    try writeTreeFile(io, work, "content/guides/page.md", "---\ntitle: Guide\n---\n\n# Guide\n\nOriginal guide.\n");
+    try writeTreeFile(io, work, "content/guides/page-leaf.md", "---\ntitle: Leaf\nparent: guides/page\n---\n\n# Leaf\n\nOriginal leaf.\n");
+    try writeTreeFile(io, work, "layouts/main.html", "<main>{{content}}</main>");
+
+    var options: CompileOptions = .{
+        .content_root = try std.fmt.allocPrint(a, "{s}/content", .{work}),
+        .dist_dir = try std.fmt.allocPrint(a, "{s}/dist", .{work}),
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+    options.incremental = true;
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try writeTreeFile(io, work, "content/guides/page-leaf.md", "---\ntitle: Leaf\nparent: guides/page\n---\n\n# Leaf\n\nUpdated leaf.\n");
+    var search_cache_hits: usize = 0;
+    options.test_analysis_cache_hits = &search_cache_hits;
+    const stats = try compileHtmlSite(io, gpa, options);
+    try std.testing.expectEqual(@as(usize, 1), stats.pages_written);
+    try std.testing.expectEqual(@as(usize, 1), search_cache_hits);
+
+    const inc_search = try readTargetPayload(io, gpa, options.dist_dir, search_index.output_path);
+    defer gpa.free(inc_search);
+    options.incremental = false;
+    options.dist_dir = try std.fmt.allocPrint(a, "{s}/dist-clean", .{work});
+    _ = try compileHtmlSite(io, gpa, options);
+    const clean_search = try readTargetPayload(io, gpa, options.dist_dir, search_index.output_path);
+    defer gpa.free(clean_search);
+    try std.testing.expectEqualStrings(clean_search, inc_search);
+    const leaf = std.mem.indexOf(u8, inc_search, "\"path\": \"guides/page-leaf.html\"") orelse return error.TestUnexpectedResult;
+    const guide = std.mem.indexOf(u8, inc_search, "\"path\": \"guides/page.html\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(leaf < guide);
+    try std.testing.expect(std.mem.indexOf(u8, inc_search, "Updated leaf.") != null);
+}
