@@ -1,6 +1,6 @@
 {
   "schemaVersion": "0.2.0",
-  "compiler": "boris/2026.12.1",
+  "compiler": "boris/2026.12.2",
   "ok": true,
   "contentRoot": "docs/contracts/fixtures/valid/content",
   "outDir": ".release-gate/ir-valid",

@@ -1569,7 +1569,7 @@ const valid_baseline_json =
     \\  "provenance": {
     \\    "updated_at_utc": "2026-12-09T01:00:00Z",
     \\    "commit": "3bf1574bff8d3bd47af28bf91f1605deca44eddc",
-    \\    "boris_version": "boris/2026.12.1",
+    \\    "boris_version": "boris/2026.12.2",
     \\    "binary_sha256": "a4455b38ff67f5b33e0c6a4315c47dd27ea6250e0e666bfce397ba492573e56b",
     \\    "zig_version": "0.17.1",
     \\    "optimization": "ReleaseFast",
@@ -1760,7 +1760,7 @@ fn makePassingReport(a: std.mem.Allocator) !Report {
             .optimization = "ReleaseFast",
             .jobs = 1,
         },
-        .boris_version = "boris/2026.12.1",
+        .boris_version = "boris/2026.12.2",
         .binary_sha256 = sample_bin_sha,
         .corpus_version = 2,
         .corpora = try a.dupe(ReportCorpus, &.{

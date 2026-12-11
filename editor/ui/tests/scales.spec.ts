@@ -28,7 +28,7 @@ async function installApi(page: Page) {
     })
   }));
   await page.route('**/api/version', route => route.fulfill({
-    contentType: 'application/json', body: JSON.stringify({ compiler_id: 'boris/2026.12.1' })
+    contentType: 'application/json', body: JSON.stringify({ compiler_id: 'boris/2026.12.2' })
   }));
   await page.route('**/api/files', route => route.fulfill({
     contentType: 'application/json', body: JSON.stringify({ files: FILES })

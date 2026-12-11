@@ -180,7 +180,7 @@ Useful first commands:
 ```bash
 # build
 ./zig-out/bin/boris --help
-./zig-out/bin/boris --version                  # print the compiler id (e.g. boris/2026.12.1)
+./zig-out/bin/boris --version                  # print the compiler id (e.g. boris/2026.12.2)
 ./zig-out/bin/boris validate --quiet           # HTML source/config preflight; no output
 ./zig-out/bin/boris watch --serve              # rebuild on save; live preview at http://127.0.0.1:8090/
 ./zig-out/bin/boris watch --watch-json         # NDJSON build events: the machine feedback loop
