@@ -5034,6 +5034,13 @@ fn publishStandardSiteReport(
     try standard_site_emit.writeReport(io, dist_dir, report_json);
 }
 
+fn cacheEntryOutputPathIsConsistent(entry: ParsedCacheEntry) bool {
+    if (!identity.validateEntityId(entry.entity_id)) return false;
+    if (entry.output_path.len != entry.entity_id.len + ".html".len) return false;
+    if (!std.mem.startsWith(u8, entry.output_path, entry.entity_id)) return false;
+    return std.mem.endsWith(u8, entry.output_path, ".html");
+}
+
 fn cleanupStaleOutputs(
     io: Io,
     gpa: std.mem.Allocator,
@@ -5045,6 +5052,7 @@ fn cleanupStaleOutputs(
     theme_root: []const u8,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
     static_entries: []const static_files.Entry,
+    current_cleanup_paths: []const []const u8,
 ) !void {
     // Live page-output set for this build. Shared by stale cleanup AND the theme
     // scrub below, so a page published under `assets/` is never mistaken for an
@@ -5058,8 +5066,31 @@ fn cleanupStaleOutputs(
     if (options.feed) |feed| try live_paths.put(gpa, feed.path, {});
 
     if (parsed_manifest) |pm| {
+        var current_producer_exact: std.StringHashMapUnmanaged(void) = .empty;
+        defer current_producer_exact.deinit(gpa);
+        var current_producers_ready = false;
+
         for (pm.value.entries) |entry| {
-            if (!live_paths.contains(entry.output_path)) {
+            if (!cacheEntryOutputPathIsConsistent(entry)) continue;
+            if (live_paths.contains(entry.output_path)) continue;
+
+            if (!current_producers_ready) {
+                try current_producer_exact.ensureTotalCapacity(gpa, @intCast(current_cleanup_paths.len));
+                for (current_cleanup_paths) |current| {
+                    current_producer_exact.putAssumeCapacity(current, {});
+                }
+                current_producers_ready = true;
+            }
+
+            if (current_producer_exact.contains(entry.output_path)) continue;
+            var aliases_current_producer = false;
+            for (current_cleanup_paths) |current| {
+                if (static_files.hostCleanupPathsConflict(gpa, entry.output_path, current)) {
+                    aliases_current_producer = true;
+                    break;
+                }
+            }
+            if (!aliases_current_producer) {
                 dist_dir.deleteFile(io, entry.output_path) catch {};
             }
         }
@@ -5577,7 +5608,7 @@ fn compilePagesInner(
     defer current_cleanup_paths.deinit(gpa);
     try current_cleanup_paths.ensureTotalCapacity(
         gpa,
-        db.len() + theme_bundle.assets.len + current_asset_count + static_entries.len + 2,
+        db.len() + theme_bundle.assets.len + current_asset_count + static_entries.len + 3 + artifact_inventory.reserved_paths.len,
     );
     for (db.items()) |p| current_cleanup_paths.appendAssumeCapacity(p.output_path);
     for (theme_bundle.assets) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
@@ -5587,6 +5618,8 @@ fn compilePagesInner(
     for (static_entries) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
     if (options.sitemap_path) |s| current_cleanup_paths.appendAssumeCapacity(s);
     if (options.feed) |feed| current_cleanup_paths.appendAssumeCapacity(feed.path);
+    current_cleanup_paths.appendAssumeCapacity(search_index.output_path);
+    current_cleanup_paths.appendSliceAssumeCapacity(&artifact_inventory.reserved_paths);
 
     for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns or a
@@ -5616,7 +5649,7 @@ fn compilePagesInner(
     }
 
     if (!committed_via_fresh_dir) {
-        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries);
+        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries, current_cleanup_paths.items);
 
         // Drop staging tree (errdefer also cleans on earlier failure).
         if (stage_dir_opt) |d| {

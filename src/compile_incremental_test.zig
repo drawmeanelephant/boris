@@ -2,6 +2,7 @@
 //! Wiring: trailing import block in compile.zig (the `test-compile` root).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const page_mod = @import("page.zig");
 const parser = @import("parser.zig");
@@ -3580,4 +3581,168 @@ test "incremental search cache mixes reused and fresh documents in canonical pat
     const guide = std.mem.indexOf(u8, inc_search, "\"path\": \"guides/page.html\"") orelse return error.TestUnexpectedResult;
     try std.testing.expect(leaf < guide);
     try std.testing.expect(std.mem.indexOf(u8, inc_search, "Updated leaf.") != null);
+}
+
+test "incremental cleanup preserves static handoff and removes retired pages" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/incremental-static-handoff", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "content/a.md", "First\n");
+    try writeTreeFile(io, work, "content/retired.md", "Retired\n");
+    const static_root = try std.fmt.allocPrint(a, "{s}/static", .{work});
+    try cwd.createDirPath(io, static_root);
+
+    const options: CompileOptions = .{
+        .content_root = try std.fmt.allocPrint(a, "{s}/content", .{work}),
+        .dist_dir = try std.fmt.allocPrint(a, "{s}/dist", .{work}),
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .static_dir = static_root,
+        .incremental = true,
+        .quiet = true,
+    };
+    const first = try compileHtmlSite(io, gpa, options);
+    try std.testing.expectEqual(@as(usize, 3), first.pages_written);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/a.md", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/retired.md", .{work}));
+    const static_bytes = "Static\n";
+    try writeTreeFile(io, work, "static/a.html", static_bytes);
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const committed = try readTargetPayload(io, gpa, options.dist_dir, "a.html");
+    defer gpa.free(committed);
+    try std.testing.expectEqualStrings(static_bytes, committed);
+
+    var dist_dir = try cwd.openDir(io, options.dist_dir, .{});
+    defer dist_dir.close(io);
+    try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "retired.html", .{}));
+
+    const inventory_bytes = try kit.readArtifactInventory(io, gpa, options.dist_dir);
+    defer gpa.free(inventory_bytes);
+    var inventory = try std.json.parseFromSlice(std.json.Value, gpa, inventory_bytes, .{});
+    defer inventory.deinit();
+    try kit.expectArtifactRecord(inventory.value, "a.html", "static-file", "static-files", static_bytes);
+
+    const checks_bytes = try readTargetPayload(io, gpa, options.dist_dir, publication_checks.output_path);
+    defer gpa.free(checks_bytes);
+    try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
+}
+
+test "incremental cleanup preserves current output aliased by a case rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/incremental-case-rename", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "First\n");
+    const layout = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work});
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+    const initial_bytes = try readTargetPayload(io, gpa, dist, "a.html");
+    defer gpa.free(initial_bytes);
+
+    const lower_source = try std.fmt.allocPrint(a, "{s}/content/a.md", .{work});
+    const upper_source = try std.fmt.allocPrint(a, "{s}/content/A.md", .{work});
+    try cwd.rename(lower_source, cwd, upper_source, io);
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const renamed_bytes = try readTargetPayload(io, gpa, dist, "A.html");
+    defer gpa.free(renamed_bytes);
+    try std.testing.expectEqualStrings(initial_bytes, renamed_bytes);
+
+    if (!(builtin.os.tag == .macos or builtin.os.tag == .windows)) {
+        var dist_dir = try cwd.openDir(io, dist, .{});
+        defer dist_dir.close(io);
+        try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "a.html", .{}));
+    }
+}
+
+test "incremental cleanup rejects inconsistent manifest output authority" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/incremental-cleanup-authority", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "One\n");
+    const layout = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work});
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const foreign_bytes = "Foreign\n";
+
+    for ([_][]const u8{ "a.htmm", "owner.txt" }, 0..) |foreign_name, scenario_index| {
+        const dist = try std.fmt.allocPrint(a, "{s}/dist-{d}", .{ work, scenario_index });
+        const options: CompileOptions = .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .incremental = true,
+            .quiet = true,
+        };
+        const first = try compileHtmlSite(io, gpa, options);
+        try std.testing.expectEqual(@as(usize, 1), first.pages_written);
+        const clean_page = try readTargetPayload(io, gpa, dist, "a.html");
+        defer gpa.free(clean_page);
+
+        try writeTreeFile(io, dist, foreign_name, foreign_bytes);
+        const control = try compileHtmlSite(io, gpa, options);
+        try std.testing.expectEqual(@as(usize, 0), control.pages_written);
+        const control_foreign = try readTargetPayload(io, gpa, dist, foreign_name);
+        defer gpa.free(control_foreign);
+        try std.testing.expectEqualStrings(foreign_bytes, control_foreign);
+
+        const manifest_path = try std.fmt.allocPrint(a, "{s}/.boris-cache/manifest.json", .{dist});
+        const manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
+        defer gpa.free(manifest);
+        const needle = "\"output_path\": \"a.html\"";
+        const replacement = try std.fmt.allocPrint(a, "\"output_path\": \"{s}\"", .{foreign_name});
+        try std.testing.expect(std.mem.indexOf(u8, manifest, needle) != null);
+        const corrupted = try std.mem.replaceOwned(u8, gpa, manifest, needle, replacement);
+        defer gpa.free(corrupted);
+        try std.testing.expect(std.mem.indexOf(u8, corrupted, needle) == null);
+        try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = corrupted });
+
+        const repaired = try compileHtmlSite(io, gpa, options);
+        try std.testing.expectEqual(@as(usize, 1), repaired.pages_written);
+        const foreign_after = try readTargetPayload(io, gpa, dist, foreign_name);
+        defer gpa.free(foreign_after);
+        try std.testing.expectEqualStrings(foreign_bytes, foreign_after);
+        const page_after = try readTargetPayload(io, gpa, dist, "a.html");
+        defer gpa.free(page_after);
+        try std.testing.expectEqualStrings(clean_page, page_after);
+
+        const checks_bytes = try readTargetPayload(io, gpa, dist, publication_checks.output_path);
+        defer gpa.free(checks_bytes);
+        try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
+    }
 }
