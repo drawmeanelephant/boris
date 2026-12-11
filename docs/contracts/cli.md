@@ -273,7 +273,7 @@ on Unix and PowerShell syntax on Windows.
 The command parser must reject unknown positional arguments and conflicting
 mode flags before touching the content tree. `--help` exits `0` without reading
 content or writing artifacts. `--version` / `-V` exit `0` printing the compiler
-id (`pipeline.compiler_id`, e.g. `boris/2026.12.1`) to stdout without reading
+id (`pipeline.compiler_id`, e.g. `boris/2026.12.2`) to stdout without reading
 content or writing artifacts.
 
 Usage diagnostics on the exit-2 path are self-attributing (issues #761 and
@@ -459,7 +459,7 @@ reading content or writing artifacts, short-circuiting exactly like `--help`
 wins). The output is exactly one line on **stdout**:
 
 ```text
-boris/2026.12.1
+boris/2026.12.2
 ```
 
 The id is `pipeline.compiler_id` (`src/pipeline.zig`): the base compiler id,
@@ -467,18 +467,18 @@ never suffixed. Artifacts record the base id, or a variant-suffixed id when
 the corpus engages the Cooklang or semantic-relations stack — the IR
 `manifest.json` (`compiler` field), the IR `build-report.json` (`compiler`
 field, success and failure alike), and the editor `completion.json`
-(`compiler_id` field) write e.g. `boris/2026.12.1` for a Markdown corpus and
-`boris/2026.12.1+cooklang` for a Cooklang corpus. Scripts and CI can therefore
+(`compiler_id` field) write e.g. `boris/2026.12.2` for a Markdown corpus and
+`boris/2026.12.2+cooklang` for a Cooklang corpus. Scripts and CI can therefore
 pin the compiler, and provenance checks must accept the base or a
 `+`-suffixed artifact id:
 
 ```bash
 # Pin: refuse to build with an unexpected compiler.
 BORIS_VERSION="$(boris --version)"
-[ "$BORIS_VERSION" = "boris/2026.12.1" ] || exit 2
+[ "$BORIS_VERSION" = "boris/2026.12.2" ] || exit 2
 
 # Verify an artifact set's provenance: the recorded id is the base id,
-# possibly suffixed for variant corpora (e.g. boris/2026.12.1+cooklang).
+# possibly suffixed for variant corpora (e.g. boris/2026.12.2+cooklang).
 ARTIFACT_ID="$(sed -n 's/.*"compiler": "\([^"]*\)".*/\1/p' .boris/manifest.json)"
 case "$ARTIFACT_ID" in
   "$BORIS_VERSION" | "$BORIS_VERSION"+*) ;;  # base or variant-suffixed id
@@ -499,10 +499,10 @@ From `2026.11.0`, product releases use calendar versions `YYYY.M.PATCH`:
 - `PATCH` is `0` for the first release of that month and increments for each
   later release in the same month.
 
-The first December 2026 release is `2026.12.0`, and a corrective release
-later that month is `2026.12.1`. The release tag is `v` plus the version
-(`v2026.12.1`), the compiler id is `boris/` plus the version
-(`boris/2026.12.1`), and `build.zig.zon`'s `.version`,
+December 2026 releases start at `2026.12.0` and increment through
+`2026.12.1` and `2026.12.2`. The release tag is `v` plus the version
+(`v2026.12.2`), the compiler id is `boris/` plus the version
+(`boris/2026.12.2`), and `build.zig.zon`'s `.version`,
 `pipeline.boris_version`, and the hosted runner's `runner_version` all carry
 the bare version. Releases through `0.9.0` used `0.MINOR.PATCH`.
 
@@ -530,7 +530,7 @@ ignored; first flag seen wins; exits `0`, reads no content, writes no
 artifacts) and prints exactly one JSON line on stdout:
 
 ```text
-{"format": "boris-build-info", "schemaVersion": "1", "version": "boris/2026.12.1", "vcsRevision": "a8ef247"}
+{"format": "boris-build-info", "schemaVersion": "1", "version": "boris/2026.12.2", "vcsRevision": "a8ef247"}
 ```
 
 `vcsRevision` is an opaque token baked in at compile time by `build.zig`

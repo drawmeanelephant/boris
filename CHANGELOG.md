@@ -3,8 +3,8 @@
 All notable changes to Boris are documented here.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/).
-Versioning: the current product release is **v2026.12.1** (2026-12-10) with
-base IR `schemaVersion` **`0.2.0`** and compiler id **`boris/2026.12.1`**.
+Versioning: the current product release is **v2026.12.2** (2026-12-11) with
+base IR `schemaVersion` **`0.2.0`** and compiler id **`boris/2026.12.2`**.
 From v2026.11.0, product releases use calendar versions `YYYY.M.PATCH`
 (release year, unpadded month, per-month counter from `0`); releases through
 v0.9.0 used `0.MINOR.PATCH`. The product version identifies provenance and
@@ -33,8 +33,16 @@ How to use going forward:
 
 New fragments land under
 [`docs/changelog.d/`](docs/changelog.d/README.md); the release owner assembles
-them into a dated section at the next release cut. The `[2026.12.1]` section
-was assembled from those fragments on 2026-12-10.
+them into a dated section at the next release cut. The `[2026.12.2]` section
+was assembled from those fragments on 2026-12-11.
+
+## [2026.12.2] — 2026-12-11
+
+### Fixed
+
+- Fixed an incremental HTML build crash when the
+  [search index](/docs/contracts/rendered-search.md) sorts cached and newly
+  extracted documents into output-path order.
 
 ## [2026.12.1] — 2026-12-10
 

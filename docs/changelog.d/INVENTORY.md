@@ -1,5 +1,9 @@
 # Queued-fragment inventory
 
+**Note (2026-12-11):** the `incremental-search-document-ownership` fragment was
+assembled into the `[2026.12.2]` section of
+[`CHANGELOG.md`](../../CHANGELOG.md) and removed from the queue.
+
 **Note (2026-12-10):** the 23 fragments queued since the v2026.12.0 cut
 (`allocation-light-dirty-expansion` through `wikilink-target-index` in the
 deterministic lexical list) were assembled into the `[2026.12.1]` section of
