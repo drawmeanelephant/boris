@@ -2070,10 +2070,10 @@ test "Feature 9 incremental: explicit cache migration invalidates v1 heading har
     });
     const v2_harvest = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(v2_harvest);
-    const v5_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
-    defer gpa.free(v5_manifest);
+    const current_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(current_manifest);
     try std.testing.expect(std.mem.indexOf(u8, v2_harvest, "boris-heading-harvest-v2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, v5_manifest, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, current_manifest, cache.CACHE_FORMAT_VERSION) != null);
 
     // 1. Legacy v1 heading-harvest cache (even with bogus stale ids) is ignored
     // and cleanly migrated once to v2; the subsequent build reuses v2.
@@ -2102,15 +2102,15 @@ test "Feature 9 incremental: explicit cache migration invalidates v1 heading har
     defer gpa.free(migrated_harvest);
     try std.testing.expectEqualStrings(v2_harvest, migrated_harvest);
 
-    // 2. Legacy v5 page manifest triggers one-time cold rebuild and rewrites v6;
-    // the subsequent incremental build writes 0 pages.
-    const v5_pos = std.mem.indexOf(u8, v5_manifest, cache.CACHE_FORMAT_VERSION) orelse return error.TestUnexpectedResult;
-    const v5_prior_manifest = try std.fmt.allocPrint(gpa, "{s}boris-cache-v5-constant-digests{s}", .{
-        v5_manifest[0..v5_pos],
-        v5_manifest[v5_pos + cache.CACHE_FORMAT_VERSION.len ..],
+    // 2. Legacy v5 page manifest triggers one-time cold rebuild and rewrites
+    // the current format; the subsequent incremental build writes 0 pages.
+    const current_pos = std.mem.indexOf(u8, current_manifest, cache.CACHE_FORMAT_VERSION) orelse return error.TestUnexpectedResult;
+    const prior_manifest = try std.fmt.allocPrint(gpa, "{s}boris-cache-v5-constant-digests{s}", .{
+        current_manifest[0..current_pos],
+        current_manifest[current_pos + cache.CACHE_FORMAT_VERSION.len ..],
     });
-    defer gpa.free(v5_prior_manifest);
-    try writeTreeFile(io, work, "dist/.boris-cache/manifest.json", v5_prior_manifest);
+    defer gpa.free(prior_manifest);
+    try writeTreeFile(io, work, "dist/.boris-cache/manifest.json", prior_manifest);
 
     const rebuilt = try compileHtmlSite(io, gpa, .{
         .content_root = content,
@@ -2122,7 +2122,7 @@ test "Feature 9 incremental: explicit cache migration invalidates v1 heading har
     try std.testing.expectEqual(@as(usize, 2), rebuilt.pages_written);
     const migrated_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
     defer gpa.free(migrated_manifest);
-    try std.testing.expectEqualStrings(v5_manifest, migrated_manifest);
+    try std.testing.expectEqualStrings(current_manifest, migrated_manifest);
 
     const noop = try compileHtmlSite(io, gpa, .{
         .content_root = content,

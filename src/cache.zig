@@ -6,11 +6,10 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// Fixed renderer/cache format version constant.
 ///
 /// Bumped when rendered bytes, fingerprint inputs or manifest semantics
-/// change. v6 folds a fixed-size shared per-page content digest (reused by
-/// heading harvest) alongside the once-per-build constant layout/theme
-/// digests (`boris-cache-v6-content-digest`). Older manifests force a single
-/// cold rebuild.
-pub const CACHE_FORMAT_VERSION = "boris-cache-v6-content-digest";
+/// change. v7 folds canonical documentation-link resolution state into the
+/// outer page fingerprint (`boris-cache-v7-doclink-resolution`). Older
+/// manifests force a single cold rebuild.
+pub const CACHE_FORMAT_VERSION = "boris-cache-v7-doclink-resolution";
 
 pub const CONTENT_DIGEST_DOMAIN = "boris-page:content";
 pub const LAYOUT_DIGEST_DOMAIN = "boris-const:layout";
@@ -173,12 +172,13 @@ pub fn computePageFingerprintThemeInput(
     );
 }
 
-/// Non-body per-page materials folded into full page fingerprints only (never
-/// into the shared heading/content digest).
+/// Per-page materials folded into full page fingerprints only (never into the
+/// shared heading/content digest).
 pub const PageExtraMaterials = struct {
     relation_material: []const u8 = "",
     output_profile: []const u8 = "",
     head_material: []const u8 = "",
+    doclink_material: []const u8 = "",
 };
 
 /// Compute the deterministic shared digest over a page's heading- and
@@ -310,6 +310,10 @@ pub fn computePageFingerprintFromDigestsCounted(
     updateLen(&hasher, extra.head_material.len);
     hasher.update(extra.head_material);
     total += extra.head_material.len + 8;
+
+    updateLen(&hasher, extra.doclink_material.len);
+    hasher.update(extra.doclink_material);
+    total += extra.doclink_material.len + 8;
 
     // 5. Layout bytes digest (build-constant; hashed once per build)
     updateConstantDigest(&hasher, LAYOUT_DIGEST_DOMAIN, layout_digest, &total);

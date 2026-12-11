@@ -1426,6 +1426,7 @@ const SharedCompileState = struct {
     gpa: std.mem.Allocator,
     path_arena: std.heap.ArenaAllocator,
     dep_index: dependency.DependencyIndex,
+    doclink_materials: std.ArrayList([]const u8),
     /// Per-page immutable source bytes (parallel to PageDb). Owned by `gpa`
     /// when `owns_source_bytes` is true, or borrowed from caller-retained
     /// load/promote buffers when false.
@@ -1457,6 +1458,7 @@ const SharedCompileState = struct {
             for (self.source_bytes) |b| self.gpa.free(b);
             self.gpa.free(self.source_bytes);
         }
+        self.doclink_materials.deinit(self.gpa);
         self.dep_index.deinit();
         self.path_arena.deinit();
     }
@@ -1483,6 +1485,10 @@ const SharedCompileState = struct {
 
         var dep_index = dependency.DependencyIndex.init(gpa);
         errdefer dep_index.deinit();
+
+        var doclink_materials: std.ArrayList([]const u8) = .empty;
+        errdefer doclink_materials.deinit(gpa);
+        try doclink_materials.ensureTotalCapacity(gpa, db.len());
 
         var owned_source_bytes: ?[][]const u8 = null;
         var sources_filled: usize = 0;
@@ -1526,10 +1532,12 @@ const SharedCompileState = struct {
         try pipeline.populateDependencyIndexWithOptions(io, gpa, inc_alloc, content_root, dep_nodes, &dep_index, .{
             .quiet = quiet,
             .input_format = input_format,
+            .html_link_materials = &doclink_materials,
             .preloaded_sources = source_bytes,
             .recorder = recorder,
             .sink = sink,
         });
+        std.debug.assert(doclink_materials.items.len == db.len());
         if (recorder) |t| t.stop(.dependency_resolve);
 
         const include_bytes = try gpa.alloc([][]u8, db.len());
@@ -1601,6 +1609,7 @@ const SharedCompileState = struct {
             .gpa = gpa,
             .path_arena = path_arena,
             .dep_index = dep_index,
+            .doclink_materials = doclink_materials,
             .source_bytes = source_bytes,
             .owns_source_bytes = owned_source_bytes != null,
             .include_bytes = include_bytes,
@@ -3827,6 +3836,7 @@ fn fingerprintPage(
             .relation_material = relation_material,
             .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
             .head_material = head_material,
+            .doclink_material = shared.doclink_materials.items[page_idx],
         },
         layout_digest,
         nav_material,

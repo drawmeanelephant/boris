@@ -300,45 +300,71 @@ fn splitSuffix(destination: []const u8) struct { path: []const u8, suffix: []con
     return .{ .path = destination[0..i], .suffix = destination[i..] };
 }
 
+const ResolvedSourcePath = struct {
+    stack: [1024]u8 = undefined,
+    heap: ?[]u8 = null,
+    len: usize = 0,
+
+    fn deinit(self: *ResolvedSourcePath, allocator: std.mem.Allocator) void {
+        if (self.heap) |buf| allocator.free(buf);
+        self.* = undefined;
+    }
+
+    fn bytes(self: *const ResolvedSourcePath) []const u8 {
+        if (self.heap) |buf| return buf;
+        return self.stack[0..self.len];
+    }
+};
+
+fn writeCanonicalParts(parts: []const []const u8, out: []u8) void {
+    var pos: usize = 0;
+    for (parts, 0..) |segment, index| {
+        if (index > 0) {
+            out[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(out[pos .. pos + segment.len], segment);
+        pos += segment.len;
+    }
+}
+
+/// Resolve a candidate Markdown destination to its canonical content-root
+/// source path, independent of whether that path names a discovered page.
+/// False means the destination is outside the rewrite grammar and therefore
+/// has no graph-dependent resolution state.
+fn resolveDestinationSourcePath(
+    allocator: std.mem.Allocator,
+    destination: []const u8,
+    source_path: []const u8,
+    out: *ResolvedSourcePath,
+) !bool {
+    const split = splitSuffix(destination);
+    if (!(std.mem.endsWith(u8, split.path, ".md") or std.mem.endsWith(u8, split.path, ".mdx"))) return false;
+    var parts: [128][]const u8 = undefined;
+    const count = resolveSourcePathParts(source_path, split.path, &parts) orelse return false;
+    var total_len: usize = count - 1;
+    for (parts[0..count]) |segment| total_len += segment.len;
+
+    out.len = total_len;
+    if (total_len <= out.stack.len) {
+        writeCanonicalParts(parts[0..count], out.stack[0..total_len]);
+    } else {
+        out.heap = try allocator.alloc(u8, total_len);
+        writeCanonicalParts(parts[0..count], out.heap.?);
+    }
+    return true;
+}
+
 fn destinationNode(
     allocator: std.mem.Allocator,
     destination: []const u8,
     source_path: []const u8,
     nodes: *const std.StringHashMapUnmanaged(graph_mod.Node),
 ) !?graph_mod.Node {
-    const split = splitSuffix(destination);
-    if (!(std.mem.endsWith(u8, split.path, ".md") or std.mem.endsWith(u8, split.path, ".mdx"))) return null;
-    var parts: [128][]const u8 = undefined;
-    const count = resolveSourcePathParts(source_path, split.path, &parts) orelse return null;
-    var total_len: usize = count - 1;
-    for (parts[0..count]) |segment| total_len += segment.len;
-
-    var stack_buf: [1024]u8 = undefined;
-    if (total_len <= stack_buf.len) {
-        var pos: usize = 0;
-        for (parts[0..count], 0..) |segment, index| {
-            if (index > 0) {
-                stack_buf[pos] = '/';
-                pos += 1;
-            }
-            @memcpy(stack_buf[pos .. pos + segment.len], segment);
-            pos += segment.len;
-        }
-        return findNodeBySource(nodes, stack_buf[0..pos]);
-    }
-
-    const resolved = try allocator.alloc(u8, total_len);
-    defer allocator.free(resolved);
-    var pos: usize = 0;
-    for (parts[0..count], 0..) |segment, index| {
-        if (index > 0) {
-            resolved[pos] = '/';
-            pos += 1;
-        }
-        @memcpy(resolved[pos .. pos + segment.len], segment);
-        pos += segment.len;
-    }
-    return findNodeBySource(nodes, resolved);
+    var resolved: ResolvedSourcePath = .{};
+    defer resolved.deinit(allocator);
+    if (!try resolveDestinationSourcePath(allocator, destination, source_path, &resolved)) return null;
+    return findNodeBySource(nodes, resolved.bytes());
 }
 
 fn formatNodeHref(
@@ -373,6 +399,13 @@ pub fn buildSourceNodeMap(allocator: std.mem.Allocator, nodes: []const graph_mod
         if (!gop.found_existing) gop.value_ptr.* = node;
     }
     return map;
+}
+
+fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+    try out.appendSlice(allocator, &len_buf);
+    try out.appendSlice(allocator, bytes);
 }
 
 fn scanDestinations(body: []const u8, visitor: anytype) !void {
@@ -491,7 +524,24 @@ pub fn collectReferencesWithSourceMap(
     source_map: *const SourceNodeMap,
     references: *std.ArrayList([]const u8),
 ) !void {
-    if (source_map.count() == 0) return;
+    return collectReferencesAndMaterialWithSourceMap(allocator, body, source_path, source_map, references, null);
+}
+
+/// `collectReferencesWithSourceMap`, plus optional deterministic resolution
+/// material for the incremental HTML fingerprint. Material entries follow
+/// scanner order (already fixed by the source bytes) and are keyed by the
+/// canonical source path so a path/entity swap or a resolved path becoming
+/// missing changes the hash input even when no reverse edge survives.
+pub fn collectReferencesAndMaterialWithSourceMap(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    source_path: []const u8,
+    source_map: *const SourceNodeMap,
+    references: *std.ArrayList([]const u8),
+    material_out: ?*std.ArrayList(u8),
+) !void {
+    if (source_map.count() == 0 and material_out == null) return;
+    if (material_out) |material| try material.appendSlice(allocator, "boris-doclink-resolution-v1");
 
     const Visitor = struct {
         allocator: std.mem.Allocator,
@@ -499,11 +549,26 @@ pub fn collectReferencesWithSourceMap(
         source_path: []const u8,
         source_map: *const SourceNodeMap,
         references: *std.ArrayList([]const u8),
+        material_out: ?*std.ArrayList(u8),
 
         fn onDestination(self: *@This(), dest: Destination) !void {
-            if (try destinationNode(self.allocator, self.body[dest.start..dest.end], self.source_path, self.source_map)) |node| {
-                try self.references.append(self.allocator, node.id);
+            var resolved: ResolvedSourcePath = .{};
+            defer resolved.deinit(self.allocator);
+            if (!try resolveDestinationSourcePath(self.allocator, self.body[dest.start..dest.end], self.source_path, &resolved)) return;
+            const node = self.source_map.get(resolved.bytes());
+            if (self.material_out) |material| {
+                try appendLenPrefixed(material, self.allocator, resolved.bytes());
+                if (node) |n| {
+                    try material.append(self.allocator, 1);
+                    var len_buf: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &len_buf, n.id.len + ".html".len, .little);
+                    try material.appendSlice(self.allocator, &len_buf);
+                    try identity.appendHtmlOutputPath(material, self.allocator, n.id);
+                } else {
+                    try material.append(self.allocator, 0);
+                }
             }
+            if (node) |n| try self.references.append(self.allocator, n.id);
         }
     };
     var visitor: Visitor = .{
@@ -512,6 +577,7 @@ pub fn collectReferencesWithSourceMap(
         .source_path = source_path,
         .source_map = source_map,
         .references = references,
+        .material_out = material_out,
     };
     try scanDestinations(body, &visitor);
 }

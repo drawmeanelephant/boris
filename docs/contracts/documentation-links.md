@@ -15,9 +15,12 @@ This is a rendered-HTML convenience only. It does not create graph edges,
 change RAG/search data, or invent pages for missing targets.
 
 The incremental HTML cache records resolved links separately as render
-dependencies. This keeps a target page rename or output-path change from
-leaving a cached referrer with a stale `href`, without turning ordinary
-Markdown links into IR, graph, or RAG semantic edges.
+dependencies. The same scan also folds each rewrite candidate's canonical
+source-path resolution — missing, or the matched page's output path — into the
+referrer's render fingerprint. A target page rename, output-path change,
+source-path/entity identity swap, or source-path disappearance therefore
+dirties affected HTML referrers without turning ordinary Markdown links into
+IR, graph, or RAG semantic edges.
 
 ## Rewrite boundary
 

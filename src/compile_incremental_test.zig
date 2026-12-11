@@ -1617,6 +1617,141 @@ test "--timings page_reads stays N across cold, unchanged, true-leaf edit, and d
     }
 }
 
+test "incremental Markdown links follow explicit-id source path swaps like a clean build" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-id-swap", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "[go](b.md)\n");
+    try writeTreeFile(io, work, "content/b.md", "---\nid: b\n---\nb\n");
+    try writeTreeFile(io, work, "content/c.md", "---\nid: c\n---\nc\n");
+    try writeTreeFile(io, work, "content/control.md", "# Control\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 4), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+
+    const b_source = try std.fmt.allocPrint(gpa, "{s}/b.md", .{content});
+    defer gpa.free(b_source);
+    const c_source = try std.fmt.allocPrint(gpa, "{s}/c.md", .{content});
+    defer gpa.free(c_source);
+    const swap_source = try std.fmt.allocPrint(gpa, "{s}/swap.tmp", .{content});
+    defer gpa.free(swap_source);
+    try cwd.rename(b_source, cwd, swap_source, io);
+    try cwd.rename(c_source, cwd, b_source, io);
+    try cwd.rename(swap_source, cwd, c_source, io);
+
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, options)).pages_written);
+    const incremental_html = try readTargetPayload(io, gpa, dist, "a.html");
+    defer gpa.free(incremental_html);
+    try std.testing.expect(std.mem.indexOf(u8, incremental_html, "href=\"c.html\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, incremental_html, "href=\"b.html\"") == null);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+    });
+    const clean_html = try readTargetPayload(io, gpa, clean_dist, "a.html");
+    defer gpa.free(clean_html);
+    try std.testing.expectEqualStrings(clean_html, incremental_html);
+}
+
+test "incremental Markdown links match clean failure when a linked source path disappears" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-path-move", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "[go](b.md)\n");
+    try writeTreeFile(io, work, "content/b.md", "---\nid: stable\n---\nstable\n");
+    try writeTreeFile(io, work, "content/control.md", "# Control\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+
+    const b_source = try std.fmt.allocPrint(gpa, "{s}/b.md", .{content});
+    defer gpa.free(b_source);
+    const c_source = try std.fmt.allocPrint(gpa, "{s}/c.md", .{content});
+    defer gpa.free(c_source);
+    try cwd.rename(b_source, cwd, c_source, io);
+
+    var incremental_collector = diag.Collector.init(gpa, io);
+    defer incremental_collector.deinit();
+    var incremental_options = options;
+    incremental_options.diagnostics = &incremental_collector;
+    try std.testing.expectError(error.LinkAuditFailed, compileHtmlSite(io, gpa, incremental_options));
+
+    var clean_collector = diag.Collector.init(gpa, io);
+    defer clean_collector.deinit();
+    try std.testing.expectError(error.LinkAuditFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+        .diagnostics = &clean_collector,
+    }));
+
+    try std.testing.expectEqual(clean_collector.list.items.len, incremental_collector.list.items.len);
+    for (incremental_collector.list.items, clean_collector.list.items) |actual, expected| {
+        try std.testing.expectEqual(expected.severity, actual.severity);
+        try std.testing.expectEqual(expected.code, actual.code);
+        try std.testing.expectEqualStrings(expected.message, actual.message);
+        try std.testing.expectEqualStrings(expected.remediation, actual.remediation);
+        try std.testing.expectEqualStrings(expected.source_path, actual.source_path);
+        try std.testing.expectEqual(expected.line, actual.line);
+        try std.testing.expectEqual(expected.column, actual.column);
+        try std.testing.expectEqualStrings(expected.id, actual.id);
+    }
+    try std.testing.expectEqual(@as(usize, 1), incremental_collector.list.items.len);
+    try std.testing.expectEqual(diag.Code.EROUTEMISSING, incremental_collector.list.items[0].code);
+}
+
 test "incremental: prior v4 cache format forces exactly one cold rebuild then reuses" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2228,13 +2363,13 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"proof_pack\"") != null);
 }
 
-test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
+test "--timings attributes v5-to-v7 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = Io.Dir.cwd();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-v6-migration", .{tmp.sub_path});
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-v7-migration", .{tmp.sub_path});
     defer gpa.free(work);
     try cwd.createDirPath(io, work);
 
@@ -2253,7 +2388,7 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
     defer gpa.free(harvest_path);
 
-    // Seed v6 manifest + v2 heading harvest.
+    // Seed the current manifest + v2 heading harvest.
     _ = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist,
@@ -2261,15 +2396,15 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
         .quiet = true,
         .incremental = true,
     });
-    const man_v6 = try readFileAlloc(io, cwd, manifest_path, gpa);
-    defer gpa.free(man_v6);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
     const hh_v2 = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(hh_v2);
-    try std.testing.expect(std.mem.indexOf(u8, man_v6, "boris-cache-v6-content-digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, man_current, "boris-cache-v7-doclink-resolution") != null);
     try std.testing.expect(std.mem.indexOf(u8, hh_v2, "boris-heading-harvest-v2") != null);
 
     // Downgrade both cache files to pre-#1231 v5/v1 formats.
-    const man_v5 = try std.mem.replaceOwned(u8, gpa, man_v6, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
+    const man_v5 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
     defer gpa.free(man_v5);
     try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v5 });
     const hh_v1 = try std.mem.replaceOwned(u8, gpa, hh_v2, compile_heading.HEADING_HARVEST_FORMAT, "boris-heading-harvest-v1");
@@ -2277,8 +2412,9 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = hh_v1 });
 
     // Migration build: reads both legacy cache files (+2 output_reads), skips
-    // stale freshness checks (0), re-renders both pages, rewrites v6/v2, and
-    // reuses unchanged evidence because rendered HTML bytes are identical.
+    // stale freshness checks (0), re-renders both pages, rewrites the current
+    // manifest/v2 harvest, and reuses unchanged evidence because rendered HTML
+    // bytes are identical.
     var mig_rec = timings.Recorder.init(io);
     const mig_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
@@ -2301,7 +2437,7 @@ test "--timings attributes v5-to-v6 migration, v1-to-v2 heading harvest, and kee
     defer gpa.free(migrated_man);
     const migrated_hh = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(migrated_hh);
-    try std.testing.expectEqualStrings(man_v6, migrated_man);
+    try std.testing.expectEqualStrings(man_current, migrated_man);
     try std.testing.expectEqualStrings(hh_v2, migrated_hh);
 
     // Subsequent unchanged rebuild reuses both pages and the v2 heading harvest.

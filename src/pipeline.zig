@@ -272,6 +272,9 @@ const DependencyResolver = struct {
     /// the map shared, the whole pass stays linear like every other consumer
     /// of the #726 seam.
     doclink_source_map: ?doclink.SourceNodeMap = null,
+    /// Optional positional HTML fingerprint-material output, one entry per
+    /// scanned page. Material bytes are retain-owned; list storage uses `gpa`.
+    html_link_materials: ?*std.ArrayList([]const u8) = null,
 
     fn deinit(self: *DependencyResolver) void {
         self.scanned_sources.deinit(self.gpa);
@@ -417,15 +420,21 @@ const DependencyResolver = struct {
         if (include_html_links) {
             var references: std.ArrayList([]const u8) = .empty;
             defer references.deinit(self.gpa);
-            try doclink.collectReferencesWithSourceMap(
+            var material_buf: std.ArrayList(u8) = .empty;
+            defer material_buf.deinit(self.gpa);
+            try doclink.collectReferencesAndMaterialWithSourceMap(
                 self.gpa,
                 body,
                 page.source_path,
                 try self.doclinkMap(),
                 &references,
+                if (self.html_link_materials == null) null else &material_buf,
             );
             for (references.items) |id| {
                 try self.appendEdge(from, .{ .type = .page, .value = id }, "html-link");
+            }
+            if (self.html_link_materials) |materials| {
+                try materials.append(self.gpa, try self.retain.dupe(u8, material_buf.items));
             }
         }
         var stack: std.ArrayList([]const u8) = .empty;
@@ -503,6 +512,11 @@ fn resolveDependencies(
 pub const PopulateDependencyOptions = struct {
     quiet: bool = false,
     input_format: identity.InputFormat = .markdown,
+    /// Optional positional output receiving documentation-link resolution
+    /// material for every scanned page, in `nodes` order. Used only by the
+    /// HTML incremental fingerprint; bytes are retain-owned and never emitted
+    /// as IR, graph, or RAG dependency data.
+    html_link_materials: ?*std.ArrayList([]const u8) = null,
     /// Optional preloaded immutable source bytes matching `nodes` positionally
     /// 1:1 (`preloaded[i]` must hold the raw source bytes for `nodes[i]`).
     /// Callers constructing `nodes` from `PageDb.items()` must preserve `PageDb`
@@ -590,6 +604,7 @@ pub fn populateDependencyIndexWithOptions(
         .nodes = nodes,
         .edges = &edges,
         .diagnostics = &diagnostics,
+        .html_link_materials = options.html_link_materials,
     };
     defer resolver.deinit();
 
