@@ -153,7 +153,12 @@ Copy rules:
 Stale cleanup:
 
 - After successful publish, files under published `*.assets/` trees that are not
-  in the live inventory are removed (delete/rename of source assets).
+  in the live inventory are removed when they are truly unrecorded namespace
+  candidates or when a prior committed inventory record at the same path—or at
+  a spelling that resolves to the same runtime file object—still exactly
+  matches the live bytes (delete/rename of source assets). A protected
+  prior-output path whose bytes were replaced is preserved as deployment-owned
+  under the scan victim-selection rule in [html-output.md](html-output.md).
 - Theme-owned `assets/` is never scrubbed by the content-local cleaner.
 - Multi-target isolation is preserved: each target has its own output tree and
   scrub scope.

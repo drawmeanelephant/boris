@@ -5,6 +5,7 @@ const json_out = @import("json_out.zig");
 const cache_mod = @import("cache.zig");
 const graph_mod = @import("graph.zig");
 const sitemap = @import("sitemap.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const page_mod = @import("page.zig");
 
 const DurablePage = page_mod.DurablePage;
@@ -319,7 +320,7 @@ pub const PriorSitemapOwnership = struct {
 };
 
 fn readFileAlloc(io: Io, dir: Io.Dir, path: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var file = try dir.openFile(io, path, .{});
+    var file = try output_cleanup.openFileConfined(io, dir, path);
     defer file.close(io);
     var reader = file.reader(io, &.{});
     return try reader.interface.allocRemaining(allocator, .unlimited);

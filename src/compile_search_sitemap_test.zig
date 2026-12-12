@@ -50,6 +50,7 @@ const timings = @import("timings.zig");
 const compile_stage = @import("compile_stage.zig");
 const compile_cache = @import("compile_cache.zig");
 const compile_heading = @import("compile_heading.zig");
+const head_metadata = @import("head_metadata.zig");
 
 // Byte-identity aliases: bodies below call these bare, exactly as they
 // did when they lived inside compile.zig.
@@ -969,4 +970,241 @@ test "HTML sitemap rejects output ownership collisions and ambiguous multi-targe
         .sitemap_path = "sitemap.xml",
         .site_url = "https://example.test",
     }));
+}
+
+test "sitemap ownership backup rejects a symlinked parent and preserves the outside victim" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sitemap-backup-symlink-parent", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layout.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md", "# Home\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const layout = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "sub/sitemap.xml",
+        .site_url = "https://example.test",
+    });
+    try cwd.access(io, try std.fmt.allocPrint(a, "{s}/sub/sitemap.xml", .{dist}), .{});
+
+    const nested_parent = try std.fmt.allocPrint(a, "{s}/sub", .{dist});
+    try cwd.deleteTree(io, nested_parent);
+    const victim_bytes = "Victim\n";
+    try writeTreeFile(io, work, "victim-dir/sitemap.xml", victim_bytes);
+    cwd.symLink(io, "../victim-dir", nested_parent, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try std.testing.expectError(error.TargetOutputSymlink, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "sitemap.xml",
+        .site_url = "https://example.test",
+    }));
+
+    const victim_path = try std.fmt.allocPrint(a, "{s}/victim-dir/sitemap.xml", .{work});
+    const victim_after = try readFileAlloc(io, cwd, victim_path, gpa);
+    defer gpa.free(victim_after);
+    try std.testing.expectEqualStrings(victim_bytes, victim_after);
+}
+
+test "corrupt sitemap ownership marker cannot move foreign or current output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    const scenarios = [_][]const u8{ "aitemap.xml", "index.html" };
+    for (scenarios, 0..) |marker_path, scenario_index| {
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/corrupt-sitemap-marker-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layout.html", "{{content}}");
+        try writeTreeFile(io, work, "content/index.md", "Home\n");
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const layout = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+
+        _ = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .incremental = true,
+            .quiet = true,
+            .sitemap_path = "sitemap.xml",
+            .site_url = "https://example.test",
+        });
+
+        const victim_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist, marker_path });
+        if (std.mem.eql(u8, marker_path, "aitemap.xml")) {
+            try cwd.writeFile(io, .{ .sub_path = victim_path, .data = "Foreign deployment XML\n" });
+        }
+        const victim_before = try readFileAlloc(io, cwd, victim_path, gpa);
+        defer gpa.free(victim_before);
+
+        const ownership_path = try std.fmt.allocPrint(a, "{s}/.boris-cache/sitemap-output-path", .{dist});
+        const corrupted = try std.fmt.allocPrint(a, "{s}\n", .{marker_path});
+        try cwd.writeFile(io, .{ .sub_path = ownership_path, .data = corrupted });
+
+        _ = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .incremental = true,
+            .quiet = true,
+            .sitemap_path = "new.xml",
+            .site_url = "https://example.test",
+        });
+
+        const victim_after = try readFileAlloc(io, cwd, victim_path, gpa);
+        defer gpa.free(victim_after);
+        try std.testing.expectEqualStrings(victim_before, victim_after);
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/sitemap.xml", .{dist}), .{});
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/new.xml", .{dist}), .{});
+    }
+
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/genuine-sitemap-move-control", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+    try writeTreeFile(io, work, "layout.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const layout = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "sitemap.xml",
+        .site_url = "https://example.test",
+    });
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "new.xml",
+        .site_url = "https://example.test",
+    });
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/sitemap.xml", .{dist}), .{}));
+    try cwd.access(io, try std.fmt.allocPrint(a, "{s}/new.xml", .{dist}), .{});
+}
+
+test "theme scan preserves foreign obsolete sitemap bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    for (0..2) |scenario_index| {
+        const victim_case = scenario_index == 0;
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sitemap-scan-ownership-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "theme/layouts/main.html", "{{content}}");
+        try writeTreeFile(io, work, "theme/assets/css/style.css", "body{}\n");
+        try writeTreeFile(io, work, "content/index.md", "Home\n");
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+        var options: compile.CompileOptions = .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = try std.fmt.allocPrint(a, "{s}/theme/layouts/main.html", .{work}),
+            .incremental = true,
+            .quiet = true,
+            .sitemap_path = "assets/sitemap.xml",
+            .site_url = "https://example.test",
+        };
+        _ = try compileHtmlSite(io, gpa, options);
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/assets/sitemap.xml", .{dist}), .{});
+
+        const foreign_bytes = "Foreign obsolete sitemap replacement\n";
+        if (victim_case) try writeTreeFile(io, work, "dist/assets/sitemap.xml", foreign_bytes);
+        options.sitemap_path = "new.xml";
+        _ = try compileHtmlSite(io, gpa, options);
+
+        if (victim_case) {
+            const victim_after = try kit.readTargetPayload(io, gpa, dist, "assets/sitemap.xml");
+            defer gpa.free(victim_after);
+            try std.testing.expectEqualStrings(foreign_bytes, victim_after);
+        } else {
+            try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/assets/sitemap.xml", .{dist}), .{}));
+        }
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/new.xml", .{dist}), .{});
+    }
+}
+
+test "theme scan preserves foreign retired rss bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    for (0..2) |scenario_index| {
+        const victim_case = scenario_index == 0;
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/rss-scan-ownership-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "theme/layouts/main.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+        try writeTreeFile(io, work, "theme/assets/css/style.css", "body{}\n");
+        try writeTreeFile(io, work, "content/index.md", "---\ntitle: Home\npublished_at: 2026-10-01T00:00:00Z\nsummary: Home summary\n---\n# Home\n");
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+        const head_cfg: head_metadata.Declaration = .{
+            .enabled = true,
+            .base_url = "https://example.test",
+        };
+        var options: compile.CompileOptions = .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = try std.fmt.allocPrint(a, "{s}/theme/layouts/main.html", .{work}),
+            .incremental = true,
+            .quiet = true,
+            .head = &head_cfg,
+            .feed = .{ .path = "assets/rss.xml", .title = "Updates", .description = "News" },
+        };
+        _ = try compileHtmlSite(io, gpa, options);
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/assets/rss.xml", .{dist}), .{});
+
+        const foreign_bytes = "Foreign retired rss replacement\n";
+        if (victim_case) try writeTreeFile(io, work, "dist/assets/rss.xml", foreign_bytes);
+        options.feed = null;
+        _ = try compileHtmlSite(io, gpa, options);
+
+        if (victim_case) {
+            const victim_after = try kit.readTargetPayload(io, gpa, dist, "assets/rss.xml");
+            defer gpa.free(victim_after);
+            try std.testing.expectEqualStrings(foreign_bytes, victim_after);
+        } else {
+            try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/assets/rss.xml", .{dist}), .{}));
+        }
+    }
 }

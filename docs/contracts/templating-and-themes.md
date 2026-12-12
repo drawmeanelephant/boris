@@ -306,10 +306,17 @@ Asset ownership rules:
   shared global cache or another target's directory.
 - When a target uses a **managed theme root** (layout path under
   `…/layouts/<file>.html` with a parent segment), Boris scrubs orphan files
-  under that target's published `assets/` after each successful publish: any
-  file not in the current sorted theme inventory is deleted (covers remove and
-  rename). Empty inventory removes the leftover `assets/` tree. Legacy
-  `layouts/…` (no theme root) does **not** claim or scrub `assets/`.
+  under that target's published `assets/` after each successful publish. A file
+  not in the current sorted theme inventory is deleted when it is a truly
+  unrecorded namespace candidate or when a prior committed inventory record at
+  the same path—or at a spelling that resolves to the same runtime file
+  object—still exactly matches the live bytes; a protected prior-output
+  path whose bytes were replaced is preserved as deployment-owned under the
+  scan victim-selection rule in [html-output.md](html-output.md). This covers
+  genuine remove and rename cleanup without re-deleting foreign replacements.
+  Empty inventory removes the leftover `assets/` tree only when it is actually
+  empty after those decisions. Legacy `layouts/…` (no theme root) does **not**
+  claim or scrub `assets/`.
 - A page output / asset path collision is a preflight usage error. Collision
   uses the portable filesystem key in [identity-and-paths](identity-and-paths.md),
   including folded equality and segment-wise file-vs-directory overlap; the design
