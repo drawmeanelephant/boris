@@ -5231,10 +5231,26 @@ fn mayDeleteLegacyV6RetirementCandidate(
     const inventory = victim_selection.prior_inventory orelse return false;
     const record = output_cleanup.committedArtifactRecord(inventory, .html_page, entry.output_path) orelse return false;
     if (!legacyV6InventoryRecordCorroboratesEntry(entry, record)) return false;
-    return victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => false,
-    };
+    return victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path);
+}
+
+fn preflightLegacyV6RetirementCandidates(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    prior_inventory: ?*const artifact_inventory.Inventory,
+    current_cleanup_paths: []const []const u8,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
+) !void {
+    const lm = legacy_v6_manifest orelse return;
+    var current_outputs = output_cleanup.CurrentOutputs.init(current_cleanup_paths);
+    defer current_outputs.deinit(gpa);
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
+    defer victim_selection.deinit(gpa);
+
+    for (lm.value.entries) |entry| {
+        _ = try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, &victim_selection, entry);
+    }
 }
 
 fn cleanupStaleOutputs(
@@ -5278,7 +5294,11 @@ fn cleanupStaleOutputs(
         for (lm.value.entries) |entry| {
             if (live_paths.contains(entry.output_path)) continue;
             if (!try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, victim_selection, entry)) continue;
-            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch {};
+            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                error.TargetOutputSymlink => return err,
+                else => {},
+            };
         }
     } else if (!options.incremental) {
         // Full rebuild: remove html outputs under dist that are not in this build.
@@ -5799,6 +5819,14 @@ fn compilePagesInner(
 
     const dist_dir = dist_dir_opt.?;
     if (!committed_via_fresh_dir) {
+        try preflightLegacyV6RetirementCandidates(
+            io,
+            gpa,
+            dist_dir,
+            prior_inventory,
+            current_cleanup_paths.items,
+            cache_state.legacy_v6_manifest,
+        );
         try commitStagedTree(
             io,
             gpa,

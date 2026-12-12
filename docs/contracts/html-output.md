@@ -476,6 +476,13 @@ v7 entries remain governed by the current-format cleanup rules; this narrow
 migration rule only prevents the format transition itself from stranding a
 genuinely retired, still inventory-proven page.
 
+An unsafe inspection boundary is not an ownership mismatch. If confined
+inspection of a well-formed, inventory-corroborating candidate reaches a
+symlinked or non-directory parent, migration fails before committing the v7
+cache and inventory. The legacy evidence therefore remains available after the
+operator corrects the path, and a later retry can still retire or preserve the
+candidate under the same proof rules.
+
 A valid target-relative output path in the legacy manifest is also same-run
 protection evidence for the shared victim-selection boundary. It never
 authorizes deletion by itself: when the html-page proof above does not
