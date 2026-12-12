@@ -74,33 +74,42 @@ logical bytes are preserved exactly; any added backslash is representation
 escaping consumed by Markdown, not a semantic rewrite of the suffix.
 
 Recognition follows Oliver's inline-link activation boundary for escaped
-openers, nested inline links, and reference links. An escaped opening bracket
+openers and nested inline links. An escaped opening bracket
 (`\[label](target.md)`) is literal text, not a link candidate. When otherwise
-valid links nest, the inner link is the active one and an outer non-image
+valid inline links nest, the inner link is the active one and an outer non-image
 opener is inactive, so Boris must not rewrite the outer destination as though
-it were the active link. The pre-render scan recognizes full, collapsed, and shortcut reference
-forms when their labels resolve to root-level link-reference definitions in the same
-pre-include body, using Unicode full case folding and whitespace collapse for
-label matching. An unrelated definition therefore does not suppress a valid
-outer inline link, while a resolving nested reference does. Rewriting may be
-more conservative than recognition — multiline labels and labels containing
-Boris wiki-link tokens (which become links before Oliver runs) are left
-byte-for-byte unchanged — but mere include bytes or unrelated bracket shapes
-are not proof of reference activation, and a conservative nonrewrite must not
-make an inactive outer link look active. Include expansion happens after this
-scan, so reference structure introduced by include bytes is outside this
-slice, as are reference definitions inside container blocks when honoring
-them would require Oliver's full block parser. Image destinations are never
-rewritten, although image openers still participate in bracket nesting.
+it were the active link.
+
+The pre-render scan does not recognize reference-style links or link-reference
+definitions. Deciding whether definition-shaped bytes form a valid definition
+requires Markdown block parsing: blank lines, leaf interruptions, and lazy
+container continuations all change the answer. This slice does not duplicate
+Oliver's block parser. Definition-shaped bytes therefore never suppress an
+inline-link candidate in the pre-render scan. Unrelated definitions cannot make
+a valid inline link fail the output audit, but one known pre-existing
+limitation remains: when a nested reference-form link is active in Oliver,
+Boris can still rewrite an inactive outer inline-shaped destination. That
+incorrect rewrite is a pre-existing defect tracked as
+[issue #1264](https://github.com/drawmeanelephant/boris/issues/1264).
+Reference-link fidelity is outside this slice.
+
+Rewriting may be more conservative than recognition — multiline labels and
+labels containing Boris wiki-link tokens (which become links before Oliver
+runs) are left byte-for-byte unchanged. Include bytes and unrelated bracket
+shapes do not activate or suppress links by themselves. Include expansion
+happens after this scan, so reference structure introduced by include bytes is
+outside this slice. Image destinations are never rewritten, although image
+openers still participate in bracket nesting.
 
 For a correctly recognized inline link, destination bytes are not link text;
-for escaped and inactive nested forms, Boris leaves the authored bytes as
-Oliver's literal/non-link structure. Those are the properties that protect
+for escaped and inactive nested inline forms, Boris leaves the authored bytes
+as Oliver's literal/non-link structure. Those are the properties that protect
 heading-derived ids. The incremental heading harvest cache nevertheless does
 not use that reasoning as a substitute for input completeness: it caches
-post-rewrite rendered structure, so its key deliberately includes the canonical
-documentation-link resolution material in addition to the shared content
-digest. Resolution-only changes may therefore reharvest unchanged ids. See
+post-rewrite rendered structure, so its key deliberately composes the shared
+content digest with a fixed-size digest of the canonical documentation-link
+resolution material. Resolution-only changes may therefore reharvest unchanged
+ids. See
 [heading-ids.md](heading-ids.md).
 
 ## Unchanged inputs
@@ -134,7 +143,7 @@ graph.
 Focused unit and HTML integration tests cover nested and root-relative links,
 query/fragment preservation, titles and angle destinations, escaping,
 structure-sensitive entity ids (including unbalanced parentheses and angle
-brackets), inline/reference activation and Unicode label folding, valid labels
-or titles containing include bytes, exclusions, code/fence/raw-HTML boundaries,
-missing targets (including literal `.md` / `.mdx` routes at publication), and
-traversal.
+brackets), escaped and nested inline-link activation, valid labels or titles
+containing include bytes, reference-shaped bytes across blank-line and lazy
+container boundaries, exclusions, code/fence/raw-HTML boundaries, missing
+targets (including literal `.md` / `.mdx` routes at publication), and traversal.

@@ -2144,11 +2144,12 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     const textile_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", textile.adapter_identity);
     try std.testing.expect(!std.mem.eql(u8, &md_digest, &textile_digest));
     const doclink_material = "boris-doclink-resolution-v1";
-    const md_key = cache.computeHeadingHarvestKey(md_digest, doclink_material);
-    const textile_key = cache.computeHeadingHarvestKey(textile_digest, doclink_material);
+    const doclink_digest = cache.computeDoclinkResolutionDigestCounted(doclink_material, null);
+    const md_key = cache.composeHeadingHarvestKey(md_digest, doclink_digest);
+    const textile_key = cache.composeHeadingHarvestKey(textile_digest, doclink_digest);
     try std.testing.expect(!std.mem.eql(u8, &md_key, &textile_key));
 
-    const md_key_hex = cache.hexDigest(md_key);
+    const md_key_hex = cache.hexHeadingHarvestKey(md_key);
     const stale_ids = [_][]const u8{"stale-markdown-only"};
     const stale_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("index", &md_key_hex, &stale_ids));
     var wrong_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
@@ -2162,7 +2163,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
         .entries = &wrong_entries,
     };
 
-    const textile_harvest_keys = [_][32]u8{textile_key};
+    const textile_harvest_keys = [_]cache.HeadingHarvestKey{textile_key};
     var rec_miss = timings.Recorder.init(io);
     const built_miss = try compile_heading.buildSiteHeadingIndex(
         io,
@@ -2192,7 +2193,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try std.testing.expect(!idx_miss.has("index", "stale-markdown-only"));
 
     // Matching Textile adapter digest hits cache (fast_path_hits == 1).
-    const textile_key_hex = cache.hexDigest(textile_key);
+    const textile_key_hex = cache.hexHeadingHarvestKey(textile_key);
     const good_ids = [_][]const u8{"section-one"};
     const good_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("index", &textile_key_hex, &good_ids));
     var good_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
@@ -2271,7 +2272,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
 
     // Cooklang adapter produces a third distinct harvest key for the same bytes.
     const cook_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", cooklang_seam.adapter_identity);
-    const cook_key = cache.computeHeadingHarvestKey(cook_digest, doclink_material);
+    const cook_key = cache.composeHeadingHarvestKey(cook_digest, doclink_digest);
     try std.testing.expect(!std.mem.eql(u8, &cook_key, &md_key));
     try std.testing.expect(!std.mem.eql(u8, &cook_key, &textile_key));
 }

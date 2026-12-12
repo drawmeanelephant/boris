@@ -1976,11 +1976,39 @@ test "documentation links keep valid include and nested-label forms end to end" 
         "<p><a href=\"safe.html\">outer [inner] label</a></p>\n<p>inc</p>\n",
     );
     try expectDoclinkEndToEnd(
-        "exact-reference-control",
-        "[outer [inner] label](target.md)\n\n[inner]: https://inner.test\n",
+        "blank-line-reference-title",
+        "[outer [x] label](target.md)\n\n[x]: https://inner.test \"a\n\nb\"\n",
         null,
         "",
-        "<p>[outer <a href=\"https://inner.test\">inner</a> label](target.md)</p>\n",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<p>[x]: https://inner.test &quot;a</p>\n<p>b&quot;</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "atx-interrupted-reference-title",
+        "[outer [x] label](target.md)\n\n[x]: https://inner.test \"a\n# interrupt\n\"\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<p>[x]: https://inner.test &quot;a</p>\n<h1 id=\"interrupt\">interrupt</h1>\n<p>&quot;</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "blockquote-lazy-continuation",
+        "[outer [x] label](target.md)\n\n> ordinary\n[x]: https://inner.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<blockquote>\n<p>ordinary\n[x]: https://inner.test</p>\n</blockquote>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "list-lazy-continuation",
+        "[outer [x] label](target.md)\n\n- ordinary\n[x]: https://inner.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<ul>\n<li>ordinary\n[x]: https://inner.test</li>\n</ul>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "indented-list-lazy-continuation",
+        "[outer [x] label](target.md)\n\n- ordinary\n  [x]: https://inner.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<ul>\n<li>ordinary\n[x]: https://inner.test</li>\n</ul>\n",
     );
 }
 
@@ -2042,12 +2070,13 @@ test "incremental heading harvest naturally migrates raw v3 content-digest keys"
     const raw_key = cache.hexDigest(cache.computePageContentDigest("safe", target_source, &.{}, "", ""));
     const key_marker = "\"harvest_key\": \"";
     const key_start = std.mem.indexOf(u8, harvest_current, key_marker).? + key_marker.len;
-    const current_key = harvest_current[key_start..][0..64];
+    const key_end = std.mem.indexOfScalarPos(u8, harvest_current, key_start, '"') orelse return error.TestUnexpectedResult;
+    const current_key = harvest_current[key_start..key_end];
     try std.testing.expect(!std.mem.eql(u8, current_key, &raw_key));
     const with_raw_key = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
         harvest_current[0..key_start],
         raw_key,
-        harvest_current[key_start + 64 ..],
+        harvest_current[key_end..],
     });
     defer gpa.free(with_raw_key);
 

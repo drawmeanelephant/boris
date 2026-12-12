@@ -75,43 +75,60 @@ pub fn hashBytes(bytes: []const u8) [32]u8 {
     return digest;
 }
 
-pub const HEADING_HARVEST_KEY_DOMAIN = "boris-heading-harvest:doclink-resolution-v1";
+pub const DOCLINK_DIGEST_DOMAIN = "boris-const:doclink-resolution";
 
-/// Derive the side-cache key for rendered heading harvest. This is a
-/// domain-separated composition of the shared content digest with the exact
-/// canonical documentation-link resolution material that can change rendered
-/// inline Markdown structure. It deliberately is not the raw content digest:
-/// keys written before resolution state was part of the derivation naturally
-/// miss once, while unchanged inputs keep ordinary harvest reuse.
-pub fn computeHeadingHarvestKeyCounted(
-    content_digest: [32]u8,
+/// Documentation-link resolution material is absent when the scanner found no
+/// canonical candidate state. Absence is explicit in the cache key/fingerprint
+/// composition so pages without Markdown documentation links do no resolution
+/// hashing at all; once present, the variable-length material is hashed exactly
+/// once into this fixed-size domain-separated digest.
+pub fn computeDoclinkResolutionDigestCounted(
     doclink_material: []const u8,
     hashed_bytes: ?*u64,
-) [32]u8 {
-    var hasher = Sha256.init(.{});
-    var total: u64 = 0;
-
-    hasher.update(HEADING_HARVEST_KEY_DOMAIN);
-    total += HEADING_HARVEST_KEY_DOMAIN.len;
-
-    updateLen(&hasher, 32);
-    hasher.update(&content_digest);
-    total += 8 + 32;
-
-    updateLen(&hasher, doclink_material.len);
-    hasher.update(doclink_material);
-    total += 8 + doclink_material.len;
-
-    if (hashed_bytes) |hb| hb.* = total;
-
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    return digest;
+) ?[32]u8 {
+    if (doclink_material.len == 0) {
+        if (hashed_bytes) |hb| hb.* = 0;
+        return null;
+    }
+    return constantDigestCounted(DOCLINK_DIGEST_DOMAIN, doclink_material, hashed_bytes);
 }
 
-/// Same as `computeHeadingHarvestKeyCounted` without byte accounting.
-pub fn computeHeadingHarvestKey(content_digest: [32]u8, doclink_material: []const u8) [32]u8 {
-    return computeHeadingHarvestKeyCounted(content_digest, doclink_material, null);
+pub const HEADING_HARVEST_KEY_BYTES = 65;
+pub const HEADING_HARVEST_KEY_HEX_BYTES = HEADING_HARVEST_KEY_BYTES * 2;
+pub const HeadingHarvestKey = [HEADING_HARVEST_KEY_BYTES]u8;
+
+/// Compose the side-cache key for rendered heading harvest from fixed-size
+/// digests. Byte 0 is the explicit presence tag for documentation-link
+/// resolution state, bytes 1..32 are the shared content digest, and bytes
+/// 33..64 are the domain-separated documentation-link resolution digest or zero
+/// bytes when absent. Fixed positions keep those roles unambiguous, so a second
+/// SHA-256 pass would repeat work without adding separation or freshness. Keys
+/// written before resolution state was part of the derivation
+/// naturally miss once, while unchanged inputs keep ordinary harvest reuse.
+pub fn composeHeadingHarvestKey(
+    content_digest: [32]u8,
+    doclink_digest: ?[32]u8,
+) HeadingHarvestKey {
+    var key: HeadingHarvestKey = undefined;
+    key[0] = if (doclink_digest == null) 0 else 1;
+    @memcpy(key[1..33], &content_digest);
+    if (doclink_digest) |digest| {
+        @memcpy(key[33..65], &digest);
+    } else {
+        @memset(key[33..65], 0);
+    }
+    return key;
+}
+
+/// Lowercase hex encoding of a composed heading-harvest key.
+pub fn hexHeadingHarvestKey(key: HeadingHarvestKey) [HEADING_HARVEST_KEY_HEX_BYTES]u8 {
+    const hex_chars = "0123456789abcdef";
+    var out: [HEADING_HARVEST_KEY_HEX_BYTES]u8 = undefined;
+    for (key, 0..) |b, i| {
+        out[i * 2] = hex_chars[b >> 4];
+        out[i * 2 + 1] = hex_chars[b & 0x0f];
+    }
+    return out;
 }
 
 /// Lowercase hex encoding of a 32-byte digest (stable, deterministic).
@@ -242,7 +259,7 @@ pub const PageExtraMaterials = struct {
     relation_material: []const u8 = "",
     output_profile: []const u8 = "",
     head_material: []const u8 = "",
-    doclink_material: []const u8 = "",
+    doclink_digest: ?[32]u8 = null,
 };
 
 /// Compute the deterministic shared digest over a page's heading- and
@@ -375,9 +392,9 @@ pub fn computePageFingerprintFromDigestsCounted(
     hasher.update(extra.head_material);
     total += extra.head_material.len + 8;
 
-    updateLen(&hasher, extra.doclink_material.len);
-    hasher.update(extra.doclink_material);
-    total += extra.doclink_material.len + 8;
+    if (extra.doclink_digest) |digest| {
+        updateConstantDigest(&hasher, DOCLINK_DIGEST_DOMAIN, digest, &total);
+    }
 
     // 5. Layout bytes digest (build-constant; hashed once per build)
     updateConstantDigest(&hasher, LAYOUT_DIGEST_DOMAIN, layout_digest, &total);
@@ -853,12 +870,14 @@ test "shared content digest tracks heading inputs and stays invariant across lay
     const fp_rel = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .relation_material = "rel" }, layout_dig_1, "nav-1", theme_dig_1, null);
     const fp_prof = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .output_profile = "xhtml" }, layout_dig_1, "nav-1", theme_dig_1, null);
     const fp_head = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .head_material = "<link>" }, layout_dig_1, "nav-1", theme_dig_1, null);
+    const fp_doclink = computePageFingerprintFromDigestsCounted("default", "layouts/main.html", base, .{ .doclink_digest = constantDigest(DOCLINK_DIGEST_DOMAIN, "resolved") }, layout_dig_1, "nav-1", theme_dig_1, null);
     try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_layout));
     try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_nav));
     try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_theme));
     try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_rel));
     try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_prof));
     try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_head));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &fp_doclink));
 }
 
 test "layout, nav, and theme changes invalidate constant-digest fingerprints" {
@@ -1155,15 +1174,27 @@ test "getAffectedPages deduplicates synthetic duplicate node ids" {
     try std.testing.expectEqualStrings("dup", affected[0]);
 }
 
-test "heading harvest keys are domain-separated and track doclink resolution" {
+test "heading harvest keys compose fixed digests and track doclink resolution" {
     const content = computePageContentDigest("id", "source", &.{}, "", "");
-    const empty_key = computeHeadingHarvestKey(content, "");
-    const missing_key = computeHeadingHarvestKey(content, "missing");
-    const resolved_key = computeHeadingHarvestKey(content, "resolved");
-    const repeat_key = computeHeadingHarvestKey(content, "resolved");
+    const empty_key = composeHeadingHarvestKey(content, null);
+    const missing_digest = computeDoclinkResolutionDigestCounted("missing", null);
+    const resolved_digest = computeDoclinkResolutionDigestCounted("resolved", null);
+    const missing_key = composeHeadingHarvestKey(content, missing_digest);
+    const resolved_key = composeHeadingHarvestKey(content, resolved_digest);
+    const repeat_key = composeHeadingHarvestKey(content, resolved_digest);
 
-    try std.testing.expect(!std.mem.eql(u8, &content, &empty_key));
+    try std.testing.expectEqual(@as(u8, 0), empty_key[0]);
+    try std.testing.expectEqualSlices(u8, &content, empty_key[1..33]);
+    try std.testing.expectEqual(@as(u8, 1), missing_key[0]);
+    try std.testing.expectEqualSlices(u8, &missing_digest.?, missing_key[33..65]);
     try std.testing.expect(!std.mem.eql(u8, &empty_key, &missing_key));
     try std.testing.expect(!std.mem.eql(u8, &missing_key, &resolved_key));
     try std.testing.expectEqualSlices(u8, &resolved_key, &repeat_key);
+
+    var empty_hashed: u64 = 1;
+    try std.testing.expect(computeDoclinkResolutionDigestCounted("", &empty_hashed) == null);
+    try std.testing.expectEqual(@as(u64, 0), empty_hashed);
+    var resolved_hashed: u64 = 0;
+    _ = computeDoclinkResolutionDigestCounted("resolved", &resolved_hashed);
+    try std.testing.expectEqual(@as(u64, DOCLINK_DIGEST_DOMAIN.len + 8 + "resolved".len), resolved_hashed);
 }

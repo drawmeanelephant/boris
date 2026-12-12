@@ -2318,7 +2318,7 @@ fn buildSiteHeadingIndex(
     shared: *const SharedCompileState,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
-    harvest_keys: ?[]const [32]u8,
+    harvest_keys: ?[]const cache.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
@@ -3717,7 +3717,7 @@ const VerifiedPageOutput = struct {
 
 const FingerprintPlan = struct {
     fingerprints: [][]const u8,
-    harvest_keys: [][32]u8,
+    harvest_keys: []cache.HeadingHarvestKey,
     is_dirty: []bool,
     verified_outputs: []VerifiedPageOutput,
     /// Fragment-bearing wiki hits captured during the fingerprint scan,
@@ -3750,7 +3750,7 @@ const FingerprintPlan = struct {
 const PageFingerprint = struct {
     hex: []u8,
     content_digest: [32]u8,
-    harvest_key: [32]u8,
+    harvest_key: cache.HeadingHarvestKey,
     body_offset: usize,
     line_base: u32,
     hashed: u64,
@@ -3908,6 +3908,14 @@ fn fingerprintPage(
         adapterIdentity(options.input_format),
         &content_hashed,
     );
+    // Canonical documentation-link resolution material is variable-length, so
+    // hash it exactly once per page. The fixed-size digest is then reused by
+    // both the outer page fingerprint and the heading-harvest key composition.
+    var doclink_hashed: u64 = 0;
+    const doclink_digest = cache.computeDoclinkResolutionDigestCounted(
+        shared.doclink_materials.items[page_idx],
+        &doclink_hashed,
+    );
     var fp_hashed: u64 = 0;
     const fp_bytes = cache.computePageFingerprintFromDigestsCounted(
         options.target_name,
@@ -3917,19 +3925,14 @@ fn fingerprintPage(
             .relation_material = relation_material,
             .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
             .head_material = head_material,
-            .doclink_material = shared.doclink_materials.items[page_idx],
+            .doclink_digest = doclink_digest,
         },
         layout_digest,
         nav_material,
         theme_digest,
         &fp_hashed,
     );
-    var harvest_hashed: u64 = 0;
-    const harvest_key = cache.computeHeadingHarvestKeyCounted(
-        content_digest,
-        shared.doclink_materials.items[page_idx],
-        &harvest_hashed,
-    );
+    const harvest_key = cache.composeHeadingHarvestKey(content_digest, doclink_digest);
     const hex = try fingerprintHex(fp_bytes, gpa);
     return .{
         .hex = hex,
@@ -3937,7 +3940,7 @@ fn fingerprintPage(
         .harvest_key = harvest_key,
         .body_offset = body_offset,
         .line_base = fail_line_base,
-        .hashed = content_hashed + fp_hashed + harvest_hashed,
+        .hashed = content_hashed + fp_hashed + doclink_hashed,
     };
 }
 
@@ -4101,7 +4104,7 @@ fn computeFingerprintsAndDirty(
         gpa.free(fingerprints);
     }
 
-    const harvest_keys = try gpa.alloc([32]u8, db.len());
+    const harvest_keys = try gpa.alloc(cache.HeadingHarvestKey, db.len());
     errdefer gpa.free(harvest_keys);
 
     const is_dirty = try gpa.alloc(bool, db.len());
@@ -5261,7 +5264,7 @@ fn runHeadingHarvest(
     shared: *const SharedCompileState,
     site: *const FrozenSite,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest),
-    harvest_keys: ?[]const [32]u8,
+    harvest_keys: ?[]const cache.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     include_cache: ?*include_mod.IncludeCache,
 ) !HeadingIndexes {

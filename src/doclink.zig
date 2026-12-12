@@ -9,7 +9,6 @@ const std = @import("std");
 const graph_mod = @import("graph.zig");
 const identity = @import("identity.zig");
 const include_mod = @import("include.zig");
-const unicode_caseless_tables = @import("unicode_caseless_tables.zig");
 
 pub const Options = struct {
     nodes: []const graph_mod.Node,
@@ -137,518 +136,11 @@ fn blankLineAt(body: []const u8, index: usize) bool {
     return i >= body.len or body[i] == '\n' or body[i] == '\r';
 }
 
-const ReferenceDefinitionRange = struct {
-    start: usize,
-    end: usize,
-};
-
-const ReferenceDefinitions = struct {
-    map: std.StringHashMapUnmanaged(void) = .{},
-    ranges: std.ArrayList(ReferenceDefinitionRange) = .empty,
-    max_key_len: usize = 0,
-};
-
-const ParsedReferenceDefinition = struct {
-    label: []const u8,
-    start: usize,
-    end: usize,
-};
-
-const ScannedReferenceLabel = struct {
-    content: []const u8,
-    after: usize,
-};
-
-const ContainerPrefix = struct {
-    content_start: usize,
-    depth: usize,
-    key: u64,
-    starts_list_item: bool,
-    blank_content: bool,
-};
-
-fn fnvMixByte(hash: *u64, b: u8) void {
-    hash.* = (hash.* ^ b) *% 1099511628211;
-}
-
-fn listMarkerEnd(body: []const u8, start: usize) ?usize {
-    if (start >= body.len) return null;
-    if (body[start] == '-' or body[start] == '+' or body[start] == '*') {
-        const after = start + 1;
-        if (after < body.len and (body[after] == ' ' or body[after] == '\t')) return after;
-        return null;
-    }
-    var digits = start;
-    while (digits < body.len and digits - start < 9 and std.ascii.isDigit(body[digits])) : (digits += 1) {}
-    if (digits == start or digits >= body.len) return null;
-    if (body[digits] != '.' and body[digits] != ')') return null;
-    const after = digits + 1;
-    if (after < body.len and (body[after] == ' ' or body[after] == '\t')) return after;
-    return null;
-}
-
-/// Strip simple blockquote/list container markers for one physical line.
-/// This is deliberately limited to markers present on that line; multiline
-/// container membership remains Oliver's block-parser responsibility.
-fn containerPrefixAt(body: []const u8, line_start: usize) ContainerPrefix {
-    var i = line_start;
-    var depth: usize = 0;
-    var starts_list_item = false;
-    var key: u64 = 14695981039346656037;
-
-    while (depth < 16) {
-        var p = i;
-        var spaces: usize = 0;
-        while (p < body.len and spaces < 4 and body[p] == ' ') : (p += 1) spaces += 1;
-        if (spaces > 3 or p >= body.len) break;
-
-        if (body[p] == '>') {
-            p += 1;
-            if (p < body.len and (body[p] == ' ' or body[p] == '\t')) p += 1;
-            i = p;
-            depth += 1;
-            fnvMixByte(&key, '>');
-            continue;
-        }
-
-        if (listMarkerEnd(body, p)) |after_marker| {
-            var q = after_marker;
-            while (q < body.len and (body[q] == ' ' or body[q] == '\t')) : (q += 1) {}
-            i = q;
-            depth += 1;
-            starts_list_item = true;
-            fnvMixByte(&key, 'L');
-            fnvMixByte(&key, body[after_marker - 1]);
-            continue;
-        }
-        break;
-    }
-    fnvMixByte(&key, @intCast(depth));
-
-    var blank_scan = i;
-    const content_end = lineContentEnd(body, i);
-    while (blank_scan < content_end and (body[blank_scan] == ' ' or body[blank_scan] == '\t')) : (blank_scan += 1) {}
-    return .{
-        .content_start = i,
-        .depth = depth,
-        .key = key,
-        .starts_list_item = starts_list_item,
-        .blank_content = blank_scan == content_end,
-    };
-}
-
-fn indentedStart(body: []const u8, index: usize) ?usize {
-    var i = index;
-    var spaces: usize = 0;
-    while (i < body.len and spaces < 4 and body[i] == ' ') : (i += 1) spaces += 1;
-    return if (spaces <= 3) i else null;
-}
-
-fn atxHeadingAt(body: []const u8, index: usize) bool {
-    var i = indentedStart(body, index) orelse return false;
-    var hashes: usize = 0;
-    while (i < body.len and body[i] == '#' and hashes < 7) : (i += 1) hashes += 1;
-    if (hashes == 0 or hashes > 6) return false;
-    if (i >= body.len) return true;
-    return body[i] == ' ' or body[i] == '\t' or body[i] == '\n' or body[i] == '\r';
-}
-
-fn thematicBreakAt(body: []const u8, index: usize) bool {
-    const start = indentedStart(body, index) orelse return false;
-    if (start >= body.len) return false;
-    const marker = body[start];
-    if (marker != '-' and marker != '_' and marker != '*') return false;
-    var count: usize = 0;
-    var i = start;
-    const end = lineContentEnd(body, index);
-    while (i < end) : (i += 1) {
-        if (body[i] == marker) {
-            count += 1;
-        } else if (body[i] != ' ' and body[i] != '\t') {
-            return false;
-        }
-    }
-    return count >= 3;
-}
-
-fn obviousLeafBoundaryAt(body: []const u8, index: usize) bool {
-    return atxHeadingAt(body, index) or thematicBreakAt(body, index);
-}
-
-fn isReferenceLabelWhitespace(b: u8) bool {
-    return b == ' ' or b == '\t' or b == '\n' or b == '\r';
-}
-
-fn decodeUtf8At(bytes: []const u8, index: usize) struct { cp: u21, len: usize } {
-    const first = bytes[index];
-    if (first < 0x80) return .{ .cp = first, .len = 1 };
-    const len = std.unicode.utf8ByteSequenceLength(first) catch return .{ .cp = first, .len = 1 };
-    if (index + len > bytes.len) return .{ .cp = first, .len = 1 };
-    const cp = std.unicode.utf8Decode(bytes[index .. index + len]) catch return .{ .cp = first, .len = 1 };
-    return .{ .cp = cp, .len = len };
-}
-
-fn lookupUnicodeCaseFold(cp: u21) ?[]const u21 {
-    // Boris's filesystem table adds U+0131 -> U+0069 as an NTFS portability
-    // supplement. CommonMark uses only the Unicode full case fold, so that
-    // one filesystem-specific entry is not part of reference-label matching.
-    if (cp == 0x0131) return null;
-    var lo: usize = 0;
-    var hi: usize = unicode_caseless_tables.case_fold_index.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const entry = unicode_caseless_tables.case_fold_index[mid];
-        if (entry.cp < cp) {
-            lo = mid + 1;
-        } else if (entry.cp > cp) {
-            hi = mid;
-        } else {
-            return unicode_caseless_tables.case_fold_data[entry.offset..][0..entry.len];
-        }
-    }
-    return null;
-}
-
-fn appendNormalizedLabelByte(
-    buf: []u8,
-    len: *usize,
-    solid: *usize,
-    previous_whitespace: *bool,
-    limit: usize,
-    b: u8,
-) error{LabelTooLong}!void {
-    if (isReferenceLabelWhitespace(b)) {
-        if (!previous_whitespace.*) {
-            if (len.* < buf.len) {
-                buf[len.*] = ' ';
-                len.* += 1;
-            }
-            previous_whitespace.* = true;
-        }
-        return;
-    }
-    if (len.* >= buf.len) return error.LabelTooLong;
-    buf[len.*] = b;
-    len.* += 1;
-    previous_whitespace.* = false;
-    solid.* = len.*;
-    if (solid.* > limit) return error.LabelTooLong;
-}
-
-fn appendNormalizedLabelCodepoint(
-    buf: []u8,
-    len: *usize,
-    solid: *usize,
-    previous_whitespace: *bool,
-    limit: usize,
-    cp: u21,
-) error{LabelTooLong}!void {
-    var encoded: [4]u8 = undefined;
-    if (lookupUnicodeCaseFold(cp)) |folded| {
-        for (folded) |folded_cp| {
-            const n = std.unicode.utf8Encode(folded_cp, &encoded) catch unreachable;
-            for (encoded[0..n]) |b| try appendNormalizedLabelByte(buf, len, solid, previous_whitespace, limit, b);
-        }
-        return;
-    }
-    const n = std.unicode.utf8Encode(cp, &encoded) catch unreachable;
-    for (encoded[0..n]) |b| try appendNormalizedLabelByte(buf, len, solid, previous_whitespace, limit, b);
-}
-
-/// Normalize a reference label as Oliver/CommonMark does: Unicode full case
-/// folding, then strip and collapse spaces, tabs, and line endings. Returns
-/// null when the normalized form provably exceeds `limit` bytes.
-fn normalizeReferenceLabel(allocator: std.mem.Allocator, label: []const u8, limit: usize) !?[]const u8 {
-    const allocation_len = @min(limit +| 8, label.len *| 12 +| 8);
-    const buf = try allocator.alloc(u8, allocation_len);
-    var len: usize = 0;
-    var solid: usize = 0;
-    var previous_whitespace = true;
-    var i: usize = 0;
-    while (i < label.len) {
-        const decoded = decodeUtf8At(label, i);
-        appendNormalizedLabelCodepoint(buf, &len, &solid, &previous_whitespace, limit, decoded.cp) catch return null;
-        i += decoded.len;
-    }
-    return buf[0..solid];
-}
-
-fn lineContentEnd(body: []const u8, start: usize) usize {
-    const end = lineEnd(body, start);
-    if (end > start and body[end - 1] == '\r') return end - 1;
-    return end;
-}
-
-fn nextLineAfter(body: []const u8, position: usize) usize {
-    const end = lineEnd(body, position);
-    return if (end < body.len) end + 1 else body.len;
-}
-
-fn skipDefinitionWhitespace(body: []const u8, index: usize) ?usize {
-    var i = index;
-    var seen_eol = false;
-    while (i < body.len) : (i += 1) {
-        const b = body[i];
-        if (b == ' ' or b == '\t') continue;
-        if (b == '\n' or b == '\r') {
-            if (seen_eol) return null;
-            seen_eol = true;
-            if (b == '\r' and i + 1 < body.len and body[i + 1] == '\n') i += 1;
-            continue;
-        }
-        break;
-    }
-    return i;
-}
-
-fn scanReferenceDefinitionLabel(body: []const u8, start: usize) ?ScannedReferenceLabel {
-    if (start >= body.len or body[start] != '[') return null;
-    var p = start + 1;
-    var has_nonspace = false;
-    var count: usize = 0;
-    while (p < body.len) : (p += 1) {
-        const b = body[p];
-        if (b == ']' and !isEscaped(body, p)) {
-            if (!has_nonspace) return null;
-            return .{ .content = body[start + 1 .. p], .after = p + 1 };
-        }
-        if (b == '[' and !isEscaped(body, p)) return null;
-        if (b == '\n' and p + 1 < body.len and blankLineAt(body, p + 1)) return null;
-        if (!isReferenceLabelWhitespace(b)) has_nonspace = true;
-        count += 1;
-        if (count > 999) return null;
-    }
-    return null;
-}
-
-fn scanInlineReferenceLabel(body: []const u8, start: usize) ?ScannedReferenceLabel {
-    return scanReferenceDefinitionLabel(body, start);
-}
-
-fn scanReferenceBareDestination(body: []const u8, start: usize) ?usize {
-    var p = start;
-    var depth: usize = 0;
-    while (p < body.len) : (p += 1) {
-        if (p - start > max_link_scan_bytes) return null;
-        const b = body[p];
-        if (b == ' ' or b < 0x20 or b == 0x7f) break;
-        if (b == '\\' and p + 1 < body.len and std.ascii.isPunctuation(body[p + 1])) {
-            p += 1;
-            continue;
-        }
-        if (b == '(') {
-            depth += 1;
-            if (depth > max_destination_depth) return null;
-        } else if (b == ')') {
-            if (depth == 0) return null;
-            depth -= 1;
-        }
-    }
-    if (p == start or depth != 0) return null;
-    return p;
-}
-
-fn scanReferenceAngleDestination(body: []const u8, start: usize) ?usize {
-    var p = start + 1;
-    while (p < body.len) : (p += 1) {
-        if (p - start - 1 > max_link_scan_bytes) return null;
-        const b = body[p];
-        if (b == '\n' or b == '\r') return null;
-        if (b == '<' and !isEscaped(body, p)) return null;
-        if (b == '>' and !isEscaped(body, p)) return p + 1;
-    }
-    return null;
-}
-
-fn validReferenceTitleTail(body: []const u8, title_start: usize) ?usize {
-    const opener = body[title_start];
-    const closing = if (opener == '(') ')' else opener;
-    const title_end = findTitleEnd(body, title_start, closing) orelse return null;
-    const title_line_end = lineContentEnd(body, title_end);
-    var p = title_end;
-    while (p < title_line_end and (body[p] == ' ' or body[p] == '\t')) : (p += 1) {}
-    return if (p == title_line_end) title_line_end else null;
-}
-
-/// Validate the bytes after a reference destination and return the content
-/// end of the definition's last line. Junk on the destination line makes the
-/// definition malformed. A malformed title on the following line is ordinary
-/// paragraph text and does not invalidate the destination-only definition.
-fn scanReferenceDefinitionTail(body: []const u8, dest_end: usize) ?usize {
-    const dest_line_end = lineContentEnd(body, dest_end);
-    var p = dest_end;
-    var separated = false;
-    while (p < dest_line_end and (body[p] == ' ' or body[p] == '\t')) : (p += 1) separated = true;
-    if (p < dest_line_end) {
-        if (separated and (body[p] == '"' or body[p] == '\'' or body[p] == '(')) {
-            return validReferenceTitleTail(body, p);
-        }
-        return null;
-    }
-
-    const newline = lineEnd(body, dest_end);
-    if (newline < body.len) {
-        var next = newline + 1;
-        var spaces: usize = 0;
-        while (next < body.len and spaces < 4 and body[next] == ' ') : (next += 1) spaces += 1;
-        if (spaces <= 3 and next < body.len and
-            (body[next] == '"' or body[next] == '\'' or body[next] == '('))
-        {
-            if (validReferenceTitleTail(body, next)) |title_end| return title_end;
-        }
-    }
-    return dest_line_end;
-}
-
-fn parseReferenceDefinition(body: []const u8, line_start: usize, content_start: usize) ?ParsedReferenceDefinition {
-    var i = content_start;
-    var spaces: usize = 0;
-    while (i < body.len and spaces < 4 and body[i] == ' ') : (i += 1) spaces += 1;
-    if (spaces > 3 or i >= body.len or body[i] != '[') return null;
-
-    const label = scanReferenceDefinitionLabel(body, i) orelse return null;
-    if (label.after >= body.len or body[label.after] != ':') return null;
-    const dest_start = skipDefinitionWhitespace(body, label.after + 1) orelse return null;
-    if (dest_start >= body.len) return null;
-    const dest_end = if (body[dest_start] == '<')
-        scanReferenceAngleDestination(body, dest_start) orelse return null
-    else
-        scanReferenceBareDestination(body, dest_start) orelse return null;
-    const end = scanReferenceDefinitionTail(body, dest_end) orelse return null;
-    return .{ .label = label.content, .start = line_start, .end = end };
-}
-
-fn collectReferenceDefinitions(allocator: std.mem.Allocator, body: []const u8) !ReferenceDefinitions {
-    var definitions: ReferenceDefinitions = .{};
-    var container_states: std.AutoHashMapUnmanaged(u64, bool) = .empty;
-    var line: usize = 0;
-    var fence_ch: u8 = 0;
-    var fence_run: usize = 0;
-    var html_block = false;
-    var root_at_paragraph_start = true;
-
-    while (line < body.len) {
-        const prefix = containerPrefixAt(body, line);
-        if (html_block and blankLineAt(body, line)) html_block = false;
-        if (prefix.blank_content) {
-            root_at_paragraph_start = true;
-            container_states.clearRetainingCapacity();
-            line = nextLineAfter(body, line);
-            continue;
-        }
-        if (fenceAt(body, line)) |f| {
-            root_at_paragraph_start = true;
-            container_states.clearRetainingCapacity();
-            if (fence_ch == 0) {
-                fence_ch = f.ch;
-                fence_run = f.run;
-            } else if (f.ch == fence_ch and f.run >= fence_run) {
-                fence_ch = 0;
-                fence_run = 0;
-            }
-            line = nextLineAfter(body, line);
-            continue;
-        }
-        if (fence_ch != 0) {
-            line = nextLineAfter(body, line);
-            continue;
-        }
-        if (html_block) {
-            line = nextLineAfter(body, line);
-            continue;
-        }
-        if (blockHtmlAt(body, line) and !componentTagAt(body, line)) {
-            root_at_paragraph_start = true;
-            container_states.clearRetainingCapacity();
-            html_block = true;
-            line = nextLineAfter(body, line);
-            continue;
-        }
-
-        var container_state: ?*bool = null;
-        if (prefix.depth > 0) {
-            const gop = try container_states.getOrPut(allocator, prefix.key);
-            if (!gop.found_existing) gop.value_ptr.* = false;
-            if (prefix.starts_list_item) gop.value_ptr.* = false;
-            container_state = gop.value_ptr;
-        }
-
-        var accepted = false;
-        var definition_shaped = false;
-        var advance = nextLineAfter(body, line);
-        if (parseReferenceDefinition(body, line, prefix.content_start)) |definition| {
-            definition_shaped = true;
-            const valid_container_shape = prefix.depth == 0 or definition.end == lineContentEnd(body, line);
-            const at_paragraph_start = if (prefix.depth == 0)
-                root_at_paragraph_start
-            else
-                !(container_state.?.*);
-            if (valid_container_shape and at_paragraph_start) {
-                if (try normalizeReferenceLabel(allocator, definition.label, 999 * 12)) |key| {
-                    const gop = try definitions.map.getOrPut(allocator, key);
-                    if (!gop.found_existing) definitions.max_key_len = @max(definitions.max_key_len, key.len);
-                }
-                try definitions.ranges.append(allocator, .{ .start = definition.start, .end = definition.end });
-                accepted = true;
-            }
-            advance = nextLineAfter(body, definition.end);
-        }
-
-        const leaf_boundary = obviousLeafBoundaryAt(body, prefix.content_start);
-        if (prefix.depth == 0) {
-            root_at_paragraph_start = accepted or leaf_boundary;
-        } else {
-            container_state.?.* = !accepted and !leaf_boundary;
-            root_at_paragraph_start = true;
-        }
-        line = advance;
-    }
-    return definitions;
-}
-
-fn resolveReferenceLabel(
-    allocator: std.mem.Allocator,
-    definitions: *const ReferenceDefinitions,
-    label: []const u8,
-) !bool {
-    if (definitions.map.count() == 0) return false;
-    const key = (try normalizeReferenceLabel(allocator, label, definitions.max_key_len)) orelse return false;
-    return definitions.map.contains(key);
-}
-
-/// Return the byte position after a reference link/image formed by this
-/// closer, or null when no definition makes it one. This implements the
-/// activation half of CommonMark's full, collapsed, and shortcut reference
-/// forms; Boris still rewrites only inline `.md` destinations.
-fn referenceFormEnd(
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    opener: usize,
-    closer: usize,
-    definitions: *const ReferenceDefinitions,
-) !?usize {
-    if (definitions.map.count() == 0) return null;
-    const text = body[opener + 1 .. closer];
-    const close_end = closer + 1;
-    if (close_end < body.len and body[close_end] == '[') {
-        if (close_end + 1 < body.len and body[close_end + 1] == ']') {
-            if (try resolveReferenceLabel(allocator, definitions, text)) return close_end + 2;
-            return null;
-        }
-        if (scanInlineReferenceLabel(body, close_end)) |label| {
-            if (try resolveReferenceLabel(allocator, definitions, label.content)) return label.after;
-        }
-        return null;
-    }
-    if (try resolveReferenceLabel(allocator, definitions, text)) return close_end;
-    return null;
-}
-
 /// Inline-link recognition is used for activation even when Boris declines
 /// the rewrite. Rewriting itself remains conservative for multiline labels
 /// and labels containing Boris wiki-link tokens (which become links before
-/// Oliver runs); reference-form nesting is handled by activation tracking
-/// rather than by rejecting every bracket-shaped label.
+/// Oliver runs). Reference-form activation is outside this scanner because it
+/// requires Markdown block parsing.
 fn rewriteCandidateEligible(body: []const u8, opener: usize, closer: usize) bool {
     const label_span = body[opener..closer];
     if (std.mem.indexOfAny(u8, label_span, "\r\n") != null) return false;
@@ -1013,7 +505,7 @@ fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, byte
     try out.appendSlice(allocator, bytes);
 }
 
-fn scanDestinations(allocator: std.mem.Allocator, body: []const u8, visitor: anytype) !void {
+fn scanDestinations(body: []const u8, visitor: anytype) !void {
     var i: usize = 0;
     var fence_ch: u8 = 0;
     var fence_run: usize = 0;
@@ -1022,20 +514,8 @@ fn scanDestinations(allocator: std.mem.Allocator, body: []const u8, visitor: any
     var openers: [max_bracket_depth]BracketOpener = undefined;
     var opener_count: usize = 0;
     var newest_link_opener: ?usize = null;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const definitions = try collectReferenceDefinitions(arena.allocator(), body);
-    var definition_index: usize = 0;
 
     while (i < body.len) {
-        while (definition_index < definitions.ranges.items.len and i >= definitions.ranges.items[definition_index].end) definition_index += 1;
-        if (definition_index < definitions.ranges.items.len and
-            i >= definitions.ranges.items[definition_index].start and
-            i < definitions.ranges.items[definition_index].end)
-        {
-            i = definitions.ranges.items[definition_index].end;
-            continue;
-        }
         if (atLineStart(body, i)) {
             if (blankLineAt(body, i)) opener_count = 0;
             if (html_block) {
@@ -1150,13 +630,6 @@ fn scanDestinations(allocator: std.mem.Allocator, body: []const u8, visitor: any
                     continue;
                 }
             }
-            if (try referenceFormEnd(arena.allocator(), body, opener.position, i, &definitions)) |reference_end| {
-                if (!opener.image) {
-                    newest_link_opener = if (newest_link_opener) |prior| @max(prior, opener.position) else opener.position;
-                }
-                i = reference_end;
-                continue;
-            }
             i += 1;
             continue;
         }
@@ -1204,7 +677,6 @@ pub fn collectReferencesAndMaterialWithSourceMap(
     material_out: ?*std.ArrayList(u8),
 ) !void {
     if (source_map.count() == 0 and material_out == null) return;
-    if (material_out) |material| try material.appendSlice(allocator, "boris-doclink-resolution-v1");
 
     const Visitor = struct {
         allocator: std.mem.Allocator,
@@ -1220,6 +692,7 @@ pub fn collectReferencesAndMaterialWithSourceMap(
             if (!try resolveDestinationSourcePath(self.allocator, self.body[dest.start..dest.end], self.source_path, &resolved)) return;
             const node = self.source_map.get(resolved.bytes());
             if (self.material_out) |material| {
+                if (material.items.len == 0) try material.appendSlice(self.allocator, "boris-doclink-resolution-v1");
                 try appendLenPrefixed(material, self.allocator, resolved.bytes());
                 if (node) |n| {
                     try material.append(self.allocator, 1);
@@ -1242,7 +715,7 @@ pub fn collectReferencesAndMaterialWithSourceMap(
         .references = references,
         .material_out = material_out,
     };
-    try scanDestinations(allocator, body, &visitor);
+    try scanDestinations(body, &visitor);
 }
 
 pub fn rewrite(allocator: std.mem.Allocator, body: []const u8, options: Options) ![]u8 {
@@ -1297,7 +770,7 @@ pub fn rewriteWithSourceMap(
         .source_map = source_map,
         .out = &out,
     };
-    try scanDestinations(allocator, body, &visitor);
+    try scanDestinations(body, &visitor);
     try out.appendSlice(allocator, body[visitor.copy_from..]);
     return try out.toOwnedSlice(allocator);
 }
@@ -1455,24 +928,8 @@ test "documentation links match Oliver recognition for escaped, nested, and ordi
             .html = "<h1 id=\"outer-innertargetmd\">[outer <a href=\"https://example.test\">inner</a>](target.md)</h1>\n",
         },
         .{
-            .body = "# [outer [inner]](target.md)\n\n[inner]: https://example.test\n",
-            .html = "<h1 id=\"outer-innertargetmd\">[outer <a href=\"https://example.test\">inner</a>](target.md)</h1>\n",
-        },
-        .{
-            .body = "[outer [inner]](target.md)\n\n[inner\n]: https://example.test\n",
-            .html = "<p>[outer <a href=\"https://example.test\">inner</a>](target.md)</p>\n",
-        },
-        .{
             .body = "[outer [inner] label](target.md)\n\n[x]: https://x.test\n",
             .html = "<p><a href=\"safe.html\">outer [inner] label</a></p>\n",
-        },
-        .{
-            .body = "[outer [inner] label](target.md)\n\n[INNER]: https://inner.test\n",
-            .html = "<p>[outer <a href=\"https://inner.test\">inner</a> label](target.md)</p>\n",
-        },
-        .{
-            .body = "[outer [ẞ] label](target.md)\n\n[ss]: https://inner.test\n",
-            .html = "<p>[outer <a href=\"https://inner.test\">ẞ</a> label](target.md)</p>\n",
         },
         .{
             .body = "# [l](target.md)\n",
@@ -1490,55 +947,27 @@ test "documentation links match Oliver recognition for escaped, nested, and ordi
     }
 }
 
-fn expectReferenceActivationRewrite(body: []const u8, expected: []const u8) !void {
+test "documentation link resolution material stays empty without candidates" {
     const gpa = std.testing.allocator;
     const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
-    const rewritten = try rewrite(gpa, body, .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
-    defer gpa.free(rewritten);
-    try std.testing.expectEqualStrings(expected, rewritten);
-}
+    var map = try buildSourceNodeMap(gpa, &nodes);
+    defer map.deinit(gpa);
+    var references: std.ArrayList([]const u8) = .empty;
+    defer references.deinit(gpa);
+    var material: std.ArrayList(u8) = .empty;
+    defer material.deinit(gpa);
 
-test "documentation links use reference-form activation without over-trusting definition-shaped text" {
-    try expectReferenceActivationRewrite(
-        "[outer [inner][inner]](target.md)\n\n[inner]: https://inner.test\n",
-        "[outer [inner][inner]](target.md)\n\n[inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner][]](target.md)\n\n[inner]: https://inner.test\n",
-        "[outer [inner][]](target.md)\n\n[inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner](not a link)](target.md)\n\n[inner]: https://inner.test\n",
-        "[outer [inner](not a link)](target.md)\n\n[inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\nordinary text\n[inner]: https://inner.test\n",
-        "[outer [inner] label](safe.html)\n\nordinary text\n[inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\n> [inner]: https://inner.test\n",
-        "[outer [inner] label](target.md)\n\n> [inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\n- [inner]: https://inner.test\n",
-        "[outer [inner] label](target.md)\n\n- [inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\n> ordinary text\n> [inner]: https://inner.test\n",
-        "[outer [inner] label](safe.html)\n\n> ordinary text\n> [inner]: https://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\n[inner]:\nhttps://inner.test\n",
-        "[outer [inner] label](target.md)\n\n[inner]:\nhttps://inner.test\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\n[inner]: <https://inner.test>(title)\n",
-        "[outer [inner] label](safe.html)\n\n[inner]: <https://inner.test>(title)\n",
-    );
-    try expectReferenceActivationRewrite(
-        "[outer [inner] label](target.md)\n\n```\n[inner]: https://inner.test\n```\n",
-        "[outer [inner] label](safe.html)\n\n```\n[inner]: https://inner.test\n```\n",
-    );
+    try collectReferencesAndMaterialWithSourceMap(gpa, "No inline Markdown documentation links, only [[safe]].\n", "t.md", &map, &references, &material);
+    try std.testing.expectEqual(@as(usize, 0), references.items.len);
+    try std.testing.expectEqual(@as(usize, 0), material.items.len);
+
+    references.clearRetainingCapacity();
+    material.clearRetainingCapacity();
+    try collectReferencesAndMaterialWithSourceMap(gpa, "[one](target.md) and [two](target.md)\n", "t.md", &map, &references, &material);
+    const version = "boris-doclink-resolution-v1";
+    try std.testing.expect(std.mem.startsWith(u8, material.items, version));
+    try std.testing.expect(std.mem.indexOf(u8, material.items[version.len..], version) == null);
+    try std.testing.expectEqual(@as(usize, 2), references.items.len);
 }
 
 test "documentation links do not treat include bytes as proof of unsafe structure" {
