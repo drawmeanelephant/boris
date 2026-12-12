@@ -129,6 +129,30 @@ const BracketOpener = struct {
     image: bool,
 };
 
+fn pushBracketOpener(
+    openers: *[max_bracket_depth]BracketOpener,
+    start: *usize,
+    count: *usize,
+    opener: BracketOpener,
+) void {
+    if (count.* < max_bracket_depth) {
+        openers[(start.* + count.*) % max_bracket_depth] = opener;
+        count.* += 1;
+    } else {
+        openers[start.*] = opener;
+        start.* = (start.* + 1) % max_bracket_depth;
+    }
+}
+
+fn popBracketOpener(
+    openers: *const [max_bracket_depth]BracketOpener,
+    start: usize,
+    count: *usize,
+) BracketOpener {
+    count.* -= 1;
+    return openers[(start + count.*) % max_bracket_depth];
+}
+
 fn blankLineAt(body: []const u8, index: usize) bool {
     if (!atLineStart(body, index)) return false;
     var i = index;
@@ -141,11 +165,28 @@ fn blankLineAt(body: []const u8, index: usize) bool {
 /// and labels containing Boris wiki-link tokens (which become links before
 /// Oliver runs). Reference-form activation is outside this scanner because it
 /// requires Markdown block parsing.
+fn labelContainsWikiTokenOutsideInlineCode(label: []const u8) bool {
+    var i: usize = 0;
+    while (i < label.len) {
+        if (label[i] == '`') {
+            if (include_mod.inlineCodeSpanEnd(label, i)) |end| {
+                i = end;
+            } else {
+                i += include_mod.backtickRunLength(label, i);
+            }
+            continue;
+        }
+        if (i + 1 < label.len and label[i] == '[' and label[i + 1] == '[') return true;
+        i += 1;
+    }
+    return false;
+}
+
 fn rewriteCandidateEligible(body: []const u8, opener: usize, closer: usize) bool {
     const label_span = body[opener..closer];
     if (std.mem.indexOfAny(u8, label_span, "\r\n") != null) return false;
     const label = body[opener + 1 .. closer];
-    if (std.mem.indexOf(u8, label, "[[") != null) return false;
+    if (labelContainsWikiTokenOutsideInlineCode(label)) return false;
     return true;
 }
 
@@ -512,6 +553,7 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
     var code_run: usize = 0;
     var html_block = false;
     var openers: [max_bracket_depth]BracketOpener = undefined;
+    var opener_start: usize = 0;
     var opener_count: usize = 0;
     var newest_link_opener: ?usize = null;
 
@@ -592,22 +634,17 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
         if (body[i] == '!' and !isEscaped(body, i) and
             i + 1 < body.len and body[i + 1] == '[' and !isEscaped(body, i + 1))
         {
-            if (opener_count == openers.len) return; // fail closed: no further rewrites
-            openers[opener_count] = .{ .position = i, .image = true };
-            opener_count += 1;
+            pushBracketOpener(&openers, &opener_start, &opener_count, .{ .position = i, .image = true });
             i += 2;
             continue;
         }
         if (body[i] == '[' and !isEscaped(body, i)) {
-            if (opener_count == openers.len) return; // fail closed: no further rewrites
-            openers[opener_count] = .{ .position = i, .image = false };
-            opener_count += 1;
+            pushBracketOpener(&openers, &opener_start, &opener_count, .{ .position = i, .image = false });
             i += 1;
             continue;
         }
         if (body[i] == ']' and !isEscaped(body, i) and opener_count > 0) {
-            const opener = openers[opener_count - 1];
-            opener_count -= 1;
+            const opener = popBracketOpener(&openers, opener_start, &opener_count);
 
             // Oliver/CommonMark activation: once an inner link forms, every
             // earlier non-image `[` opener is inactive. An inactive opener's
@@ -1007,6 +1044,49 @@ test "documentation links preserve Oliver image activation boundaries" {
     const link_outer = try rewrite(gpa, "# [outer ![alt](image.png)](target.md)\n", options);
     defer gpa.free(link_outer);
     try std.testing.expectEqualStrings("# [outer ![alt](image.png)](safe.html)\n", link_outer);
+}
+
+test "documentation links ignore wiki-shaped bytes inside inline code labels" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    const rewritten = try rewrite(gpa, "[see `[[missing]]`](target.md)\n", options);
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings("[see `[[missing]]`](safe.html)\n", rewritten);
+
+    const double_backtick = try rewrite(gpa, "[see ``[[missing]]``](target.md)\n", options);
+    defer gpa.free(double_backtick);
+    try std.testing.expectEqualStrings("[see ``[[missing]]``](safe.html)\n", double_backtick);
+
+    const real_wiki = try rewrite(gpa, "[see [[safe]]](target.md)\n", options);
+    defer gpa.free(real_wiki);
+    try std.testing.expectEqualStrings("[see [[safe]]](target.md)\n", real_wiki);
+
+    const mixed = try rewrite(gpa, "[see `[[missing]]` and [[safe]]](target.md)\n", options);
+    defer gpa.free(mixed);
+    try std.testing.expectEqualStrings("[see `[[missing]]` and [[safe]]](target.md)\n", mixed);
+}
+
+test "documentation links scan later links after bounded opener eviction" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    for (0..max_bracket_depth) |_| {
+        try body.appendSlice(gpa, "[a");
+        try expected.appendSlice(gpa, "[a");
+    }
+    try body.appendSlice(gpa, "\n[outer [inner](https://example.test)](target.md)\n[x](target.md)\n");
+    try expected.appendSlice(gpa, "\n[outer [inner](https://example.test)](target.md)\n[x](safe.html)\n");
+
+    const rewritten = try rewrite(gpa, body.items, options);
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings(expected.items, rewritten);
 }
 
 test "documentation links preserve spaces in authored angle destinations" {

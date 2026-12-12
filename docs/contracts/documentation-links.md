@@ -94,12 +94,14 @@ incorrect rewrite is a pre-existing defect tracked as
 Reference-link fidelity is outside this slice.
 
 Rewriting may be more conservative than recognition — multiline labels and
-labels containing Boris wiki-link tokens (which become links before Oliver
-runs) are left byte-for-byte unchanged. Include bytes and unrelated bracket
-shapes do not activate or suppress links by themselves. Include expansion
-happens after this scan, so reference structure introduced by include bytes is
-outside this slice. Image destinations are never rewritten, although image
-openers still participate in bracket nesting.
+labels containing Boris wiki-link tokens outside matching inline-code spans
+(which become links before Oliver runs) are left byte-for-byte unchanged.
+Wiki-shaped bytes inside matching inline-code spans are literal and do not
+suppress a rewrite. Include bytes and unrelated bracket shapes do not activate
+or suppress links by themselves. Include expansion happens after this scan, so
+reference structure introduced by include bytes is outside this slice. Image
+destinations are never rewritten, although image openers still participate in
+bracket nesting.
 
 For a correctly recognized inline link, destination bytes are not link text;
 for escaped and inactive nested inline forms, Boris leaves the authored bytes
@@ -143,7 +145,9 @@ graph.
 Focused unit and HTML integration tests cover nested and root-relative links,
 query/fragment preservation, titles and angle destinations, escaping,
 structure-sensitive entity ids (including unbalanced parentheses and angle
-brackets), escaped and nested inline-link activation, valid labels or titles
-containing include bytes, reference-shaped bytes across blank-line and lazy
-container boundaries, exclusions, code/fence/raw-HTML boundaries, missing
-targets (including literal `.md` / `.mdx` routes at publication), and traversal.
+brackets), escaped and nested inline-link activation, wiki-shaped bytes inside
+and outside inline-code label spans, bounded opener-overflow recovery, valid
+labels or titles containing include bytes, reference-shaped bytes across
+blank-line and lazy container boundaries, exclusions, code/fence/raw-HTML
+boundaries, missing targets (including literal `.md` / `.mdx` routes at
+publication), and traversal.

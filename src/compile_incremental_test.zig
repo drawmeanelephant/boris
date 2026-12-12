@@ -2010,6 +2010,37 @@ test "documentation links keep valid include and nested-label forms end to end" 
         "",
         "<p><a href=\"safe.html\">outer [x] label</a></p>\n<ul>\n<li>ordinary\n[x]: https://inner.test</li>\n</ul>\n",
     );
+    try expectDoclinkEndToEnd(
+        "inline-code-wiki-shaped-label",
+        "[see `[[missing]]`](target.md)\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">see <code>[[missing]]</code></a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "real-wiki-token-label",
+        "[see [[safe]]](target.md)\n",
+        null,
+        "",
+        "<p>[see <a href=\"safe.html\">safe</a>](target.md)</p>\n",
+    );
+}
+
+test "documentation links scan independent links after opener overflow end to end" {
+    const gpa = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    try expected.appendSlice(gpa, "<p>");
+    for (0..1024) |_| {
+        try body.appendSlice(gpa, "[a");
+        try expected.appendSlice(gpa, "[a");
+    }
+    try body.appendSlice(gpa, "\n[x](target.md)\n");
+    try expected.appendSlice(gpa, "\n<a href=\"safe.html\">x</a></p>\n");
+
+    try expectDoclinkEndToEnd("opener-overflow", body.items, null, "", expected.items);
 }
 
 test "incremental Markdown links leave escaped and nested non-links stable like clean builds" {
