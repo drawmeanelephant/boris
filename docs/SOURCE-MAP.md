@@ -74,6 +74,7 @@ Completed audits were archived per
 | [`docs/contracts/`](contracts/) | Normative compiler and artifact behavior |
 | [`docs/contracts/publication-model.md`](contracts/publication-model.md) | Canonical ownership of document facts, publication facts, migration provenance, projections, and verification claims |
 | [`docs/contracts/publication-platforms.md`](contracts/publication-platforms.md) | Target registry and verified-target adapter seam |
+| [Incremental publication design](plans/incremental-publication-evidence.md) | Measured costs, safe reuse boundaries and reasons to retain whole-site checks |
 | [`CHANGELOG.md`](../CHANGELOG.md) | Released-history record (`[Unreleased]` + `[0.8.0]`; pre-0.8 at [`CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md)) |
 | [`docs/changelog.d/`](changelog.d/) | Pending release fragments |
 | [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md) | Archived pre-0.8 history (pre-slim, not standing context) |
