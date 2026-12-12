@@ -2069,7 +2069,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try cwd.createDirPath(io, work);
 
     // 1. End-to-end Textile incremental build: verifies Textile pages build
-    // cleanly, persist v5 fingerprints incorporating textile.adapter_identity,
+    // cleanly, persist current fingerprints incorporating textile.adapter_identity,
     // and reuse cache on no-op incremental rebuild.
     const textile_src =
         \\---
@@ -2111,7 +2111,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
 
     // 2. Directly exercise buildSiteHeadingIndex with Textile and Cooklang
-    // adapters: a v2 prior harvest keyed by Markdown's empty adapter identity
+    // adapters: a v3 prior harvest keyed by Markdown's empty adapter identity
     // must miss under Textile/Cooklang and re-harvest real adapted headings,
     // whereas a matching adapter digest hits cache.
     var textile_dir = try cwd.openDir(io, textile_content, .{});
@@ -2150,9 +2150,11 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
 
     const md_key_hex = cache.hexDigest(md_key);
     const stale_ids = [_][]const u8{"stale-markdown-only"};
+    const stale_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("index", &md_key_hex, &stale_ids));
     var wrong_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
         .entity_id = "index",
         .harvest_key = &md_key_hex,
+        .ids_digest = &stale_ids_digest,
         .ids = &stale_ids,
     }};
     const wrong_prior: compile_heading.ParsedHeadingHarvest = .{

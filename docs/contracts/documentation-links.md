@@ -74,17 +74,23 @@ logical bytes are preserved exactly; any added backslash is representation
 escaping consumed by Markdown, not a semantic rewrite of the suffix.
 
 Recognition follows Oliver's inline-link activation boundary for escaped
-openers and nested inline links. An escaped opening bracket
+openers, nested inline links, and reference links. An escaped opening bracket
 (`\[label](target.md)`) is literal text, not a link candidate. When otherwise
 valid links nest, the inner link is the active one and an outer non-image
 opener is inactive, so Boris must not rewrite the outer destination as though
-it were the active link. Rewriting may
-be more conservative than recognition — multiline labels, labels containing
-Boris wiki-link tokens (which become links before Oliver runs), candidates
-whose bytes contain a possible include directive (because expansion can alter
-inline structure), and nested-bracket text that could instead be a reference
-link are left byte-for-byte unchanged — but a conservative nonrewrite must not
-make an inactive outer link look active. Image destinations are never
+it were the active link. The pre-render scan recognizes full, collapsed, and shortcut reference
+forms when their labels resolve to root-level link-reference definitions in the same
+pre-include body, using Unicode full case folding and whitespace collapse for
+label matching. An unrelated definition therefore does not suppress a valid
+outer inline link, while a resolving nested reference does. Rewriting may be
+more conservative than recognition — multiline labels and labels containing
+Boris wiki-link tokens (which become links before Oliver runs) are left
+byte-for-byte unchanged — but mere include bytes or unrelated bracket shapes
+are not proof of reference activation, and a conservative nonrewrite must not
+make an inactive outer link look active. Include expansion happens after this
+scan, so reference structure introduced by include bytes is outside this
+slice, as are reference definitions inside container blocks when honoring
+them would require Oliver's full block parser. Image destinations are never
 rewritten, although image openers still participate in bracket nesting.
 
 For a correctly recognized inline link, destination bytes are not link text;
@@ -128,5 +134,7 @@ graph.
 Focused unit and HTML integration tests cover nested and root-relative links,
 query/fragment preservation, titles and angle destinations, escaping,
 structure-sensitive entity ids (including unbalanced parentheses and angle
-brackets), exclusions, code/fence/raw-HTML boundaries, missing targets
-(including literal `.md` / `.mdx` routes at publication), and traversal.
+brackets), inline/reference activation and Unicode label folding, valid labels
+or titles containing include bytes, exclusions, code/fence/raw-HTML boundaries,
+missing targets (including literal `.md` / `.mdx` routes at publication), and
+traversal.

@@ -1906,6 +1906,84 @@ fn expectNonLinkIncrementalParity(
     try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
 }
 
+fn expectDoclinkEndToEnd(
+    case_name: []const u8,
+    body: []const u8,
+    include_path: ?[]const u8,
+    include_bytes: []const u8,
+    expected_html: []const u8,
+) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-e2e-{s}", .{ tmp.sub_path, case_name });
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", body);
+    try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
+    if (include_path) |path| try writeTreeFile(io, work, path, include_bytes);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+    });
+    const html = try readTargetPayload(io, gpa, dist, "a.html");
+    defer gpa.free(html);
+    try std.testing.expectEqualStrings(expected_html, html);
+}
+
+test "documentation links keep valid include and nested-label forms end to end" {
+    try expectDoclinkEndToEnd(
+        "title-include",
+        "[l](target.md \"{{include includes/title.md}}\")\n",
+        "content/includes/title.md",
+        "safe title",
+        "<p><a href=\"safe.html\" title=\"safe title\">l</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "middle-include-label",
+        "[pre {{include includes/mid.md}} post](target.md)\n",
+        "content/includes/mid.md",
+        "middle",
+        "<p><a href=\"safe.html\">pre middle post</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "nested-unrelated-reference",
+        "[outer [inner] label](target.md)\n\n[x]: https://x.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [inner] label</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "nested-benign-include",
+        "[outer [inner] label](target.md)\n\n{{include includes/benign.md}}\n",
+        "content/includes/benign.md",
+        "inc\n",
+        "<p><a href=\"safe.html\">outer [inner] label</a></p>\n<p>inc</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "exact-reference-control",
+        "[outer [inner] label](target.md)\n\n[inner]: https://inner.test\n",
+        null,
+        "",
+        "<p>[outer <a href=\"https://inner.test\">inner</a> label](target.md)</p>\n",
+    );
+}
+
 test "incremental Markdown links leave escaped and nested non-links stable like clean builds" {
     try expectNonLinkIncrementalParity(
         "escaped",
