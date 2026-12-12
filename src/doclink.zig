@@ -31,6 +31,7 @@ const Destination = struct {
     start: usize,
     end: usize,
     link_end: usize,
+    angle: bool,
 };
 
 fn isEscaped(body: []const u8, index: usize) bool {
@@ -121,77 +122,156 @@ fn blockHtmlAt(body: []const u8, index: usize) bool {
     return i > start and isBlockHtmlTag(body[start..i]);
 }
 
-fn findLabelEnd(body: []const u8, open: usize) ?usize {
-    var nested: usize = 0;
-    var i = open + 1;
-    while (i < body.len) : (i += 1) {
-        if (isEscaped(body, i)) continue;
-        switch (body[i]) {
-            '[' => nested += 1,
-            ']' => {
-                if (nested == 0) return i;
-                nested -= 1;
-            },
-            '\n', '\r' => return null,
-            else => {},
-        }
+const max_bracket_depth: usize = 1024;
+
+const BracketOpener = struct {
+    position: usize,
+    image: bool,
+};
+
+fn pushBracketOpener(
+    openers: *[max_bracket_depth]BracketOpener,
+    start: *usize,
+    count: *usize,
+    opener: BracketOpener,
+) void {
+    if (count.* < max_bracket_depth) {
+        openers[(start.* + count.*) % max_bracket_depth] = opener;
+        count.* += 1;
+    } else {
+        openers[start.*] = opener;
+        start.* = (start.* + 1) % max_bracket_depth;
     }
-    return null;
 }
 
-fn skipSpace(body: []const u8, index: usize) usize {
+fn popBracketOpener(
+    openers: *const [max_bracket_depth]BracketOpener,
+    start: usize,
+    count: *usize,
+) BracketOpener {
+    count.* -= 1;
+    return openers[(start + count.*) % max_bracket_depth];
+}
+
+fn blankLineAt(body: []const u8, index: usize) bool {
+    if (!atLineStart(body, index)) return false;
     var i = index;
-    while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == '\n' or body[i] == '\r')) : (i += 1) {}
+    while (i < body.len and (body[i] == ' ' or body[i] == '\t')) : (i += 1) {}
+    return i >= body.len or body[i] == '\n' or body[i] == '\r';
+}
+
+/// Inline-link recognition is used for activation even when Boris declines
+/// the rewrite. Rewriting itself remains conservative for multiline labels
+/// and labels containing Boris wiki-link tokens (which become links before
+/// Oliver runs). Reference-form activation is outside this scanner because it
+/// requires Markdown block parsing.
+fn labelContainsWikiTokenOutsideInlineCode(label: []const u8) bool {
+    var i: usize = 0;
+    while (i < label.len) {
+        if (label[i] == '`') {
+            if (include_mod.inlineCodeSpanEnd(label, i)) |end| {
+                i = end;
+            } else {
+                i += include_mod.backtickRunLength(label, i);
+            }
+            continue;
+        }
+        if (i + 1 < label.len and label[i] == '[' and label[i + 1] == '[') return true;
+        i += 1;
+    }
+    return false;
+}
+
+fn rewriteCandidateEligible(body: []const u8, opener: usize, closer: usize) bool {
+    const label_span = body[opener..closer];
+    if (std.mem.indexOfAny(u8, label_span, "\r\n") != null) return false;
+    const label = body[opener + 1 .. closer];
+    if (labelContainsWikiTokenOutsideInlineCode(label)) return false;
+    return true;
+}
+
+const max_destination_depth: usize = 32;
+const max_link_scan_bytes: usize = 2048;
+
+/// Oliver/CommonMark inline-link component separator: spaces and tabs plus at
+/// most one physical line ending (`\r\n` counts as one).
+fn skipLinkSeparator(body: []const u8, index: usize) ?usize {
+    var i = index;
+    var seen_eol = false;
+    while (i < body.len) : (i += 1) {
+        const b = body[i];
+        if (b == ' ' or b == '\t') continue;
+        if (b == '\n' or b == '\r') {
+            if (seen_eol) return null;
+            seen_eol = true;
+            if (b == '\r' and i + 1 < body.len and body[i + 1] == '\n') i += 1;
+            continue;
+        }
+        break;
+    }
     return i;
 }
 
 fn findTitleEnd(body: []const u8, start: usize, closing: u8) ?usize {
     var i = start + 1;
     while (i < body.len) : (i += 1) {
+        if (i - start > max_link_scan_bytes) return null;
         if (body[i] == closing and !isEscaped(body, i)) return i + 1;
     }
     return null;
 }
 
 fn parseDestination(body: []const u8, open_paren: usize) ?Destination {
-    var i = open_paren + 1;
+    var i = skipLinkSeparator(body, open_paren + 1) orelse return null;
     if (i >= body.len) return null;
 
-    const dest_start: usize = if (body[i] == '<') i + 1 else i;
-    if (body[i] == '<') {
+    const angle = body[i] == '<';
+    const dest_start: usize = if (angle) i + 1 else i;
+    if (angle) {
         i += 1;
         while (i < body.len) : (i += 1) {
+            if (i - dest_start > max_link_scan_bytes) return null;
+            if (body[i] == '\n' or body[i] == '\r') return null;
+            if (body[i] == '<' and !isEscaped(body, i)) return null;
             if (body[i] == '>' and !isEscaped(body, i)) break;
         }
         if (i >= body.len or body[i] != '>') return null;
     } else {
         var parens: usize = 0;
         while (i < body.len) : (i += 1) {
-            if (isEscaped(body, i)) continue;
-            switch (body[i]) {
-                '(' => parens += 1,
+            if (i - dest_start > max_link_scan_bytes) return null;
+            const b = body[i];
+            if (b == ' ' or b < 0x20 or b == 0x7f) break;
+            if (b == '\\' and i + 1 < body.len and std.ascii.isPunctuation(body[i + 1])) {
+                i += 1;
+                continue;
+            }
+            switch (b) {
+                '(' => {
+                    parens += 1;
+                    if (parens > max_destination_depth) return null;
+                },
                 ')' => {
                     if (parens == 0) break;
                     parens -= 1;
                 },
-                ' ', '\t', '\n', '\r' => if (parens == 0) break,
                 else => {},
             }
         }
+        if (parens != 0) return null;
     }
-    const dest_end = if (body[open_paren + 1] == '<') i else i;
-    if (dest_end == dest_start) return null;
+    const dest_end = i;
 
-    i = skipSpace(body, if (body[open_paren + 1] == '<') i + 1 else i);
+    i = skipLinkSeparator(body, if (angle) i + 1 else i) orelse return null;
     if (i >= body.len) return null;
-    if (body[i] == ')') return .{ .start = dest_start, .end = dest_end, .link_end = i + 1 };
+    if (body[i] == ')') return .{ .start = dest_start, .end = dest_end, .link_end = i + 1, .angle = angle };
 
     if (body[i] == '"' or body[i] == '\'' or body[i] == '(') {
         const closing = if (body[i] == '(') ')' else body[i];
         const title_end = findTitleEnd(body, i, closing) orelse return null;
-        i = skipSpace(body, title_end);
+        i = skipLinkSeparator(body, title_end) orelse return null;
         if (i < body.len and body[i] == ')') {
-            return .{ .start = dest_start, .end = dest_end, .link_end = i + 1 };
+            return .{ .start = dest_start, .end = dest_end, .link_end = i + 1, .angle = angle };
         }
     }
     return null;
@@ -300,45 +380,71 @@ fn splitSuffix(destination: []const u8) struct { path: []const u8, suffix: []con
     return .{ .path = destination[0..i], .suffix = destination[i..] };
 }
 
+const ResolvedSourcePath = struct {
+    stack: [1024]u8 = undefined,
+    heap: ?[]u8 = null,
+    len: usize = 0,
+
+    fn deinit(self: *ResolvedSourcePath, allocator: std.mem.Allocator) void {
+        if (self.heap) |buf| allocator.free(buf);
+        self.* = undefined;
+    }
+
+    fn bytes(self: *const ResolvedSourcePath) []const u8 {
+        if (self.heap) |buf| return buf;
+        return self.stack[0..self.len];
+    }
+};
+
+fn writeCanonicalParts(parts: []const []const u8, out: []u8) void {
+    var pos: usize = 0;
+    for (parts, 0..) |segment, index| {
+        if (index > 0) {
+            out[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(out[pos .. pos + segment.len], segment);
+        pos += segment.len;
+    }
+}
+
+/// Resolve a candidate Markdown destination to its canonical content-root
+/// source path, independent of whether that path names a discovered page.
+/// False means the destination is outside the rewrite grammar and therefore
+/// has no graph-dependent resolution state.
+fn resolveDestinationSourcePath(
+    allocator: std.mem.Allocator,
+    destination: []const u8,
+    source_path: []const u8,
+    out: *ResolvedSourcePath,
+) !bool {
+    const split = splitSuffix(destination);
+    if (!(std.mem.endsWith(u8, split.path, ".md") or std.mem.endsWith(u8, split.path, ".mdx"))) return false;
+    var parts: [128][]const u8 = undefined;
+    const count = resolveSourcePathParts(source_path, split.path, &parts) orelse return false;
+    var total_len: usize = count - 1;
+    for (parts[0..count]) |segment| total_len += segment.len;
+
+    out.len = total_len;
+    if (total_len <= out.stack.len) {
+        writeCanonicalParts(parts[0..count], out.stack[0..total_len]);
+    } else {
+        out.heap = try allocator.alloc(u8, total_len);
+        writeCanonicalParts(parts[0..count], out.heap.?);
+    }
+    return true;
+}
+
 fn destinationNode(
     allocator: std.mem.Allocator,
     destination: []const u8,
     source_path: []const u8,
     nodes: *const std.StringHashMapUnmanaged(graph_mod.Node),
 ) !?graph_mod.Node {
-    const split = splitSuffix(destination);
-    if (!(std.mem.endsWith(u8, split.path, ".md") or std.mem.endsWith(u8, split.path, ".mdx"))) return null;
-    var parts: [128][]const u8 = undefined;
-    const count = resolveSourcePathParts(source_path, split.path, &parts) orelse return null;
-    var total_len: usize = count - 1;
-    for (parts[0..count]) |segment| total_len += segment.len;
-
-    var stack_buf: [1024]u8 = undefined;
-    if (total_len <= stack_buf.len) {
-        var pos: usize = 0;
-        for (parts[0..count], 0..) |segment, index| {
-            if (index > 0) {
-                stack_buf[pos] = '/';
-                pos += 1;
-            }
-            @memcpy(stack_buf[pos .. pos + segment.len], segment);
-            pos += segment.len;
-        }
-        return findNodeBySource(nodes, stack_buf[0..pos]);
-    }
-
-    const resolved = try allocator.alloc(u8, total_len);
-    defer allocator.free(resolved);
-    var pos: usize = 0;
-    for (parts[0..count], 0..) |segment, index| {
-        if (index > 0) {
-            resolved[pos] = '/';
-            pos += 1;
-        }
-        @memcpy(resolved[pos .. pos + segment.len], segment);
-        pos += segment.len;
-    }
-    return findNodeBySource(nodes, resolved);
+    var resolved: ResolvedSourcePath = .{};
+    defer resolved.deinit(allocator);
+    if (!try resolveDestinationSourcePath(allocator, destination, source_path, &resolved)) return null;
+    return findNodeBySource(nodes, resolved.bytes());
 }
 
 fn formatNodeHref(
@@ -358,6 +464,64 @@ fn formatNodeHref(
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ href, split.suffix });
 }
 
+/// True when inserting `bytes` before a bare inline link's closing `)` leaves
+/// a valid bare Markdown destination. Mirrors the structural part of Oliver's
+/// bare-destination scan: no ASCII whitespace/control bytes, no initial `<`,
+/// and no unbalanced or zero-depth parentheses. Escaped ASCII punctuation is
+/// not structural.
+fn bareDestinationSafe(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes.len > max_link_scan_bytes or bytes[0] == '<') return false;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b == ' ' or b < 0x20 or b == 0x7f) return false;
+        if (b == '\\' and i + 1 < bytes.len and std.ascii.isPunctuation(bytes[i + 1])) {
+            i += 2;
+            continue;
+        }
+        if (b == '(') {
+            depth += 1;
+            if (depth > max_destination_depth) return false;
+        } else if (b == ')') {
+            if (depth == 0) return false;
+            depth -= 1;
+        }
+        i += 1;
+    }
+    return depth == 0;
+}
+
+fn appendAngleDestinationEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+    for (bytes, 0..) |b, i| {
+        if ((b == '<' or b == '>') and !isEscaped(bytes, i)) try out.append(allocator, '\\');
+        try out.append(allocator, b);
+    }
+}
+
+/// Serialize a resolved href back into the same inline-link destination form
+/// without letting generated path bytes become Markdown structure. Ordinary
+/// bare destinations stay byte-for-byte bare; structurally unsafe replacements
+/// use the angle form. Angle destinations already have their delimiters in the
+/// authored source, so only their content is escaped here. When even the
+/// angle content exceeds Oliver's scan bound, null leaves the authored link
+/// unchanged rather than replacing one Markdown structure with literal text.
+fn formatMarkdownDestination(allocator: std.mem.Allocator, href: []const u8, angle: bool) !?[]u8 {
+    if (!angle and bareDestinationSafe(href)) return try allocator.dupe(u8, href);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (!angle) try out.append(allocator, '<');
+    try appendAngleDestinationEscaped(&out, allocator, href);
+    if (!angle) try out.append(allocator, '>');
+    const content_len = if (angle) out.items.len else out.items.len - 2;
+    if (content_len > max_link_scan_bytes) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 /// source_path → node lookup over the frozen graph, reusable across pages of
 /// one build (#726). Build once with `buildSourceNodeMap` and pass to
 /// `rewriteWithSourceMap` or `collectReferencesWithSourceMap`; contents must
@@ -375,15 +539,27 @@ pub fn buildSourceNodeMap(allocator: std.mem.Allocator, nodes: []const graph_mod
     return map;
 }
 
+fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+    try out.appendSlice(allocator, &len_buf);
+    try out.appendSlice(allocator, bytes);
+}
+
 fn scanDestinations(body: []const u8, visitor: anytype) !void {
     var i: usize = 0;
     var fence_ch: u8 = 0;
     var fence_run: usize = 0;
     var code_run: usize = 0;
     var html_block = false;
+    var openers: [max_bracket_depth]BracketOpener = undefined;
+    var opener_start: usize = 0;
+    var opener_count: usize = 0;
+    var newest_link_opener: ?usize = null;
 
     while (i < body.len) {
         if (atLineStart(body, i)) {
+            if (blankLineAt(body, i)) opener_count = 0;
             if (html_block) {
                 if (lineEnd(body, i) == i) {
                     html_block = false;
@@ -394,6 +570,7 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
                 }
             }
             if (fenceAt(body, i)) |f| {
+                opener_count = 0;
                 if (fence_ch == 0) {
                     fence_ch = f.ch;
                     fence_run = f.run;
@@ -406,6 +583,7 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
                 continue;
             }
             if (fence_ch == 0 and blockHtmlAt(body, i) and !componentTagAt(body, i)) {
+                opener_count = 0;
                 html_block = true;
                 i = lineEnd(body, i);
                 if (i < body.len) i += 1;
@@ -453,16 +631,44 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
             i += 1;
             continue;
         }
-        if (body[i] == '[' and (i == 0 or body[i - 1] != '!')) {
-            if (findLabelEnd(body, i)) |label_end| {
-                if (label_end + 1 < body.len and body[label_end + 1] == '(') {
-                    if (parseDestination(body, label_end + 1)) |dest| {
-                        try visitor.onDestination(dest);
-                        i = dest.link_end;
-                        continue;
+        if (body[i] == '!' and !isEscaped(body, i) and
+            i + 1 < body.len and body[i + 1] == '[' and !isEscaped(body, i + 1))
+        {
+            pushBracketOpener(&openers, &opener_start, &opener_count, .{ .position = i, .image = true });
+            i += 2;
+            continue;
+        }
+        if (body[i] == '[' and !isEscaped(body, i)) {
+            pushBracketOpener(&openers, &opener_start, &opener_count, .{ .position = i, .image = false });
+            i += 1;
+            continue;
+        }
+        if (body[i] == ']' and !isEscaped(body, i) and opener_count > 0) {
+            const opener = popBracketOpener(&openers, opener_start, &opener_count);
+
+            // Oliver/CommonMark activation: once an inner link forms, every
+            // earlier non-image `[` opener is inactive. An inactive opener's
+            // closer is literal, so the outer shape can never be rewritten as
+            // though it were the active link.
+            if (!opener.image and newest_link_opener != null and newest_link_opener.? > opener.position) {
+                i += 1;
+                continue;
+            }
+
+            if (i + 1 < body.len and body[i + 1] == '(') {
+                if (parseDestination(body, i + 1)) |dest| {
+                    if (!opener.image) {
+                        newest_link_opener = if (newest_link_opener) |prior| @max(prior, opener.position) else opener.position;
+                        if (rewriteCandidateEligible(body, opener.position, i)) {
+                            try visitor.onDestination(dest);
+                        }
                     }
+                    i = dest.link_end;
+                    continue;
                 }
             }
+            i += 1;
+            continue;
         }
         i += 1;
     }
@@ -491,7 +697,23 @@ pub fn collectReferencesWithSourceMap(
     source_map: *const SourceNodeMap,
     references: *std.ArrayList([]const u8),
 ) !void {
-    if (source_map.count() == 0) return;
+    return collectReferencesAndMaterialWithSourceMap(allocator, body, source_path, source_map, references, null);
+}
+
+/// `collectReferencesWithSourceMap`, plus optional deterministic resolution
+/// material for the incremental HTML fingerprint. Material entries follow
+/// scanner order (already fixed by the source bytes) and are keyed by the
+/// canonical source path so a path/entity swap or a resolved path becoming
+/// missing changes the hash input even when no reverse edge survives.
+pub fn collectReferencesAndMaterialWithSourceMap(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    source_path: []const u8,
+    source_map: *const SourceNodeMap,
+    references: *std.ArrayList([]const u8),
+    material_out: ?*std.ArrayList(u8),
+) !void {
+    if (source_map.count() == 0 and material_out == null) return;
 
     const Visitor = struct {
         allocator: std.mem.Allocator,
@@ -499,11 +721,27 @@ pub fn collectReferencesWithSourceMap(
         source_path: []const u8,
         source_map: *const SourceNodeMap,
         references: *std.ArrayList([]const u8),
+        material_out: ?*std.ArrayList(u8),
 
         fn onDestination(self: *@This(), dest: Destination) !void {
-            if (try destinationNode(self.allocator, self.body[dest.start..dest.end], self.source_path, self.source_map)) |node| {
-                try self.references.append(self.allocator, node.id);
+            var resolved: ResolvedSourcePath = .{};
+            defer resolved.deinit(self.allocator);
+            if (!try resolveDestinationSourcePath(self.allocator, self.body[dest.start..dest.end], self.source_path, &resolved)) return;
+            const node = self.source_map.get(resolved.bytes());
+            if (self.material_out) |material| {
+                if (material.items.len == 0) try material.appendSlice(self.allocator, "boris-doclink-resolution-v1");
+                try appendLenPrefixed(material, self.allocator, resolved.bytes());
+                if (node) |n| {
+                    try material.append(self.allocator, 1);
+                    var len_buf: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &len_buf, n.id.len + ".html".len, .little);
+                    try material.appendSlice(self.allocator, &len_buf);
+                    try identity.appendHtmlOutputPath(material, self.allocator, n.id);
+                } else {
+                    try material.append(self.allocator, 0);
+                }
             }
+            if (node) |n| try self.references.append(self.allocator, n.id);
         }
     };
     var visitor: Visitor = .{
@@ -512,6 +750,7 @@ pub fn collectReferencesWithSourceMap(
         .source_path = source_path,
         .source_map = source_map,
         .references = references,
+        .material_out = material_out,
     };
     try scanDestinations(body, &visitor);
 }
@@ -551,9 +790,13 @@ pub fn rewriteWithSourceMap(
             const maybe = try formatNodeHref(self.allocator, raw_dest, node, self.options);
             if (maybe) |href| {
                 defer self.allocator.free(href);
-                try self.out.appendSlice(self.allocator, self.body[self.copy_from..dest.start]);
-                try self.out.appendSlice(self.allocator, href);
-                self.copy_from = dest.end;
+                const maybe_markdown_href = try formatMarkdownDestination(self.allocator, href, dest.angle);
+                if (maybe_markdown_href) |markdown_href| {
+                    defer self.allocator.free(markdown_href);
+                    try self.out.appendSlice(self.allocator, self.body[self.copy_from..dest.start]);
+                    try self.out.appendSlice(self.allocator, markdown_href);
+                    self.copy_from = dest.end;
+                }
             }
         }
     };
@@ -631,7 +874,7 @@ test "documentation links can be collected for incremental invalidation" {
     try std.testing.expectEqualStrings("guide", references.items[0]);
 }
 
-test "documentation links preserve titles, angle destinations, and escaping" {
+test "documentation links preserve titles, angle destinations, separators, and escaping" {
     const gpa = std.testing.allocator;
     const nodes = testNodes();
     const result = try rewrite(gpa, "[Guide](<../guide.md?x=1&y=2#part> \"Read it\")", .{ .nodes = &nodes, .source_path = "docs/page.md", .output_path = "docs/page.html" });
@@ -640,6 +883,253 @@ test "documentation links preserve titles, angle destinations, and escaping" {
         "[Guide](<../guide.html?x=1&y=2#part> \"Read it\")",
         result,
     );
+
+    const separated = try rewrite(gpa, "[Guide]( ../guide.md \n\"Read it\" )", .{ .nodes = &nodes, .source_path = "docs/page.md", .output_path = "docs/page.html" });
+    defer gpa.free(separated);
+    try std.testing.expectEqualStrings(
+        "[Guide]( ../guide.html \n\"Read it\" )",
+        separated,
+    );
+}
+
+test "documentation links wrap structurally unsafe generated destinations" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "foo(", .source_path = "target.md" }};
+
+    const bare = try rewrite(gpa, "[l](target.md)", .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(bare);
+    try std.testing.expectEqualStrings("[l](<foo(.html>)", bare);
+
+    const titled = try rewrite(gpa, "[l](target.md \"title\")", .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(titled);
+    try std.testing.expectEqualStrings("[l](<foo(.html> \"title\")", titled);
+
+    const angled = try rewrite(gpa, "[l](<target.md> \"title\")", .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(angled);
+    try std.testing.expectEqualStrings("[l](<foo(.html> \"title\")", angled);
+}
+
+test "documentation links escape generated angle brackets without changing safe forms" {
+    const gpa = std.testing.allocator;
+
+    const angle_nodes = [_]graph_mod.Node{.{ .id = "<x>", .source_path = "target.md" }};
+    const angled_id = try rewrite(gpa, "[l](target.md)", .{ .nodes = &angle_nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(angled_id);
+    try std.testing.expectEqualStrings("[l](<\\<x\\>.html>)", angled_id);
+
+    const close_nodes = [_]graph_mod.Node{.{ .id = "foo)", .source_path = "target.md" }};
+    const close_paren = try rewrite(gpa, "[l](target.md)", .{ .nodes = &close_nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(close_paren);
+    try std.testing.expectEqualStrings("[l](<foo).html>)", close_paren);
+
+    const balanced_nodes = [_]graph_mod.Node{.{ .id = "foo()", .source_path = "target.md" }};
+    const balanced = try rewrite(gpa, "[l](target.md)", .{ .nodes = &balanced_nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(balanced);
+    try std.testing.expectEqualStrings("[l](foo().html)", balanced);
+
+    const suffix_nodes = [_]graph_mod.Node{.{ .id = "foo(", .source_path = "target.md" }};
+    const suffix = try rewrite(gpa, "[l](target.md?x=<y>#frag)", .{ .nodes = &suffix_nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(suffix);
+    try std.testing.expectEqualStrings("[l](<foo(.html?x=\\<y\\>#frag>)", suffix);
+
+    const escaped_suffix = try rewrite(gpa, "[l](target.md?x=\\<y\\>#frag)", .{ .nodes = &suffix_nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(escaped_suffix);
+    try std.testing.expectEqualStrings("[l](<foo(.html?x=\\<y\\>#frag>)", escaped_suffix);
+
+    var deep_id_buf: [67]u8 = undefined;
+    @memset(deep_id_buf[0..33], '(');
+    deep_id_buf[33] = 'x';
+    @memset(deep_id_buf[34..], ')');
+    const deep_id = deep_id_buf[0..];
+    const deep_nodes = [_]graph_mod.Node{.{ .id = deep_id, .source_path = "target.md" }};
+    const deep = try rewrite(gpa, "[l](target.md)", .{ .nodes = &deep_nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(deep);
+    const deep_expected = try std.fmt.allocPrint(gpa, "[l](<{s}.html>)", .{deep_id});
+    defer gpa.free(deep_expected);
+    try std.testing.expectEqualStrings(deep_expected, deep);
+}
+
+test "documentation links match Oliver recognition for escaped, nested, and ordinary inline links" {
+    const render = @import("render.zig");
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    const cases = [_]struct { body: []const u8, html: []const u8 }{
+        .{
+            .body = "# \\[l](target.md)\n",
+            .html = "<h1 id=\"ltargetmd\">[l](target.md)</h1>\n",
+        },
+        .{
+            .body = "# [outer [inner](https://example.test)](target.md)\n",
+            .html = "<h1 id=\"outer-innertargetmd\">[outer <a href=\"https://example.test\">inner</a>](target.md)</h1>\n",
+        },
+        .{
+            .body = "[outer [inner] label](target.md)\n\n[x]: https://x.test\n",
+            .html = "<p><a href=\"safe.html\">outer [inner] label</a></p>\n",
+        },
+        .{
+            .body = "# [l](target.md)\n",
+            .html = "<h1 id=\"l\"><a href=\"safe.html\">l</a></h1>\n",
+        },
+    };
+
+    for (cases) |case| {
+        const rewritten = try rewrite(gpa, case.body, options);
+        defer gpa.free(rewritten);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const html = try render.render(rewritten, &arena);
+        try std.testing.expectEqualStrings(case.html, html.bytes);
+    }
+}
+
+test "documentation link resolution material stays empty without candidates" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    var map = try buildSourceNodeMap(gpa, &nodes);
+    defer map.deinit(gpa);
+    var references: std.ArrayList([]const u8) = .empty;
+    defer references.deinit(gpa);
+    var material: std.ArrayList(u8) = .empty;
+    defer material.deinit(gpa);
+
+    try collectReferencesAndMaterialWithSourceMap(gpa, "No inline Markdown documentation links, only [[safe]].\n", "t.md", &map, &references, &material);
+    try std.testing.expectEqual(@as(usize, 0), references.items.len);
+    try std.testing.expectEqual(@as(usize, 0), material.items.len);
+
+    references.clearRetainingCapacity();
+    material.clearRetainingCapacity();
+    try collectReferencesAndMaterialWithSourceMap(gpa, "[one](target.md) and [two](target.md)\n", "t.md", &map, &references, &material);
+    const version = "boris-doclink-resolution-v1";
+    try std.testing.expect(std.mem.startsWith(u8, material.items, version));
+    try std.testing.expect(std.mem.indexOf(u8, material.items[version.len..], version) == null);
+    try std.testing.expectEqual(@as(usize, 2), references.items.len);
+}
+
+test "documentation links do not treat include bytes as proof of unsafe structure" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+    const body = "[outer [inner]](target.md)\n\n{{include refs.md}}\n";
+    const rewritten = try rewrite(gpa, body, options);
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings("[outer [inner]](safe.html)\n\n{{include refs.md}}\n", rewritten);
+
+    const label_include = "[outer {{include label.md}}](target.md)\n";
+    const label_rewritten = try rewrite(gpa, label_include, options);
+    defer gpa.free(label_rewritten);
+    try std.testing.expectEqualStrings("[outer {{include label.md}}](safe.html)\n", label_rewritten);
+
+    const title_include = "[l](target.md \"{{include title.md}}\")\n";
+    const title_rewritten = try rewrite(gpa, title_include, options);
+    defer gpa.free(title_rewritten);
+    try std.testing.expectEqualStrings("[l](safe.html \"{{include title.md}}\")\n", title_rewritten);
+
+    const outside_include = "[l](target.md)\n\n{{include refs.md}}\n";
+    const outside_rewritten = try rewrite(gpa, outside_include, options);
+    defer gpa.free(outside_rewritten);
+    try std.testing.expectEqualStrings("[l](safe.html)\n\n{{include refs.md}}\n", outside_rewritten);
+}
+
+test "documentation links preserve Oliver image activation boundaries" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    const image_outer = try rewrite(gpa, "# ![outer [inner](https://example.test)](target.md)\n", options);
+    defer gpa.free(image_outer);
+    try std.testing.expectEqualStrings("# ![outer [inner](https://example.test)](target.md)\n", image_outer);
+
+    const link_outer = try rewrite(gpa, "# [outer ![alt](image.png)](target.md)\n", options);
+    defer gpa.free(link_outer);
+    try std.testing.expectEqualStrings("# [outer ![alt](image.png)](safe.html)\n", link_outer);
+}
+
+test "documentation links ignore wiki-shaped bytes inside inline code labels" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    const rewritten = try rewrite(gpa, "[see `[[missing]]`](target.md)\n", options);
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings("[see `[[missing]]`](safe.html)\n", rewritten);
+
+    const double_backtick = try rewrite(gpa, "[see ``[[missing]]``](target.md)\n", options);
+    defer gpa.free(double_backtick);
+    try std.testing.expectEqualStrings("[see ``[[missing]]``](safe.html)\n", double_backtick);
+
+    const real_wiki = try rewrite(gpa, "[see [[safe]]](target.md)\n", options);
+    defer gpa.free(real_wiki);
+    try std.testing.expectEqualStrings("[see [[safe]]](target.md)\n", real_wiki);
+
+    const mixed = try rewrite(gpa, "[see `[[missing]]` and [[safe]]](target.md)\n", options);
+    defer gpa.free(mixed);
+    try std.testing.expectEqualStrings("[see `[[missing]]` and [[safe]]](target.md)\n", mixed);
+}
+
+test "documentation links scan later links after bounded opener eviction" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    for (0..max_bracket_depth) |_| {
+        try body.appendSlice(gpa, "[a");
+        try expected.appendSlice(gpa, "[a");
+    }
+    try body.appendSlice(gpa, "\n[outer [inner](https://example.test)](target.md)\n[x](target.md)\n");
+    try expected.appendSlice(gpa, "\n[outer [inner](https://example.test)](target.md)\n[x](safe.html)\n");
+
+    const rewritten = try rewrite(gpa, body.items, options);
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings(expected.items, rewritten);
+}
+
+test "documentation links preserve spaces in authored angle destinations" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const result = try rewrite(gpa, "[l](<target.md?x=a b#frag>)", .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(result);
+    try std.testing.expectEqualStrings("[l](<safe.html?x=a b#frag>)", result);
+}
+
+test "documentation links leave scan-boundary destinations unchanged rather than breaking structure" {
+    const gpa = std.testing.allocator;
+
+    var long_id_buf: [200]u8 = undefined;
+    @memset(&long_id_buf, 'x');
+    const nodes = [_]graph_mod.Node{.{ .id = &long_id_buf, .source_path = "target.md" }};
+
+    var filler: [1900]u8 = undefined;
+    @memset(&filler, 'q');
+    const body = try std.fmt.allocPrint(gpa, "[l](target.md?{s})", .{&filler});
+    defer gpa.free(body);
+    try std.testing.expect(body.len < 2048 + "[l]()".len);
+
+    const result = try rewrite(gpa, body, .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(result);
+    try std.testing.expectEqualStrings(body, result);
+
+    var too_long_filler: [2048]u8 = undefined;
+    @memset(&too_long_filler, 'q');
+    const too_long_body = try std.fmt.allocPrint(gpa, "[l](target.md?{s})", .{&too_long_filler});
+    defer gpa.free(too_long_body);
+    const too_long_result = try rewrite(gpa, too_long_body, .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(too_long_result);
+    try std.testing.expectEqualStrings(too_long_body, too_long_result);
+}
+
+test "documentation links do not treat backslash whitespace as escaped destination content" {
+    const gpa = std.testing.allocator;
+    const nodes = testNodes();
+    const source = "[l](../guide.md#frag\\ x)";
+    const result = try rewrite(gpa, source, .{ .nodes = &nodes, .source_path = "docs/page.md", .output_path = "docs/page.html" });
+    defer gpa.free(result);
+    try std.testing.expectEqualStrings(source, result);
 }
 
 test "documentation links work in ordinary Markdown inline contexts" {

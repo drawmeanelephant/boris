@@ -865,6 +865,39 @@ test "shared body pipeline preserves include wiki Aside render order" {
     try std.testing.expect(before < included and included < wiki and wiki < aside_at and aside_at < after);
 }
 
+test "documentation-link punctuation ids remain structured links through Oliver" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/html-body-doclink-punctuation", .{tmp.sub_path});
+    defer gpa.free(root);
+    try writeTestFile(io, root, "content/index.md", "placeholder\n");
+
+    const content_path = try std.fmt.allocPrint(gpa, "{s}/content", .{root});
+    defer gpa.free(content_path);
+    var content_dir = try Io.Dir.cwd().openDir(io, content_path, .{});
+    defer content_dir.close(io);
+    var whiteboard = std.heap.ArenaAllocator.init(gpa);
+    defer whiteboard.deinit();
+
+    const nodes = [_]graph_mod.Node{
+        .{ .id = "foo(", .source_path = "open.md" },
+        .{ .id = "foo)", .source_path = "close.md" },
+        .{ .id = "<x>", .source_path = "angle.md" },
+        .{ .id = "foo()", .source_path = "balanced.md" },
+    };
+    const html = try renderSource(io, gpa, content_dir, &whiteboard, "# [open](open.md)\n\n# [close](close.md)\n\n# [angle](angle.md)\n\n# [balanced](balanced.md)\n\n# [suffix](open.md?x=<y>#frag)\n\n# [escaped](open.md?x=\\<y\\>#frag)\n", "index.md", "index.html", .{ .nodes = &nodes });
+
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 id=\"open\"><a href=\"foo(.html\">open</a></h1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 id=\"close\"><a href=\"foo).html\">close</a></h1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 id=\"angle\"><a href=\"%3Cx%3E.html\">angle</a></h1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 id=\"balanced\"><a href=\"foo().html\">balanced</a></h1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 id=\"suffix\"><a href=\"foo(.html?x=%3Cy%3E#frag\">suffix</a></h1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 id=\"escaped\"><a href=\"foo(.html?x=%3Cy%3E#frag\">escaped</a></h1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "[open](") == null);
+}
+
 test "plain-text body pipeline keeps words and drops chrome across segments" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

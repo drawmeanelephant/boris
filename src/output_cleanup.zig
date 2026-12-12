@@ -373,6 +373,9 @@ pub const CleanupVictimSelection = struct {
     current_outputs: *CurrentOutputs,
     prior_inodes: std.AutoHashMapUnmanaged(Io.File.INode, usize) = .empty,
     prior_inodes_loaded: bool = false,
+    legacy_v6_output_paths: std.StringHashMapUnmanaged(void) = .empty,
+    legacy_v6_inodes: std.AutoHashMapUnmanaged(Io.File.INode, void) = .empty,
+    legacy_v6_inodes_loaded: bool = false,
 
     pub fn init(
         prior_inventory: ?*const artifact_inventory.Inventory,
@@ -385,7 +388,60 @@ pub const CleanupVictimSelection = struct {
     }
 
     pub fn deinit(self: *CleanupVictimSelection, gpa: std.mem.Allocator) void {
+        var legacy_it = self.legacy_v6_output_paths.keyIterator();
+        while (legacy_it.next()) |key| gpa.free(key.*);
+        self.legacy_v6_output_paths.deinit(gpa);
+        self.legacy_v6_inodes.deinit(gpa);
         self.prior_inodes.deinit(gpa);
+    }
+
+    /// Record a legacy v6 output spelling as same-run protection evidence.
+    /// The evidence never authorizes deletion; it only prevents another cleanup
+    /// family from overriding the migration pass's fail-closed decision during
+    /// the upgrade run. Keys are owned by this selection so callers need not
+    /// keep their parse tree alive.
+    pub fn protectLegacyV6OutputPath(self: *CleanupVictimSelection, gpa: std.mem.Allocator, path: []const u8) !void {
+        if (!artifact_inventory.validateRelativePath(path)) return;
+        const copy = try gpa.dupe(u8, path);
+        errdefer gpa.free(copy);
+        const existing = try self.legacy_v6_output_paths.getOrPut(gpa, copy);
+        if (existing.found_existing) gpa.free(copy);
+    }
+
+    fn hasLegacyV6OutputProtection(self: *const CleanupVictimSelection, path: []const u8) bool {
+        return self.legacy_v6_output_paths.contains(path);
+    }
+
+    fn loadLegacyV6Inodes(self: *CleanupVictimSelection, io: Io, gpa: std.mem.Allocator, root: Io.Dir) !void {
+        if (self.legacy_v6_inodes_loaded) return;
+        try self.legacy_v6_inodes.ensureTotalCapacity(gpa, @intCast(self.legacy_v6_output_paths.count()));
+        var it = self.legacy_v6_output_paths.keyIterator();
+        while (it.next()) |path| {
+            const st = statFileConfined(io, root, path.*) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (!self.legacy_v6_inodes.contains(st.inode)) self.legacy_v6_inodes.putAssumeCapacity(st.inode, {});
+        }
+        self.legacy_v6_inodes_loaded = true;
+    }
+
+    /// Legacy protection follows runtime file identity for the same reason scan
+    /// ownership does: a case/normalization spelling that resolves to the same
+    /// object must not become a second cleanup pass around the migration run's
+    /// fail-closed decision. Missing evidence supplies no runtime identity;
+    /// exact spellings remain protected lexically above. Because this evidence
+    /// can only retain, never delete, even symlink leaves and non-regular
+    /// entries are treated conservatively by identity.
+    fn legacyV6ProtectionConflict(self: *CleanupVictimSelection, io: Io, gpa: std.mem.Allocator, root: Io.Dir, path: []const u8) !bool {
+        if (self.hasLegacyV6OutputProtection(path)) return true;
+        if (self.legacy_v6_output_paths.count() == 0) return false;
+        const candidate_stat = statFileConfined(io, root, path) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        try self.loadLegacyV6Inodes(io, gpa, root);
+        return self.legacy_v6_inodes.contains(candidate_stat.inode);
     }
 
     pub fn conflicts(self: *CleanupVictimSelection, io: Io, gpa: std.mem.Allocator, root: Io.Dir, path: []const u8) !bool {
@@ -440,6 +496,7 @@ pub const CleanupVictimSelection = struct {
         kind: artifact_inventory.Kind,
         path: []const u8,
     ) !bool {
+        if (kind != .html_page and try self.legacyV6ProtectionConflict(io, gpa, root, path)) return false;
         if (try self.conflicts(io, gpa, root, path)) return false;
         return priorArtifactOwnershipProven(io, root, self.prior_inventory, kind, path);
     }
@@ -457,8 +514,10 @@ pub const CleanupVictimSelection = struct {
         root: Io.Dir,
         path: []const u8,
     ) !bool {
+        if (try self.legacyV6ProtectionConflict(io, gpa, root, path)) return false;
         if (try self.conflicts(io, gpa, root, path)) return false;
         const record = try self.scanCandidateRecord(io, gpa, root, path) orelse return true;
+        if (self.hasLegacyV6OutputProtection(record.path)) return false;
         return artifactRecordMatchesTargetFile(io, root, record) catch |err| switch (err) {
             error.TargetOutputSymlink => return err,
             else => false,
@@ -661,6 +720,69 @@ test "runtime cleanup conflict conservatively preserves hard-linked identity" {
         tmp.dir.hardLink("a.txt", tmp.dir, "A.txt", io, .{}) catch return;
     }
     try testing.expect(try cleanupPathsConflict(testing.allocator, io, tmp.dir, "A.txt", "a.txt"));
+}
+
+test "legacy v6 protection blocks cross-kind and scan deletion but not html proof" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const original = "original victim bytes\n";
+    const records = try gpa.alloc(artifact_inventory.Record, 1);
+    records[0] = .{
+        .path = "victim.html",
+        .kind = .static_file,
+        .producer = "static-files",
+        .required = true,
+        .status = .committed,
+        .bytes = original.len,
+        .sha256 = hash_util.hexDigest(hash_util.hashBytes(original)),
+        .format_version = null,
+    };
+    var inventory: artifact_inventory.Inventory = .{
+        .gpa = gpa,
+        .target = "public",
+        .records = records,
+        .owns_strings = false,
+    };
+    defer inventory.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.html", .data = original });
+    var current_outputs = CurrentOutputs.init(&.{});
+    defer current_outputs.deinit(gpa);
+    var selection = CleanupVictimSelection.init(&inventory, &current_outputs);
+    defer selection.deinit(gpa);
+
+    try testing.expect(try selection.mayDeletePriorArtifact(io, gpa, tmp.dir, .static_file, "victim.html"));
+    try testing.expect(try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "victim.html"));
+
+    try selection.protectLegacyV6OutputPath(gpa, "victim.html");
+    try testing.expect(!try selection.mayDeletePriorArtifact(io, gpa, tmp.dir, .static_file, "victim.html"));
+    try testing.expect(!try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "victim.html"));
+
+    records[0].kind = .html_page;
+    records[0].producer = "html-render";
+    try testing.expect(try selection.mayDeletePriorArtifact(io, gpa, tmp.dir, .html_page, "victim.html"));
+}
+
+test "legacy v6 protection follows runtime file identity without deletion authority" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.html", .data = "foreign\n" });
+    tmp.dir.hardLink("victim.html", tmp.dir, "alias.html", io, .{}) catch return;
+
+    var current_outputs = CurrentOutputs.init(&.{});
+    defer current_outputs.deinit(gpa);
+    var selection = CleanupVictimSelection.init(null, &current_outputs);
+    defer selection.deinit(gpa);
+
+    try selection.protectLegacyV6OutputPath(gpa, "victim.html");
+    try testing.expect(!try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "victim.html"));
+    try testing.expect(!try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "alias.html"));
 }
 
 test "scan victim selection protects any committed prior artifact by exact bytes" {

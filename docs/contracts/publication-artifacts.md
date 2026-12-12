@@ -102,16 +102,23 @@ order, path separators, and lowercase digest encoding are deterministic.
 Strict parsing applies to current inventory evidence. A narrower migration
 compatibility parser may read a prior committed inventory under the byte-exact
 path rules accepted before portable-key hardening solely to recover prior
-artifact cleanup ownership and protected scan candidates; it never validates
-current evidence and never permits newly produced colliding outputs. Even a
-successful migration parse is only ownership evidence, not deletion authority:
-producer-selected cleanup must still match the requested canonical
-kind/producer, exact byte count and SHA-256 against the confined live
-candidate, and the current-output runtime-conflict decision before deleting or
-moving anything. Scan cleanup treats any committed record at the exact scanned
-path—or a record whose path resolves to the same runtime filesystem object—as a
-protected candidate under the same byte/digest and runtime-conflict proof,
-while truly unrecorded namespace candidates remain scan-owned.
+artifact cleanup ownership, protected scan candidates, and v6→v7 HTML
+retirement corroboration; it never validates current evidence and never permits
+newly produced colliding outputs. Even a successful migration parse is only
+ownership evidence, not deletion authority: producer-selected cleanup must
+still match the requested canonical kind/producer, exact byte count and SHA-256
+against the confined live candidate, and the current-output runtime-conflict
+decision before deleting or moving anything. Scan cleanup treats any committed
+record at the exact scanned path—or a record whose path resolves to the same
+runtime filesystem object—as a protected candidate under the same byte/digest
+and runtime-conflict proof, while truly unrecorded namespace candidates remain
+scan-owned. During the v6→v7 cache migration, a valid legacy cache output path
+additionally acts as same-run protection evidence only: it never authorizes
+deletion, but it prevents another cleanup kind or pass from overriding the
+migration proof's fail-closed decision. Protection applies to the exact legacy
+spelling and to filesystem spellings resolving to the same runtime object.
+That transitional protection ends with the successful v7 commit; subsequent
+runs apply the ordinary current-inventory scan ownership rules.
 
 ## Authoritative collection
 

@@ -762,3 +762,26 @@ test('Tab out of an open chrome panel closes it and lands on the next control', 
   await expect(typography).toHaveJSProperty('open', false);
   await expect(focus.getByRole('radio', { name: 'Write', exact: true })).toBeFocused();
 });
+
+test('a null focusout while focus remains inside does not close a chrome panel', async ({ page }) => {
+  await installApi(page);
+  await openFileAndEnterFocus(page);
+  const focus = page.getByRole('dialog', { name: 'Focus writing mode' });
+  const typography = focus.locator('details.focus-type:not(.focus-aids)');
+  const summary = typography.locator('summary');
+
+  await summary.focus();
+  await page.keyboard.press('Enter');
+  await expect(typography).toHaveJSProperty('open', true);
+  await page.keyboard.press('Tab');
+  await expect(focus.getByRole('radio', { name: 'M', exact: true })).toBeFocused();
+
+  // Some browser/platform focus transitions report no relatedTarget. That
+  // must not be mistaken for focus leaving the panel while the settled focus
+  // is still on one of its controls.
+  await summary.evaluate(element => {
+    element.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  });
+  await expect(typography).toHaveJSProperty('open', true);
+  await expect(focus.getByRole('radio', { name: 'M', exact: true })).toBeFocused();
+});

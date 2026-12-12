@@ -404,31 +404,40 @@ and direct-child changes correct across incremental builds; a title or parent
 change on any page dirties every page using graph chrome. The status field is
 load-bearing: flipping a page between `draft` and published-equivalent states
 changes what `{{nav}}`/`{{children}}` render and must dirty chrome pages.
-Layouts without graph
-chrome keep the prior page-local fingerprint inputs
+Layouts without graph chrome keep the prior page-local fingerprint inputs
 (source, includes, selected layout path + digest, entity id, target identity,
-and optional theme digest). Selected layout bytes and per-layout theme material
-(footer plus referenced theme assets) are hashed once per build per distinct
-selected layout and mixed into per-page fingerprints as fixed-size,
-domain-separated SHA-256 digests (`boris-const:layout` and `boris-const:theme`)
-instead of rehashing the full layout and theme payloads on every page.
+the optional documentation-link resolution digest, and optional theme digest).
+Selected layout bytes and per-layout theme material (footer plus referenced
+theme assets) are hashed once per build per distinct selected layout and mixed into per-page
+fingerprints as fixed-size, domain-separated SHA-256 digests
+(`boris-const:layout` and `boris-const:theme`) instead of rehashing the full
+layout and theme payloads on every page.
 
 Resolved inline Markdown links to discovered pages are also recorded as
-render-only cache dependencies. A target page source-path or output-path
-change therefore dirties its HTML referrers; these cache dependencies are not
-published as IR or RAG semantic edges.
+render-only cache dependencies. For every rewrite candidate, Boris records
+canonical source-path-keyed resolution material: missing, or the matched page's
+output path. When a page has at least one candidate, the compiler hashes that
+variable-length material once into a fixed-size, domain-separated digest and
+reuses the digest in the referrer fingerprint and heading-harvest key
+composition. A target page source-path or output-path change, a
+source-path/entity identity swap, or disappearance of a previously linked
+source path therefore dirties its HTML referrers, including when the current
+graph no longer carries the old reverse edge. These cache dependencies and
+fingerprint materials are not published as IR or RAG semantic edges.
 
 ### Incremental cache freshness (output digest)
 
 On `--incremental`, a page is **reused** only when all of the following hold:
 
 1. Prior `dist/.boris-cache/manifest.json` parses and its `format_version`
-   equals the fingerprint discriminator (`boris-cache-v6-content-digest`,
-   which folds a shared per-page content digest reused by heading harvest
-   alongside the once-per-build constant layout/theme digests).
+   equals the fingerprint discriminator (`boris-cache-v7-doclink-resolution`,
+   which folds the optional fixed-size documentation-link resolution digest
+   alongside the shared per-page content digest and the once-per-build constant
+   layout/theme digests).
 2. A manifest entry matches the page’s `entity_id`, `output_path`, effective
    `selected_layout`, and current **input** fingerprint (source / includes /
-   selected layout path + digest / target / nav digest / theme digest).
+   selected layout path + digest / target / nav digest / documentation-link
+   resolution digest / theme digest).
 3. The on-disk HTML file exists and is non-empty.
 4. The file’s **SHA-256** (lowercase hex) equals the entry’s `output_digest`.
 
@@ -439,8 +448,60 @@ without re-derivation under its own digest gate; see
 `--refresh-evidence` forces full re-derivation. Same-length
 corruption of published HTML must still fail the digest check and force a
 re-render. Older manifests with a different `format_version` (including
-`boris-cache-v1-multitarget` through `boris-cache-v4-table-viewport`) force a
+`boris-cache-v1-multitarget` through `boris-cache-v6-content-digest`) force a
 single cold rebuild.
+
+A `boris-cache-v6-content-digest` manifest is never eligible for v7 render or
+cache reuse, but a well-formed entry may still nominate a **retirement
+candidate only** during the v6→v7 upgrade. The nomination is not deletion
+authority. Before deleting such a candidate, cleanup must require all of the
+following:
+
+- a validated entity id whose canonical output path is exactly
+  `{entity_id}.html`, plus well-formed v6 fingerprint, byte-count, and digest
+  fields;
+- a `committed` prior artifact-inventory record for the same target-relative
+  path with canonical kind `html-page` and producer `html-render`;
+- agreement between the v6 entry's byte count/digest and that inventory
+  record, then exact agreement between the live file's byte count and SHA-256
+  and the inventory record;
+- no structural or runtime-filesystem conflict with any current output; and
+- confined, no-follow inspection and deletion beneath the target root.
+
+Missing, malformed, inconsistent, digest-mismatched, aliasing, or otherwise
+unproven legacy candidates are preserved fail-closed and do not fail the
+publication merely because ownership cannot be proven. Unrecorded files in the
+target are not scan-selected merely because the cache format changed. Ordinary
+v7 entries remain governed by the current-format cleanup rules; this narrow
+migration rule only prevents the format transition itself from stranding a
+genuinely retired, still inventory-proven page.
+
+An unsafe inspection boundary is not an ownership mismatch. If confined
+inspection of a well-formed, inventory-corroborating candidate reaches a
+symlinked or non-directory parent, migration fails before committing the v7
+cache and inventory. The legacy evidence therefore remains available after the
+operator corrects the path, and a later retry can still retire or preserve the
+candidate under the same proof rules.
+
+A valid target-relative output path in the legacy manifest is also same-run
+protection evidence for the shared victim-selection boundary. It never
+authorizes deletion by itself: when the html-page proof above does not
+authorize retirement, non-html producer cleanup and scan cleanup must not use
+another pass or another inventory kind to delete that path during the v6→v7
+migration run. Protection recognizes the exact legacy spelling and any
+filesystem spelling that resolves to the same runtime object; such a spelling
+is not a way around the fail-closed decision. This makes the decision
+authoritative across static, theme, content-local, and scan cleanup in that
+run.
+
+The protection is transitional, not a tombstone or durable quarantine. A
+successful v7 commit writes a cache and inventory that omit the retired page.
+Later runs therefore evaluate any remaining file under the ordinary
+current-inventory and namespace rules: outside scan-owned namespaces it remains
+in place unless independent ownership is proven; inside a documented
+scan-owned namespace it is an unrecorded namespace candidate and may be removed
+on the next green run even when its bytes were foreign. Boris does not retain a
+permanent ownership marker for bytes it never proved it owned.
 
 Manifest entry shape (deterministic field order; entries follow PageDb order):
 

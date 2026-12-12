@@ -16,12 +16,14 @@ const DurablePage = page_mod.DurablePage;
 
 /// Side-cache format for heading harvest (separate from page manifest so
 /// harvest-only format moves stay explicit). See #58, #1216.
-/// v2 reused the shared per-page content digest (entity_id + source +
-/// transitive includes + wiki reference material + input adapter) as the
-/// harvest key. v3 keeps that key and adds a digest of the cached id sequence,
-/// mixed with the entity id and harvest key, so damage to cached ids cannot
-/// pass validation merely because the input key matches. Older files are
-/// ignored and cleanly reharvested once.
+/// v3 stores resolution-aware harvest keys composed once during fingerprinting
+/// from the shared per-page content digest (entity_id + source + transitive
+/// includes + wiki reference material + input adapter) and the fixed-size
+/// documentation-link resolution digest. Each entry also carries a digest of
+/// the cached id sequence, mixed with the entity id and that same harvest key,
+/// so damage to cached ids cannot pass validation merely because the input key
+/// matches. Pre-resolution v3 raw-content keys naturally miss once and are
+/// rewritten; older v1/v2 files are ignored and cleanly reharvested once.
 pub const HEADING_HARVEST_FORMAT = "boris-heading-harvest-v3";
 
 pub const ParsedHeadingHarvestEntry = struct {
@@ -173,9 +175,9 @@ fn appendHarvestWriteEntry(
 /// Wiki fragments are emitted but not validated here (index bootstrapping).
 /// When no fragment links exist, returns an empty index (no render work).
 ///
-/// When `content_digests` is non-null (incremental HTML builds), each page's
-/// already-computed shared content digest doubles as its harvest key (#1216),
-/// avoiding redundant source/include/adapter hashing. When `prior_harvest` also
+/// When `harvest_keys` is non-null (incremental HTML builds), each page's
+/// already-computed resolution-aware harvest key is reused without redundant
+/// source/include/adapter hashing. When `prior_harvest` also
 /// matches that key under `HEADING_HARVEST_FORMAT`, Oliver is skipped for that
 /// page (#58). When `page_fragment_hits` is non-null, target ids are derived
 /// directly from the hits captured during fingerprinting instead of rescanning
@@ -192,7 +194,7 @@ pub fn buildSiteHeadingIndex(
     include_paths: [][][]u8,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
-    content_digests: ?[]const [32]u8,
+    harvest_keys: ?[]const cache_mod.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
@@ -232,7 +234,7 @@ pub fn buildSiteHeadingIndex(
     // entity_id → prior entry (only meaningful when harvest keys are supplied).
     var prior_map: std.StringHashMapUnmanaged(*const ParsedHeadingHarvestEntry) = .empty;
     defer prior_map.deinit(gpa);
-    if (content_digests != null) {
+    if (harvest_keys != null) {
         if (prior_harvest) |ph| {
             if (std.mem.eql(u8, ph.format, HEADING_HARVEST_FORMAT)) {
                 for (ph.entries) |*e| {
@@ -264,13 +266,13 @@ pub fn buildSiteHeadingIndex(
     var shared_doclink_map = if (nodes.len == 0) null else try doclink.buildSourceNodeMap(gpa, nodes);
     defer if (shared_doclink_map) |*m| m.deinit(gpa);
 
-    if (content_digests) |digests| std.debug.assert(digests.len == pages.len);
+    if (harvest_keys) |keys| std.debug.assert(keys.len == pages.len);
 
     for (pages, 0..) |page, page_idx| {
         if (!needed.contains(page.entity_id)) continue;
 
-        const key_hex_opt: ?[64]u8 = if (content_digests) |digests|
-            cache_mod.hexDigest(digests[page_idx])
+        const key_hex_opt: ?[cache_mod.HEADING_HARVEST_KEY_HEX_BYTES]u8 = if (harvest_keys) |keys|
+            cache_mod.hexHeadingHarvestKey(keys[page_idx])
         else
             null;
 

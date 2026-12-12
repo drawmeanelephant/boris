@@ -1427,6 +1427,7 @@ const SharedCompileState = struct {
     gpa: std.mem.Allocator,
     path_arena: std.heap.ArenaAllocator,
     dep_index: dependency.DependencyIndex,
+    doclink_materials: std.ArrayList([]const u8),
     /// Per-page immutable source bytes (parallel to PageDb). Owned by `gpa`
     /// when `owns_source_bytes` is true, or borrowed from caller-retained
     /// load/promote buffers when false.
@@ -1458,6 +1459,7 @@ const SharedCompileState = struct {
             for (self.source_bytes) |b| self.gpa.free(b);
             self.gpa.free(self.source_bytes);
         }
+        self.doclink_materials.deinit(self.gpa);
         self.dep_index.deinit();
         self.path_arena.deinit();
     }
@@ -1484,6 +1486,10 @@ const SharedCompileState = struct {
 
         var dep_index = dependency.DependencyIndex.init(gpa);
         errdefer dep_index.deinit();
+
+        var doclink_materials: std.ArrayList([]const u8) = .empty;
+        errdefer doclink_materials.deinit(gpa);
+        try doclink_materials.ensureTotalCapacity(gpa, db.len());
 
         var owned_source_bytes: ?[][]const u8 = null;
         var sources_filled: usize = 0;
@@ -1527,10 +1533,12 @@ const SharedCompileState = struct {
         try pipeline.populateDependencyIndexWithOptions(io, gpa, inc_alloc, content_root, dep_nodes, &dep_index, .{
             .quiet = quiet,
             .input_format = input_format,
+            .html_link_materials = &doclink_materials,
             .preloaded_sources = source_bytes,
             .recorder = recorder,
             .sink = sink,
         });
+        std.debug.assert(doclink_materials.items.len == db.len());
         if (recorder) |t| t.stop(.dependency_resolve);
 
         const include_bytes = try gpa.alloc([][]u8, db.len());
@@ -1602,6 +1610,7 @@ const SharedCompileState = struct {
             .gpa = gpa,
             .path_arena = path_arena,
             .dep_index = dep_index,
+            .doclink_materials = doclink_materials,
             .source_bytes = source_bytes,
             .owns_source_bytes = owned_source_bytes != null,
             .include_bytes = include_bytes,
@@ -2298,9 +2307,9 @@ fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entri
 /// Wiki fragments are emitted but not validated here (index bootstrapping).
 /// When no fragment links exist, returns an empty index (no render work).
 ///
-/// When `content_digests` is non-null (incremental), each page's already-computed
-/// shared content digest doubles as its harvest key (#1216), and matching entries
-/// in `prior_harvest` skip Oliver rendering (#58).
+/// When `harvest_keys` is non-null (incremental), each page's derived
+/// resolution-aware harvest key can match entries in `prior_harvest` and skip
+/// Oliver rendering (#58).
 fn buildSiteHeadingIndex(
     io: Io,
     gpa: std.mem.Allocator,
@@ -2310,7 +2319,7 @@ fn buildSiteHeadingIndex(
     shared: *const SharedCompileState,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
-    content_digests: ?[]const [32]u8,
+    harvest_keys: ?[]const cache.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
@@ -2327,7 +2336,7 @@ fn buildSiteHeadingIndex(
         shared.include_paths,
         input_format,
         prior_harvest,
-        content_digests,
+        harvest_keys,
         page_fragment_hits,
         recorder,
         sink,
@@ -3477,16 +3486,20 @@ fn prepareThemeMaterial(
 const IncrementalCacheState = struct {
     manifest_bytes: ?[]u8 = null,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest) = null,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest) = null,
     heading_harvest_bytes: ?[]u8 = null,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest) = null,
 
     fn deinit(self: *IncrementalCacheState, gpa: std.mem.Allocator) void {
         if (self.parsed_heading_harvest) |ph| ph.deinit();
         if (self.heading_harvest_bytes) |hb| gpa.free(hb);
+        if (self.legacy_v6_manifest) |lm| lm.deinit();
         if (self.parsed_manifest) |pm| pm.deinit();
         if (self.manifest_bytes) |mb| gpa.free(mb);
     }
 };
+
+const legacy_v6_cache_format_version = "boris-cache-v6-content-digest";
 
 fn loadIncrementalCacheState(
     io: Io,
@@ -3504,6 +3517,8 @@ fn loadIncrementalCacheState(
             // Reject pre-P3.3 or foreign manifests so fingerprints cannot be misread.
             if (std.mem.eql(u8, pm.value.format_version, cache.CACHE_FORMAT_VERSION)) {
                 state.parsed_manifest = pm;
+            } else if (std.mem.eql(u8, pm.value.format_version, legacy_v6_cache_format_version)) {
+                state.legacy_v6_manifest = pm;
             } else {
                 pm.deinit();
             }
@@ -3716,7 +3731,7 @@ const VerifiedPageOutput = struct {
 
 const FingerprintPlan = struct {
     fingerprints: [][]const u8,
-    content_digests: [][32]u8,
+    harvest_keys: []cache.HeadingHarvestKey,
     is_dirty: []bool,
     verified_outputs: []VerifiedPageOutput,
     /// Fragment-bearing wiki hits captured during the fingerprint scan,
@@ -3733,7 +3748,7 @@ const FingerprintPlan = struct {
             if (fp.len > 0) gpa.free(fp);
         }
         gpa.free(self.fingerprints);
-        gpa.free(self.content_digests);
+        gpa.free(self.harvest_keys);
         gpa.free(self.is_dirty);
         for (self.verified_outputs) |vo| {
             if (vo.bytes) |b| gpa.free(b);
@@ -3749,6 +3764,7 @@ const FingerprintPlan = struct {
 const PageFingerprint = struct {
     hex: []u8,
     content_digest: [32]u8,
+    harvest_key: cache.HeadingHarvestKey,
     body_offset: usize,
     line_base: u32,
     hashed: u64,
@@ -3906,6 +3922,14 @@ fn fingerprintPage(
         adapterIdentity(options.input_format),
         &content_hashed,
     );
+    // Canonical documentation-link resolution material is variable-length, so
+    // hash it exactly once per page. The fixed-size digest is then reused by
+    // both the outer page fingerprint and the heading-harvest key composition.
+    var doclink_hashed: u64 = 0;
+    const doclink_digest = cache.computeDoclinkResolutionDigestCounted(
+        shared.doclink_materials.items[page_idx],
+        &doclink_hashed,
+    );
     var fp_hashed: u64 = 0;
     const fp_bytes = cache.computePageFingerprintFromDigestsCounted(
         options.target_name,
@@ -3915,19 +3939,22 @@ fn fingerprintPage(
             .relation_material = relation_material,
             .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
             .head_material = head_material,
+            .doclink_digest = doclink_digest,
         },
         layout_digest,
         nav_material,
         theme_digest,
         &fp_hashed,
     );
+    const harvest_key = cache.composeHeadingHarvestKey(content_digest, doclink_digest);
     const hex = try fingerprintHex(fp_bytes, gpa);
     return .{
         .hex = hex,
         .content_digest = content_digest,
+        .harvest_key = harvest_key,
         .body_offset = body_offset,
         .line_base = fail_line_base,
-        .hashed = content_hashed + fp_hashed,
+        .hashed = content_hashed + fp_hashed + doclink_hashed,
     };
 }
 
@@ -4091,8 +4118,8 @@ fn computeFingerprintsAndDirty(
         gpa.free(fingerprints);
     }
 
-    const content_digests = try gpa.alloc([32]u8, db.len());
-    errdefer gpa.free(content_digests);
+    const harvest_keys = try gpa.alloc(cache.HeadingHarvestKey, db.len());
+    errdefer gpa.free(harvest_keys);
 
     const is_dirty = try gpa.alloc(bool, db.len());
     @memset(is_dirty, false);
@@ -4187,7 +4214,7 @@ fn computeFingerprintsAndDirty(
             &page_fragment_hits[page_idx],
         );
         fingerprints[page_idx] = fp.hex;
-        content_digests[page_idx] = fp.content_digest;
+        harvest_keys[page_idx] = fp.harvest_key;
         page_body_offsets[page_idx] = fp.body_offset;
         page_line_bases[page_idx] = fp.line_base;
         if (options.timings) |t| {
@@ -4233,7 +4260,7 @@ fn computeFingerprintsAndDirty(
 
     return .{
         .fingerprints = fingerprints,
-        .content_digests = content_digests,
+        .harvest_keys = harvest_keys,
         .is_dirty = is_dirty,
         .verified_outputs = verified_outputs,
         .page_fragment_hits = page_fragment_hits,
@@ -5029,6 +5056,17 @@ fn writeInventoryOverlay(
     if (options.timings) |t| t.bump(.stage_renames, 1);
 }
 
+fn protectLegacyV6OutputPaths(
+    gpa: std.mem.Allocator,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
+) !void {
+    const lm = legacy_v6_manifest orelse return;
+    for (lm.value.entries) |entry| {
+        try victim_selection.protectLegacyV6OutputPath(gpa, entry.output_path);
+    }
+}
+
 fn commitStagedTree(
     io: Io,
     gpa: std.mem.Allocator,
@@ -5040,6 +5078,7 @@ fn commitStagedTree(
     dist_dir_rel: []const u8,
     prior_inventory: ?*const artifact_inventory.Inventory,
     current_cleanup_paths: []const []const u8,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
     test_fail_commit_publish_path: ?[]const u8,
     recorder: ?*timings.Recorder,
 ) !void {
@@ -5062,6 +5101,7 @@ fn commitStagedTree(
         defer precommit_outputs.deinit(gpa);
         var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &precommit_outputs);
         defer victim_selection.deinit(gpa);
+        try protectLegacyV6OutputPaths(gpa, &victim_selection, legacy_v6_manifest);
         const ownership_transfer = try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .sitemap, prior_path);
         if (ownership_transfer) {
             cwd.deleteFile(io, sitemap_backup_rel) catch |err| switch (err) {
@@ -5151,11 +5191,66 @@ fn publishStandardSiteReport(
     try standard_site_emit.writeReport(io, dist_dir, report_json);
 }
 
+fn cacheEntryHexFieldWellFormed(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |byte| {
+        if (!((byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))) return false;
+    }
+    return true;
+}
+
 fn cacheEntryOutputPathIsConsistent(entry: ParsedCacheEntry) bool {
     if (!identity.validateEntityId(entry.entity_id)) return false;
     if (entry.output_path.len != entry.entity_id.len + ".html".len) return false;
     if (!std.mem.startsWith(u8, entry.output_path, entry.entity_id)) return false;
     return std.mem.endsWith(u8, entry.output_path, ".html");
+}
+
+fn legacyV6RetirementCandidateWellFormed(entry: ParsedCacheEntry) bool {
+    if (!cacheEntryOutputPathIsConsistent(entry)) return false;
+    if (!artifact_inventory.validateRelativePath(entry.output_path)) return false;
+    if (!cacheEntryHexFieldWellFormed(entry.fingerprint)) return false;
+    if (!cacheEntryHexFieldWellFormed(entry.output_digest)) return false;
+    return entry.output_size != 0;
+}
+
+fn legacyV6InventoryRecordCorroboratesEntry(entry: ParsedCacheEntry, record: artifact_inventory.Record) bool {
+    const record_bytes = std.math.cast(u64, record.bytes) orelse return false;
+    if (entry.output_size != record_bytes) return false;
+    return std.mem.eql(u8, entry.output_digest, &record.sha256);
+}
+
+fn mayDeleteLegacyV6RetirementCandidate(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
+    entry: ParsedCacheEntry,
+) !bool {
+    if (!legacyV6RetirementCandidateWellFormed(entry)) return false;
+    const inventory = victim_selection.prior_inventory orelse return false;
+    const record = output_cleanup.committedArtifactRecord(inventory, .html_page, entry.output_path) orelse return false;
+    if (!legacyV6InventoryRecordCorroboratesEntry(entry, record)) return false;
+    return victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path);
+}
+
+fn preflightLegacyV6RetirementCandidates(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    prior_inventory: ?*const artifact_inventory.Inventory,
+    current_cleanup_paths: []const []const u8,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
+) !void {
+    const lm = legacy_v6_manifest orelse return;
+    var current_outputs = output_cleanup.CurrentOutputs.init(current_cleanup_paths);
+    defer current_outputs.deinit(gpa);
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
+    defer victim_selection.deinit(gpa);
+
+    for (lm.value.entries) |entry| {
+        _ = try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, &victim_selection, entry);
+    }
 }
 
 fn cleanupStaleOutputs(
@@ -5168,6 +5263,7 @@ fn cleanupStaleOutputs(
     content_assets: *const content_asset.SiteAssetInventory,
     theme_root: []const u8,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
     static_entries: []const static_files.Entry,
     victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
@@ -5188,6 +5284,16 @@ fn cleanupStaleOutputs(
             if (live_paths.contains(entry.output_path)) continue;
             if (!try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path)) continue;
 
+            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                error.TargetOutputSymlink => return err,
+                else => {},
+            };
+        }
+    } else if (legacy_v6_manifest) |lm| {
+        for (lm.value.entries) |entry| {
+            if (live_paths.contains(entry.output_path)) continue;
+            if (!try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, victim_selection, entry)) continue;
             output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
                 error.FileNotFound => {},
                 error.TargetOutputSymlink => return err,
@@ -5301,14 +5407,14 @@ fn runHeadingHarvest(
     shared: *const SharedCompileState,
     site: *const FrozenSite,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest),
-    content_digests: ?[]const [32]u8,
+    harvest_keys: ?[]const cache.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     include_cache: ?*include_mod.IncludeCache,
 ) !HeadingIndexes {
     // Heading id index for wiki `[[entity#heading]]` (Oliver-rendered ids only;
     // only pages that are fragment targets are rendered for the index).
-    // Incremental: reuse shared per-page content digests as harvest keys (#1216)
-    // so unchanged targets skip Oliver rendering without rehashing bytes (#58).
+    // Incremental: reuse resolution-aware harvest keys so unchanged targets
+    // skip Oliver rendering without rehashing bytes (#58).
     const prior_harvest: ?*const ParsedHeadingHarvest = if (parsed_heading_harvest) |*ph| &ph.value else null;
     if (options.timings) |t| t.start(.heading_harvest);
     const heading_built = try buildSiteHeadingIndex(
@@ -5320,7 +5426,7 @@ fn runHeadingHarvest(
         shared,
         options.input_format,
         prior_harvest,
-        content_digests,
+        harvest_keys,
         page_fragment_hits,
         options.timings,
         options.diagnostics,
@@ -5554,7 +5660,7 @@ fn compilePagesInner(
         shared,
         site,
         cache_state.parsed_heading_harvest,
-        if (options.incremental) fp_plan.content_digests else null,
+        if (options.incremental) fp_plan.harvest_keys else null,
         fp_plan.page_fragment_hits,
         &include_cache,
     );
@@ -5663,7 +5769,6 @@ fn compilePagesInner(
     else
         .{};
     defer prior_cleanup.deinit(gpa);
-
     const prior_inventory: ?*const artifact_inventory.Inventory = if (prior_cleanup.inventory) |*inventory| inventory else null;
 
     var committed_via_fresh_dir = false;
@@ -5714,6 +5819,14 @@ fn compilePagesInner(
 
     const dist_dir = dist_dir_opt.?;
     if (!committed_via_fresh_dir) {
+        try preflightLegacyV6RetirementCandidates(
+            io,
+            gpa,
+            dist_dir,
+            prior_inventory,
+            current_cleanup_paths.items,
+            cache_state.legacy_v6_manifest,
+        );
         try commitStagedTree(
             io,
             gpa,
@@ -5725,6 +5838,7 @@ fn compilePagesInner(
             options.dist_dir,
             prior_inventory,
             current_cleanup_paths.items,
+            cache_state.legacy_v6_manifest,
             options.test_fail_commit_publish_path,
             options.timings,
         );
@@ -5734,6 +5848,7 @@ fn compilePagesInner(
     defer current_outputs.deinit(gpa);
     var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
     defer victim_selection.deinit(gpa);
+    try protectLegacyV6OutputPaths(gpa, &victim_selection, cache_state.legacy_v6_manifest);
 
     for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns or a
@@ -5756,7 +5871,7 @@ fn compilePagesInner(
     }
 
     if (!committed_via_fresh_dir) {
-        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries, &victim_selection);
+        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, cache_state.legacy_v6_manifest, static_entries, &victim_selection);
 
         // Drop staging tree (errdefer also cleans on earlier failure).
         if (stage_dir_opt) |d| {
@@ -6063,4 +6178,5 @@ test {
     _ = @import("compile_head_test.zig");
     _ = @import("compile_publication_evidence_test.zig");
     _ = @import("compile_standard_site_test.zig");
+    _ = @import("output_cleanup.zig");
 }

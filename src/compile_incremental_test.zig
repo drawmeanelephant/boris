@@ -1617,6 +1617,548 @@ test "--timings page_reads stays N across cold, unchanged, true-leaf edit, and d
     }
 }
 
+test "incremental Markdown links follow explicit-id source path swaps like a clean build" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-id-swap", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "[go](b.md)\n");
+    try writeTreeFile(io, work, "content/b.md", "---\nid: b\n---\nb\n");
+    try writeTreeFile(io, work, "content/c.md", "---\nid: c\n---\nc\n");
+    try writeTreeFile(io, work, "content/control.md", "# Control\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 4), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+
+    const b_source = try std.fmt.allocPrint(gpa, "{s}/b.md", .{content});
+    defer gpa.free(b_source);
+    const c_source = try std.fmt.allocPrint(gpa, "{s}/c.md", .{content});
+    defer gpa.free(c_source);
+    const swap_source = try std.fmt.allocPrint(gpa, "{s}/swap.tmp", .{content});
+    defer gpa.free(swap_source);
+    try cwd.rename(b_source, cwd, swap_source, io);
+    try cwd.rename(c_source, cwd, b_source, io);
+    try cwd.rename(swap_source, cwd, c_source, io);
+
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, options)).pages_written);
+    const incremental_html = try readTargetPayload(io, gpa, dist, "a.html");
+    defer gpa.free(incremental_html);
+    try std.testing.expect(std.mem.indexOf(u8, incremental_html, "href=\"c.html\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, incremental_html, "href=\"b.html\"") == null);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+    });
+    const clean_html = try readTargetPayload(io, gpa, clean_dist, "a.html");
+    defer gpa.free(clean_html);
+    try std.testing.expectEqualStrings(clean_html, incremental_html);
+}
+
+test "incremental Markdown links match clean failure when a linked source path disappears" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-path-move", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "[go](b.md)\n");
+    try writeTreeFile(io, work, "content/b.md", "---\nid: stable\n---\nstable\n");
+    try writeTreeFile(io, work, "content/control.md", "# Control\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+
+    const b_source = try std.fmt.allocPrint(gpa, "{s}/b.md", .{content});
+    defer gpa.free(b_source);
+    const c_source = try std.fmt.allocPrint(gpa, "{s}/c.md", .{content});
+    defer gpa.free(c_source);
+    try cwd.rename(b_source, cwd, c_source, io);
+
+    var incremental_collector = diag.Collector.init(gpa, io);
+    defer incremental_collector.deinit();
+    var incremental_options = options;
+    incremental_options.diagnostics = &incremental_collector;
+    try std.testing.expectError(error.LinkAuditFailed, compileHtmlSite(io, gpa, incremental_options));
+
+    var clean_collector = diag.Collector.init(gpa, io);
+    defer clean_collector.deinit();
+    try std.testing.expectError(error.LinkAuditFailed, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+        .diagnostics = &clean_collector,
+    }));
+
+    try std.testing.expectEqual(clean_collector.list.items.len, incremental_collector.list.items.len);
+    for (incremental_collector.list.items, clean_collector.list.items) |actual, expected| {
+        try std.testing.expectEqual(expected.severity, actual.severity);
+        try std.testing.expectEqual(expected.code, actual.code);
+        try std.testing.expectEqualStrings(expected.message, actual.message);
+        try std.testing.expectEqualStrings(expected.remediation, actual.remediation);
+        try std.testing.expectEqualStrings(expected.source_path, actual.source_path);
+        try std.testing.expectEqual(expected.line, actual.line);
+        try std.testing.expectEqual(expected.column, actual.column);
+        try std.testing.expectEqualStrings(expected.id, actual.id);
+    }
+    try std.testing.expectEqual(@as(usize, 1), incremental_collector.list.items.len);
+    try std.testing.expectEqual(diag.Code.EROUTEMISSING, incremental_collector.list.items[0].code);
+}
+
+test "incremental Markdown links keep heading harvest valid for structurally unsafe ids" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-heading-structure", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/t.md", "---\nid: t\n---\n# [l](target.md)\n");
+    try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
+    try writeTreeFile(io, work, "content/ref.md", "---\nid: ref\n---\n[[t#l]]\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+    const harvest_before = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
+    defer gpa.free(harvest_before);
+    try std.testing.expect(std.mem.indexOf(u8, harvest_before, "\"ids\": [\"l\"]") != null);
+
+    try writeTreeFile(io, work, "content/target.md", "---\nid: foo(\n---\ntarget\n");
+
+    var incremental_collector = diag.Collector.init(gpa, io);
+    defer incremental_collector.deinit();
+    var incremental_options = options;
+    incremental_options.diagnostics = &incremental_collector;
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, incremental_options)).pages_written);
+
+    const incremental_html = try readTargetPayload(io, gpa, dist, "t.html");
+    defer gpa.free(incremental_html);
+    try std.testing.expectEqualStrings("<h1 id=\"l\"><a href=\"foo(.html\">l</a></h1>\n", incremental_html);
+    const harvest_after = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
+    defer gpa.free(harvest_after);
+    // The rendered heading id stays `l`, but the resolution-dependent harvest
+    // key must still change so cached ids are never trusted across a target
+    // output-path rewrite.
+    try std.testing.expect(!std.mem.eql(u8, harvest_before, harvest_after));
+    try std.testing.expect(std.mem.indexOf(u8, harvest_after, "\"ids\": [\"l\"]") != null);
+    try std.testing.expectEqual(@as(usize, 0), incremental_collector.list.items.len);
+
+    var clean_collector = diag.Collector.init(gpa, io);
+    defer clean_collector.deinit();
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+        .diagnostics = &clean_collector,
+    });
+    const clean_html = try readTargetPayload(io, gpa, clean_dist, "t.html");
+    defer gpa.free(clean_html);
+    try std.testing.expectEqualStrings(clean_html, incremental_html);
+    try std.testing.expectEqual(@as(usize, 0), clean_collector.list.items.len);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+}
+
+fn expectNonLinkIncrementalParity(
+    case_name: []const u8,
+    heading_line: []const u8,
+    fragment: []const u8,
+    expected_html: []const u8,
+) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-nonlink-{s}", .{ tmp.sub_path, case_name });
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    const t_source = try std.fmt.allocPrint(gpa, "---\nid: t\n---\n{s}\n", .{heading_line});
+    defer gpa.free(t_source);
+    try writeTreeFile(io, work, "content/t.md", t_source);
+    try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
+    const ref_source = try std.fmt.allocPrint(gpa, "---\nid: ref\n---\n[[t#{s}]]\n", .{fragment});
+    defer gpa.free(ref_source);
+    try writeTreeFile(io, work, "content/ref.md", ref_source);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+    const harvest_before = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
+    defer gpa.free(harvest_before);
+
+    try writeTreeFile(io, work, "content/target.md", "---\nid: zz\n---\ntarget\n");
+
+    var incremental_collector = diag.Collector.init(gpa, io);
+    defer incremental_collector.deinit();
+    var incremental_options = options;
+    incremental_options.diagnostics = &incremental_collector;
+    _ = try compileHtmlSite(io, gpa, incremental_options);
+    try std.testing.expectEqual(@as(usize, 0), incremental_collector.list.items.len);
+
+    const incremental_html = try readTargetPayload(io, gpa, dist, "t.html");
+    defer gpa.free(incremental_html);
+    try std.testing.expectEqualStrings(expected_html, incremental_html);
+    const harvest_after = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
+    defer gpa.free(harvest_after);
+    try std.testing.expectEqualStrings(harvest_before, harvest_after);
+
+    var clean_collector = diag.Collector.init(gpa, io);
+    defer clean_collector.deinit();
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+        .diagnostics = &clean_collector,
+    });
+    const clean_html = try readTargetPayload(io, gpa, clean_dist, "t.html");
+    defer gpa.free(clean_html);
+    try std.testing.expectEqualStrings(clean_html, incremental_html);
+    try std.testing.expectEqual(clean_collector.list.items.len, incremental_collector.list.items.len);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+}
+
+fn expectDoclinkEndToEnd(
+    case_name: []const u8,
+    body: []const u8,
+    include_path: ?[]const u8,
+    include_bytes: []const u8,
+    expected_html: []const u8,
+) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-e2e-{s}", .{ tmp.sub_path, case_name });
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", body);
+    try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
+    if (include_path) |path| try writeTreeFile(io, work, path, include_bytes);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+    });
+    const html = try readTargetPayload(io, gpa, dist, "a.html");
+    defer gpa.free(html);
+    try std.testing.expectEqualStrings(expected_html, html);
+}
+
+test "documentation links keep valid include and nested-label forms end to end" {
+    try expectDoclinkEndToEnd(
+        "title-include",
+        "[l](target.md \"{{include includes/title.md}}\")\n",
+        "content/includes/title.md",
+        "safe title",
+        "<p><a href=\"safe.html\" title=\"safe title\">l</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "middle-include-label",
+        "[pre {{include includes/mid.md}} post](target.md)\n",
+        "content/includes/mid.md",
+        "middle",
+        "<p><a href=\"safe.html\">pre middle post</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "nested-unrelated-reference",
+        "[outer [inner] label](target.md)\n\n[x]: https://x.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [inner] label</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "nested-benign-include",
+        "[outer [inner] label](target.md)\n\n{{include includes/benign.md}}\n",
+        "content/includes/benign.md",
+        "inc\n",
+        "<p><a href=\"safe.html\">outer [inner] label</a></p>\n<p>inc</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "blank-line-reference-title",
+        "[outer [x] label](target.md)\n\n[x]: https://inner.test \"a\n\nb\"\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<p>[x]: https://inner.test &quot;a</p>\n<p>b&quot;</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "atx-interrupted-reference-title",
+        "[outer [x] label](target.md)\n\n[x]: https://inner.test \"a\n# interrupt\n\"\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<p>[x]: https://inner.test &quot;a</p>\n<h1 id=\"interrupt\">interrupt</h1>\n<p>&quot;</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "blockquote-lazy-continuation",
+        "[outer [x] label](target.md)\n\n> ordinary\n[x]: https://inner.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<blockquote>\n<p>ordinary\n[x]: https://inner.test</p>\n</blockquote>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "list-lazy-continuation",
+        "[outer [x] label](target.md)\n\n- ordinary\n[x]: https://inner.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<ul>\n<li>ordinary\n[x]: https://inner.test</li>\n</ul>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "indented-list-lazy-continuation",
+        "[outer [x] label](target.md)\n\n- ordinary\n  [x]: https://inner.test\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">outer [x] label</a></p>\n<ul>\n<li>ordinary\n[x]: https://inner.test</li>\n</ul>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "inline-code-wiki-shaped-label",
+        "[see `[[missing]]`](target.md)\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\">see <code>[[missing]]</code></a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "real-wiki-token-label",
+        "[see [[safe]]](target.md)\n",
+        null,
+        "",
+        "<p>[see <a href=\"safe.html\">safe</a>](target.md)</p>\n",
+    );
+}
+
+test "documentation links scan independent links after opener overflow end to end" {
+    const gpa = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    try expected.appendSlice(gpa, "<p>");
+    for (0..1024) |_| {
+        try body.appendSlice(gpa, "[a");
+        try expected.appendSlice(gpa, "[a");
+    }
+    try body.appendSlice(gpa, "\n[x](target.md)\n");
+    try expected.appendSlice(gpa, "\n<a href=\"safe.html\">x</a></p>\n");
+
+    try expectDoclinkEndToEnd("opener-overflow", body.items, null, "", expected.items);
+}
+
+test "incremental Markdown links leave escaped and nested non-links stable like clean builds" {
+    try expectNonLinkIncrementalParity(
+        "escaped",
+        "# \\[l](target.md)",
+        "ltargetmd",
+        "<h1 id=\"ltargetmd\">[l](target.md)</h1>\n",
+    );
+    try expectNonLinkIncrementalParity(
+        "nested",
+        "# [outer [inner](https://example.test)](target.md)",
+        "outer-innertargetmd",
+        "<h1 id=\"outer-innertargetmd\">[outer <a href=\"https://example.test\">inner</a>](target.md)</h1>\n",
+    );
+}
+
+test "incremental heading harvest naturally migrates raw v3 content-digest keys" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-harvest-key-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "---\nid: index\n---\n[[safe#l]]\n");
+    const target_source = "---\nid: safe\n---\n# [l](target.md)\n";
+    try writeTreeFile(io, work, "content/target.md", target_source);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
+    defer gpa.free(harvest_path);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, options)).pages_written);
+    const harvest_current = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(harvest_current);
+
+    // Rewrite the otherwise-current v3 entry to the pre-fix key shape: the raw
+    // shared content digest, before documentation-link resolution became part
+    // of the derivation. Its ids_digest is recomputed over that same raw key,
+    // so the next build proves natural key migration rather than an integrity
+    // failure: it must miss once and then write the resolution-aware key.
+    const raw_key = cache.hexDigest(cache.computePageContentDigest("safe", target_source, &.{}, "", ""));
+    const key_marker = "\"harvest_key\": \"";
+    const key_start = std.mem.indexOf(u8, harvest_current, key_marker).? + key_marker.len;
+    const key_end = std.mem.indexOfScalarPos(u8, harvest_current, key_start, '"') orelse return error.TestUnexpectedResult;
+    const current_key = harvest_current[key_start..key_end];
+    try std.testing.expect(!std.mem.eql(u8, current_key, &raw_key));
+    const with_raw_key = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
+        harvest_current[0..key_start],
+        raw_key,
+        harvest_current[key_end..],
+    });
+    defer gpa.free(with_raw_key);
+
+    const legacy_ids = [_][]const u8{"l"};
+    const raw_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("safe", &raw_key, &legacy_ids));
+    const digest_marker = "\"ids_digest\": \"";
+    const digest_start = std.mem.indexOf(u8, with_raw_key, digest_marker).? + digest_marker.len;
+    const legacy_harvest = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
+        with_raw_key[0..digest_start],
+        raw_ids_digest,
+        with_raw_key[digest_start + 64 ..],
+    });
+    defer gpa.free(legacy_harvest);
+    try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = legacy_harvest });
+
+    var migration_rec = timings.Recorder.init(io);
+    const migration_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .timings = &migration_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), migration_stats.pages_written);
+    const harvest_migrated = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(harvest_migrated);
+    try std.testing.expectEqualStrings(harvest_current, harvest_migrated);
+
+    // The migration cost is exactly the harvest re-render: unchanged page
+    // freshness/evidence fast paths are the same in both builds, while the
+    // second build gains one heading-harvest cache hit.
+    var warm_rec = timings.Recorder.init(io);
+    const warm_stats = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .timings = &warm_rec,
+    });
+    try std.testing.expectEqual(@as(usize, 0), warm_stats.pages_written);
+    try std.testing.expectEqual(
+        migration_rec.counters[@backingInt(timings.Counter.fast_path_hits)] + 1,
+        warm_rec.counters[@backingInt(timings.Counter.fast_path_hits)],
+    );
+    const harvest_warm = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(harvest_warm);
+    try std.testing.expectEqualStrings(harvest_current, harvest_warm);
+}
+
 test "incremental: prior v4 cache format forces exactly one cold rebuild then reuses" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1670,6 +2212,621 @@ test "incremental: prior v4 cache format forces exactly one cold rebuild then re
 
     const warm = try compileHtmlSite(io, gpa, opts);
     try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
+}
+
+test "incremental v6 migration retires inventory-proven page without render reuse" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-retirement-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, gone_output, .{ .follow_symlinks = false }));
+
+    const migrated = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(migrated);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, "gone.html") == null);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const artifacts = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts, "gone.html") == null);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, gone_output, .{ .follow_symlinks = false }));
+}
+
+test "incremental v6 migration rejects a symlinked retired parent before cache commit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-retirement-symlink-parent", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/sub/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/sub/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/sub/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const retired_parent = try std.fmt.allocPrint(gpa, "{s}/sub", .{dist});
+    defer gpa.free(retired_parent);
+    const outside_output = try std.fmt.allocPrint(gpa, "{s}/outside/gone.html", .{work});
+    defer gpa.free(outside_output);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const victim_bytes = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(victim_bytes);
+    const artifacts_before = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts_before);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    try cwd.deleteTree(io, retired_parent);
+    try writeTreeFile(io, work, "outside/gone.html", victim_bytes);
+    cwd.symLink(io, "../outside", retired_parent, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try std.testing.expectError(error.TargetOutputSymlink, compileHtmlSite(io, gpa, opts));
+    const outside_after_failure = try readFileAlloc(io, cwd, outside_output, gpa);
+    defer gpa.free(outside_after_failure);
+    try std.testing.expectEqualStrings(victim_bytes, outside_after_failure);
+
+    const failed_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(failed_manifest);
+    try std.testing.expectEqualStrings(man_v6, failed_manifest);
+    try std.testing.expect(std.mem.indexOf(u8, failed_manifest, "sub/gone.html") != null);
+    const artifacts_after_failure = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts_after_failure);
+    try std.testing.expectEqualStrings(artifacts_before, artifacts_after_failure);
+
+    try cwd.deleteFile(io, retired_parent);
+    try cwd.createDirPath(io, retired_parent);
+    try cwd.writeFile(io, .{ .sub_path = gone_output, .data = victim_bytes });
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, gone_output, .{ .follow_symlinks = false }));
+    const migrated = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(migrated);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, "sub/gone.html") == null);
+    const artifacts_after_migration = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts_after_migration);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts_after_migration, "sub/gone.html") == null);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+}
+
+test "incremental v6 migration preserves unproven and inconsistent candidates" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-unproven-retirement", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const sentinel_output = try std.fmt.allocPrint(gpa, "{s}/owner.txt", .{dist});
+    defer gpa.free(sentinel_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const foreign = "foreign replacement bytes\n";
+    try cwd.writeFile(io, .{ .sub_path = gone_output, .data = foreign });
+    try cwd.writeFile(io, .{ .sub_path = sentinel_output, .data = "deployment owned\n" });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    _ = try compileHtmlSite(io, gpa, opts);
+    const after = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(foreign, after);
+    const sentinel = try readFileAlloc(io, cwd, sentinel_output, gpa);
+    defer gpa.free(sentinel);
+    try std.testing.expectEqualStrings("deployment owned\n", sentinel);
+}
+
+test "incremental v6 migration preserves current static output at a retired page path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-static-handoff", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+    const static_root = try std.fmt.allocPrint(gpa, "{s}/static", .{work});
+    defer gpa.free(static_root);
+    try cwd.createDirPath(io, static_root);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const static_dir = try std.fmt.allocPrint(gpa, "{s}/static", .{work});
+    defer gpa.free(static_dir);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const static_gone = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{static_dir});
+    defer gpa.free(static_gone);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .static_dir = static_dir,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const prior_bytes = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(prior_bytes);
+    try cwd.writeFile(io, .{ .sub_path = static_gone, .data = prior_bytes });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    _ = try compileHtmlSite(io, gpa, opts);
+    const after = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(prior_bytes, after);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const artifacts = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts, "\"kind\": \"static-file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts, "gone.html") != null);
+}
+
+test "incremental v6 migration malformed candidates fail closed without breaking compilation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-malformed-retirement", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/badhex.md", "BadHex\n");
+    try writeTreeFile(io, work, "content/badpath.md", "BadPath\n");
+    try writeTreeFile(io, work, "content/badsize.md", "BadSize\n");
+    try writeTreeFile(io, work, "content/wrongdigest.md", "WrongDigest\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 5), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Record the genuine retired bytes for later comparison, then rewrite the
+    // manifest as v6 with one malformed or inconsistent field per candidate.
+    var genuine: [4][]u8 = undefined;
+    const names = [_][]const u8{ "badhex", "badpath", "badsize", "wrongdigest" };
+    for (names, 0..) |name, i| {
+        const out_path = try std.fmt.allocPrint(gpa, "{s}/{s}.html", .{ dist, name });
+        defer gpa.free(out_path);
+        genuine[i] = try readFileAlloc(io, cwd, out_path, gpa);
+    }
+    defer for (genuine) |bytes| gpa.free(bytes);
+
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    var parsed = try std.json.parseFromSlice(compile_cache.ParsedCacheManifest, gpa, man_current, .{});
+    defer parsed.deinit();
+    for (parsed.value.entries) |*entry| {
+        if (std.mem.eql(u8, entry.entity_id, "badhex")) {
+            entry.output_digest = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        } else if (std.mem.eql(u8, entry.entity_id, "badpath")) {
+            entry.output_path = "badpath2.html";
+        } else if (std.mem.eql(u8, entry.entity_id, "badsize")) {
+            entry.output_size += 1;
+        } else if (std.mem.eql(u8, entry.entity_id, "wrongdigest")) {
+            entry.output_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+        }
+    }
+    parsed.value.format_version = "boris-cache-v6-content-digest";
+    const man_v6 = try std.json.Stringify.valueAlloc(gpa, parsed.value, .{});
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+
+    // Place genuine `badpath` bytes at the bit-flipped path too: even when the
+    // flipped nomination lands on real bytes, entity/path inconsistency must
+    // keep cleanup from treating it as a proven victim.
+    const flipped_output = try std.fmt.allocPrint(gpa, "{s}/badpath2.html", .{dist});
+    defer gpa.free(flipped_output);
+    try cwd.writeFile(io, .{ .sub_path = flipped_output, .data = genuine[1] });
+
+    for (names) |name| {
+        const source_path = try std.fmt.allocPrint(gpa, "{s}/{s}.md", .{ content, name });
+        defer gpa.free(source_path);
+        try cwd.deleteFile(io, source_path);
+    }
+
+    // Compilation itself must stay green: unproven legacy candidates are
+    // preserved fail-closed, never treated as fatal.
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    for (names, 0..) |name, i| {
+        const out_path = try std.fmt.allocPrint(gpa, "{s}/{s}.html", .{ dist, name });
+        defer gpa.free(out_path);
+        const after = try readFileAlloc(io, cwd, out_path, gpa);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(genuine[i], after);
+    }
+    const flipped_after = try readFileAlloc(io, cwd, flipped_output, gpa);
+    defer gpa.free(flipped_after);
+    try std.testing.expectEqualStrings(genuine[1], flipped_after);
+}
+
+test "incremental v6 migration without prior inventory preserves retired page fail-closed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-no-inventory-retirement", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const genuine = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(genuine);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    // Remove the corroborating inventory: ownership can no longer be proven,
+    // so the candidate must survive even though its live bytes are genuine.
+    try cwd.deleteFile(io, artifacts_path);
+    try cwd.deleteFile(io, gone_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    const after = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(genuine, after);
+}
+
+test "incremental v6 migration namespace protection is transitional scan ownership" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-namespace-transition", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/victim.md", "---\nid: x.assets/foo\n---\nRetired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const victim_output = try std.fmt.allocPrint(gpa, "{s}/x.assets/foo.html", .{dist});
+    defer gpa.free(victim_output);
+    const victim_source = try std.fmt.allocPrint(gpa, "{s}/victim.md", .{content});
+    defer gpa.free(victim_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const foreign = "foreign namespace replacement\n";
+    try cwd.writeFile(io, .{ .sub_path = victim_output, .data = foreign });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, victim_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    const after_first = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_first);
+    try std.testing.expectEqualStrings(foreign, after_first);
+
+    // The protection is deliberately scoped to the migration run. Once the
+    // successful v7 inventory no longer records the retired page, ordinary
+    // content-local scan ownership applies to the unrecorded namespace file.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, victim_output, .{ .follow_symlinks = false }));
+}
+
+test "incremental v6 migration protects missing-inventory namespace victim for one run" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-missing-inventory-namespace", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/victim.md", "---\nid: x.assets/foo\n---\nRetired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const victim_output = try std.fmt.allocPrint(gpa, "{s}/x.assets/foo.html", .{dist});
+    defer gpa.free(victim_output);
+    const victim_source = try std.fmt.allocPrint(gpa, "{s}/victim.md", .{content});
+    defer gpa.free(victim_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const foreign = "foreign namespace replacement\n";
+    try cwd.writeFile(io, .{ .sub_path = victim_output, .data = foreign });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, artifacts_path);
+    try cwd.deleteFile(io, victim_source);
+
+    // Without inventory, html-page ownership can never be proven. The legacy
+    // manifest path is still same-run protection evidence, so content-local
+    // scan cleanup cannot delete the foreign file during the migration run.
+    try std.testing.expectEqual(@as(usize, 1), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const after_first = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_first);
+    try std.testing.expectEqualStrings(foreign, after_first);
+
+    // Once the v7 commit has retired the legacy evidence, the ordinary
+    // transitional scan-owned namespace rule applies on the next run.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, victim_output, .{ .follow_symlinks = false }));
+}
+
+test "incremental v6 migration wrong-kind inventory cannot delete through static cleanup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-wrong-kind-inventory", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/victim.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const victim_output = try std.fmt.allocPrint(gpa, "{s}/victim.html", .{dist});
+    defer gpa.free(victim_output);
+    const victim_source = try std.fmt.allocPrint(gpa, "{s}/victim.md", .{content});
+    defer gpa.free(victim_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const genuine = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(genuine);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+
+    const inventory_bytes = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(inventory_bytes);
+    var inventory_json = try std.json.parseFromSlice(std.json.Value, gpa, inventory_bytes, .{});
+    defer inventory_json.deinit();
+    const artifacts = inventory_json.value.object.getPtr("artifacts").?;
+    var mutated = false;
+    for (artifacts.array.items) |*record| {
+        const path = record.object.get("path").?.string;
+        if (!std.mem.eql(u8, path, "victim.html")) continue;
+        try record.object.put(inventory_json.arena.allocator(), "kind", .{ .string = "static-file" });
+        try record.object.put(inventory_json.arena.allocator(), "producer", .{ .string = "static-files" });
+        try record.object.put(inventory_json.arena.allocator(), "semantics", .{ .string = "static" });
+        mutated = true;
+    }
+    try std.testing.expect(mutated);
+    const wrong_kind_inventory = try std.json.Stringify.valueAlloc(gpa, inventory_json.value, .{});
+    defer gpa.free(wrong_kind_inventory);
+    try cwd.writeFile(io, .{ .sub_path = artifacts_path, .data = wrong_kind_inventory });
+    try cwd.deleteFile(io, victim_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    const after_first = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_first);
+    try std.testing.expectEqualStrings(genuine, after_first);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const after_second = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_second);
+    try std.testing.expectEqualStrings(genuine, after_second);
 }
 
 test "incremental: constant layout and theme digests preserve per-layout invalidation" {
@@ -2228,13 +3385,13 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"proof_pack\"") != null);
 }
 
-test "--timings attributes v5-to-v6 migration, legacy heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
+test "--timings attributes v5-to-v7 migration, legacy heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = Io.Dir.cwd();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-v6-migration", .{tmp.sub_path});
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/timings-v7-migration", .{tmp.sub_path});
     defer gpa.free(work);
     try cwd.createDirPath(io, work);
 
@@ -2253,7 +3410,7 @@ test "--timings attributes v5-to-v6 migration, legacy heading harvest, and keeps
     const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
     defer gpa.free(harvest_path);
 
-    // Seed v6 manifest + v3 heading harvest.
+    // Seed the current v7 manifest + v3 heading harvest.
     _ = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist,
@@ -2261,15 +3418,15 @@ test "--timings attributes v5-to-v6 migration, legacy heading harvest, and keeps
         .quiet = true,
         .incremental = true,
     });
-    const man_v6 = try readFileAlloc(io, cwd, manifest_path, gpa);
-    defer gpa.free(man_v6);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
     const hh_v3 = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(hh_v3);
-    try std.testing.expect(std.mem.indexOf(u8, man_v6, "boris-cache-v6-content-digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, man_current, cache.CACHE_FORMAT_VERSION) != null);
     try std.testing.expect(std.mem.indexOf(u8, hh_v3, compile_heading.HEADING_HARVEST_FORMAT) != null);
 
     // Downgrade both cache files to pre-#1231 v5/v1 formats.
-    const man_v5 = try std.mem.replaceOwned(u8, gpa, man_v6, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
+    const man_v5 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
     defer gpa.free(man_v5);
     try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v5 });
     const hh_v1 = try std.mem.replaceOwned(u8, gpa, hh_v3, compile_heading.HEADING_HARVEST_FORMAT, "boris-heading-harvest-v1");
@@ -2277,8 +3434,9 @@ test "--timings attributes v5-to-v6 migration, legacy heading harvest, and keeps
     try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = hh_v1 });
 
     // Migration build: reads both legacy cache files (+2 output_reads), skips
-    // stale freshness checks (0), re-renders both pages, rewrites v6/v3, and
-    // reuses unchanged evidence because rendered HTML bytes are identical.
+    // stale freshness checks (0), re-renders both pages, rewrites the current
+    // manifest/v3 harvest, and reuses unchanged evidence because rendered HTML
+    // bytes are identical.
     var mig_rec = timings.Recorder.init(io);
     const mig_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,
@@ -2301,7 +3459,7 @@ test "--timings attributes v5-to-v6 migration, legacy heading harvest, and keeps
     defer gpa.free(migrated_man);
     const migrated_hh = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(migrated_hh);
-    try std.testing.expectEqualStrings(man_v6, migrated_man);
+    try std.testing.expectEqualStrings(man_current, migrated_man);
     try std.testing.expectEqualStrings(hh_v3, migrated_hh);
 
     // Subsequent unchanged rebuild reuses both pages and the v3 heading harvest.

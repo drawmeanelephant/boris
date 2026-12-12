@@ -2069,7 +2069,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try cwd.createDirPath(io, work);
 
     // 1. End-to-end Textile incremental build: verifies Textile pages build
-    // cleanly, persist v5 fingerprints incorporating textile.adapter_identity,
+    // cleanly, persist current fingerprints incorporating textile.adapter_identity,
     // and reuse cache on no-op incremental rebuild.
     const textile_src =
         \\---
@@ -2111,7 +2111,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
 
     // 2. Directly exercise buildSiteHeadingIndex with Textile and Cooklang
-    // adapters: a v2 prior harvest keyed by Markdown's empty adapter identity
+    // adapters: a v3 prior harvest keyed by Markdown's empty adapter identity
     // must miss under Textile/Cooklang and re-harvest real adapted headings,
     // whereas a matching adapter digest hits cache.
     var textile_dir = try cwd.openDir(io, textile_content, .{});
@@ -2143,12 +2143,19 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     const md_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", "");
     const textile_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", textile.adapter_identity);
     try std.testing.expect(!std.mem.eql(u8, &md_digest, &textile_digest));
+    const doclink_material = "boris-doclink-resolution-v1";
+    const doclink_digest = cache.computeDoclinkResolutionDigestCounted(doclink_material, null);
+    const md_key = cache.composeHeadingHarvestKey(md_digest, doclink_digest);
+    const textile_key = cache.composeHeadingHarvestKey(textile_digest, doclink_digest);
+    try std.testing.expect(!std.mem.eql(u8, &md_key, &textile_key));
 
-    const md_key_hex = cache.hexDigest(md_digest);
+    const md_key_hex = cache.hexHeadingHarvestKey(md_key);
     const stale_ids = [_][]const u8{"stale-markdown-only"};
+    const stale_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("index", &md_key_hex, &stale_ids));
     var wrong_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
         .entity_id = "index",
         .harvest_key = &md_key_hex,
+        .ids_digest = &stale_ids_digest,
         .ids = &stale_ids,
     }};
     const wrong_prior: compile_heading.ParsedHeadingHarvest = .{
@@ -2156,7 +2163,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
         .entries = &wrong_entries,
     };
 
-    const textile_digests = [_][32]u8{textile_digest};
+    const textile_harvest_keys = [_]cache.HeadingHarvestKey{textile_key};
     var rec_miss = timings.Recorder.init(io);
     const built_miss = try compile_heading.buildSiteHeadingIndex(
         io,
@@ -2169,7 +2176,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
         &inc_paths,
         .textile,
         &wrong_prior,
-        &textile_digests,
+        &textile_harvest_keys,
         &hits_per_page,
         &rec_miss,
         null,
@@ -2186,7 +2193,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try std.testing.expect(!idx_miss.has("index", "stale-markdown-only"));
 
     // Matching Textile adapter digest hits cache (fast_path_hits == 1).
-    const textile_key_hex = cache.hexDigest(textile_digest);
+    const textile_key_hex = cache.hexHeadingHarvestKey(textile_key);
     const good_ids = [_][]const u8{"section-one"};
     const good_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("index", &textile_key_hex, &good_ids));
     var good_entries = [_]compile_heading.ParsedHeadingHarvestEntry{.{
@@ -2211,7 +2218,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
         &inc_paths,
         .textile,
         &good_prior,
-        &textile_digests,
+        &textile_harvest_keys,
         &hits_per_page,
         &rec_hit,
         null,
@@ -2249,7 +2256,7 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
         &inc_paths,
         .textile,
         &damaged_prior,
-        &textile_digests,
+        &textile_harvest_keys,
         &hits_per_page,
         &rec_damaged,
         null,
@@ -2263,10 +2270,11 @@ test "Feature 9 incremental: heading harvest adapter identity invalidates across
     try std.testing.expect(idx_damaged.has("index", "section-one"));
     try std.testing.expect(!idx_damaged.has("index", "stale-cache-only"));
 
-    // Cooklang adapter produces a third distinct digest for the same bytes.
+    // Cooklang adapter produces a third distinct harvest key for the same bytes.
     const cook_digest = cache.computePageContentDigest("index", textile_src, &.{}, "", cooklang_seam.adapter_identity);
-    try std.testing.expect(!std.mem.eql(u8, &cook_digest, &md_digest));
-    try std.testing.expect(!std.mem.eql(u8, &cook_digest, &textile_digest));
+    const cook_key = cache.composeHeadingHarvestKey(cook_digest, doclink_digest);
+    try std.testing.expect(!std.mem.eql(u8, &cook_key, &md_key));
+    try std.testing.expect(!std.mem.eql(u8, &cook_key, &textile_key));
 }
 
 test "Feature 9 incremental: explicit cache migration invalidates legacy heading harvest and v5 manifest once (#1216)" {
@@ -2318,10 +2326,10 @@ test "Feature 9 incremental: explicit cache migration invalidates legacy heading
     });
     const v3_harvest = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(v3_harvest);
-    const v5_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
-    defer gpa.free(v5_manifest);
+    const current_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(current_manifest);
     try std.testing.expect(std.mem.indexOf(u8, v3_harvest, HEADING_HARVEST_FORMAT) != null);
-    try std.testing.expect(std.mem.indexOf(u8, v5_manifest, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, current_manifest, cache.CACHE_FORMAT_VERSION) != null);
 
     // 1. Legacy v1/v2 heading-harvest caches (even with bogus stale ids) are
     // ignored and cleanly migrated once to v3; the subsequent build reuses v3.
@@ -2354,15 +2362,15 @@ test "Feature 9 incremental: explicit cache migration invalidates legacy heading
         try std.testing.expectEqualStrings(v3_harvest, migrated_harvest);
     }
 
-    // 2. Legacy v5 page manifest triggers one-time cold rebuild and rewrites v6;
-    // the subsequent incremental build writes 0 pages.
-    const v5_pos = std.mem.indexOf(u8, v5_manifest, cache.CACHE_FORMAT_VERSION) orelse return error.TestUnexpectedResult;
-    const v5_prior_manifest = try std.fmt.allocPrint(gpa, "{s}boris-cache-v5-constant-digests{s}", .{
-        v5_manifest[0..v5_pos],
-        v5_manifest[v5_pos + cache.CACHE_FORMAT_VERSION.len ..],
+    // 2. Legacy v5 page manifest triggers one-time cold rebuild and rewrites
+    // the current format; the subsequent incremental build writes 0 pages.
+    const current_pos = std.mem.indexOf(u8, current_manifest, cache.CACHE_FORMAT_VERSION) orelse return error.TestUnexpectedResult;
+    const prior_manifest = try std.fmt.allocPrint(gpa, "{s}boris-cache-v5-constant-digests{s}", .{
+        current_manifest[0..current_pos],
+        current_manifest[current_pos + cache.CACHE_FORMAT_VERSION.len ..],
     });
-    defer gpa.free(v5_prior_manifest);
-    try writeTreeFile(io, work, "dist/.boris-cache/manifest.json", v5_prior_manifest);
+    defer gpa.free(prior_manifest);
+    try writeTreeFile(io, work, "dist/.boris-cache/manifest.json", prior_manifest);
 
     const rebuilt = try compileHtmlSite(io, gpa, .{
         .content_root = content,
@@ -2374,7 +2382,7 @@ test "Feature 9 incremental: explicit cache migration invalidates legacy heading
     try std.testing.expectEqual(@as(usize, 2), rebuilt.pages_written);
     const migrated_manifest = try readFileAlloc(io, cwd, manifest_path, gpa);
     defer gpa.free(migrated_manifest);
-    try std.testing.expectEqualStrings(v5_manifest, migrated_manifest);
+    try std.testing.expectEqualStrings(current_manifest, migrated_manifest);
 
     const noop = try compileHtmlSite(io, gpa, .{
         .content_root = content,
