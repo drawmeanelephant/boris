@@ -42,6 +42,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const output_cleanup = @import("output_cleanup.zig");
 
 pub const content_marker = "{{content}}";
 pub const nav_marker = "{{nav}}";
@@ -864,12 +865,17 @@ fn countHexTempNames(io: Io, dir: Io.Dir) !usize {
 }
 
 /// Best-effort scrub of orphan atomic temps under `.boris-cache/` namespace.
-/// Confined strictly to `.boris-cache/` when present; never performs recursive
-/// or heuristic deletion over the live published output tree.
-/// Never fails the compile: all errors are swallowed.
-pub fn scrubStaleAtomicTemps(io: Io, dist_dir: Io.Dir, gpa: std.mem.Allocator) void {
+/// Confined strictly to a real, no-follow `.boris-cache/` directory when
+/// present; never performs recursive or heuristic deletion over the live
+/// published output tree. A symlinked or non-directory cache root fails closed
+/// before any deletion because it is not the compiler-owned scratch namespace.
+pub fn scrubStaleAtomicTemps(io: Io, dist_dir: Io.Dir, gpa: std.mem.Allocator) !void {
     _ = gpa;
-    var cache_dir = dist_dir.openDir(io, ".boris-cache", .{ .iterate = true }) catch return;
+    var cache_dir = output_cleanup.openDirConfined(io, dist_dir, ".boris-cache", true) catch |err| switch (err) {
+        error.FileNotFound => return,
+        error.TargetOutputSymlink => return err,
+        else => return,
+    };
     defer cache_dir.close(io);
 
     var it = cache_dir.iterate();
@@ -936,7 +942,7 @@ test "scrubStaleAtomicTemps preserves legitimate user assets and cleans boris-ca
 
     var dir = try cwd.openDir(io, work, .{ .iterate = true });
     defer dir.close(io);
-    scrubStaleAtomicTemps(io, dir, gpa);
+    try scrubStaleAtomicTemps(io, dir, gpa);
 
     // Live assets in subdirectories like assets/ are preserved.
     try cwd.access(io, asset_hex, .{});
@@ -946,6 +952,47 @@ test "scrubStaleAtomicTemps preserves legitimate user assets and cleans boris-ca
     try std.testing.expectError(error.FileNotFound, cwd.access(io, cache_orphan_hex, .{}));
     try std.testing.expectError(error.FileNotFound, cwd.access(io, cache_orphan_tmp, .{}));
     try cwd.access(io, cache_keep, .{});
+}
+
+test "scrubStaleAtomicTemps rejects a symlinked boris-cache before outside deletion" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-scrub-symlink-cache", .{tmp.sub_path});
+    defer gpa.free(work);
+    const dist_path = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist_path);
+    try cwd.createDirPath(io, dist_path);
+
+    const victim_hex = try std.fmt.allocPrint(gpa, "{s}/victim-cache/0123456789abcdef", .{work});
+    defer gpa.free(victim_hex);
+    const victim_tmp = try std.fmt.allocPrint(gpa, "{s}/victim-cache/worker.tmp", .{work});
+    defer gpa.free(victim_tmp);
+    const victim_keep = try std.fmt.allocPrint(gpa, "{s}/victim-cache/keep.txt", .{work});
+    defer gpa.free(victim_keep);
+    const victim_dir = try std.fmt.allocPrint(gpa, "{s}/victim-cache", .{work});
+    defer gpa.free(victim_dir);
+    try cwd.createDirPath(io, victim_dir);
+    try cwd.writeFile(io, .{ .sub_path = victim_hex, .data = "hex" });
+    try cwd.writeFile(io, .{ .sub_path = victim_tmp, .data = "tmp" });
+    try cwd.writeFile(io, .{ .sub_path = victim_keep, .data = "keep" });
+
+    const cache_link = try std.fmt.allocPrint(gpa, "{s}/.boris-cache", .{dist_path});
+    defer gpa.free(cache_link);
+    cwd.symLink(io, "../victim-cache", cache_link, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    var dist = try cwd.openDir(io, dist_path, .{ .iterate = true });
+    defer dist.close(io);
+    try std.testing.expectError(error.TargetOutputSymlink, scrubStaleAtomicTemps(io, dist, gpa));
+    try cwd.access(io, victim_hex, .{});
+    try cwd.access(io, victim_tmp, .{});
+    try cwd.access(io, victim_keep, .{});
 }
 
 test "layout split is zero-copy into raw" {

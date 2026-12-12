@@ -57,6 +57,7 @@ const timings = @import("timings.zig");
 const compile_stage = @import("compile_stage.zig");
 const compile_cache = @import("compile_cache.zig");
 const compile_heading = @import("compile_heading.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const head_metadata = @import("head_metadata.zig");
 const rss = @import("rss.zig");
 const image_dimensions = @import("image_dimensions.zig");
@@ -3427,6 +3428,12 @@ fn discoverStaticFiles(
     const content_outs = try content_assets.collectOutputPaths(gpa);
     defer gpa.free(content_outs);
 
+    const standard_site_owned = [_][]const u8{standard_site.well_known_path};
+    const standard_site_well_known_emittable = if (options.standard_site_verification) |ctx|
+        ctx.surfaces.well_known.emittable
+    else
+        false;
+    const extra_owned_paths: []const []const u8 = if (standard_site_well_known_emittable) &standard_site_owned else &.{};
     try static_files.checkCollisions(
         gpa,
         entries,
@@ -3435,6 +3442,7 @@ fn discoverStaticFiles(
         content_outs,
         search_index.output_path,
         options.sitemap_path,
+        extra_owned_paths,
     );
     return entries;
 }
@@ -3489,7 +3497,7 @@ fn loadIncrementalCacheState(
 ) IncrementalCacheState {
     var state: IncrementalCacheState = .{};
     if (!incremental) return state;
-    if (readFileAlloc(io, dist_dir, ".boris-cache/manifest.json", gpa)) |bytes| {
+    if (output_cleanup.readFileAllocConfined(io, dist_dir, ".boris-cache/manifest.json", gpa)) |bytes| {
         if (output_reads_counter) |c| c.* += 1;
         state.manifest_bytes = bytes;
         if (std.json.parseFromSlice(ParsedCacheManifest, gpa, bytes, .{ .ignore_unknown_fields = true })) |pm| {
@@ -3501,7 +3509,7 @@ fn loadIncrementalCacheState(
             }
         } else |_| {}
     } else |_| {}
-    if (readFileAlloc(io, dist_dir, ".boris-cache/heading-harvest.json", gpa)) |bytes| {
+    if (output_cleanup.readFileAllocConfined(io, dist_dir, ".boris-cache/heading-harvest.json", gpa)) |bytes| {
         if (output_reads_counter) |c| c.* += 1;
         state.heading_harvest_bytes = bytes;
         if (std.json.parseFromSlice(ParsedHeadingHarvest, gpa, bytes, .{ .ignore_unknown_fields = true })) |ph| {
@@ -4588,6 +4596,7 @@ fn runPostRenderOverlay(
     content_assets: *const content_asset.SiteAssetInventory,
     static_entries: []const static_files.Entry,
     prior_sitemap_marker_present: bool,
+    current_cleanup_paths: *std.ArrayList([]const u8),
 ) !SiteOverlay {
     if (options.incremental and options.test_fail_cache_publish) {
         return error.TestInjectedCachePublishFailure;
@@ -4875,6 +4884,7 @@ fn runPostRenderOverlay(
         theme_bundle,
         content_assets,
         static_entries,
+        current_cleanup_paths,
     );
     staged_files += 1;
 
@@ -4895,12 +4905,15 @@ fn writeInventoryOverlay(
     theme_bundle: *const theme_mod.ThemeBundle,
     content_assets: *const content_asset.SiteAssetInventory,
     static_entries: []const static_files.Entry,
+    current_cleanup_paths: *std.ArrayList([]const u8),
 ) !void {
     var inventory_inputs: std.ArrayList(artifact_inventory.Input) = .empty;
     defer inventory_inputs.deinit(gpa);
+    var content_asset_count: usize = 0;
+    for (content_assets.pages) |page_assets| content_asset_count += page_assets.entries.len;
     try inventory_inputs.ensureTotalCapacity(
         gpa,
-        db.len() + theme_bundle.assets.len + content_assets.pages.len + static_entries.len + 3,
+        db.len() + theme_bundle.assets.len + content_asset_count + static_entries.len + 3,
     );
     for (db.items(), 0..) |page, page_idx| {
         const verified = &verified_outputs[page_idx];
@@ -4991,6 +5004,13 @@ fn writeInventoryOverlay(
             .source = .overlay,
         });
     }
+    // Cleanup ownership is derived from the same inventory inputs that prove
+    // publication, so a newly inventoried producer cannot be omitted from the
+    // protection set by a separate hand-maintained list.
+    try current_cleanup_paths.ensureUnusedCapacity(gpa, inventory_inputs.items.len);
+    for (inventory_inputs.items) |input| {
+        current_cleanup_paths.appendAssumeCapacity(input.spec.path);
+    }
     if (options.test_fail_before_inventory_write) return error.TestInjectedInventoryWriteFailure;
     if (options.timings) |t| t.start(.inventory);
     defer if (options.timings) |t| t.stop(.inventory);
@@ -5018,6 +5038,8 @@ fn commitStagedTree(
     prior_sitemap_path: ?[]const u8,
     sitemap_path: ?[]const u8,
     dist_dir_rel: []const u8,
+    prior_inventory: ?*const artifact_inventory.Inventory,
+    current_cleanup_paths: []const []const u8,
     test_fail_commit_publish_path: ?[]const u8,
     recorder: ?*timings.Recorder,
 ) !void {
@@ -5035,18 +5057,26 @@ fn commitStagedTree(
     else
         false;
     if (sitemap_changed) {
-        cwd.deleteFile(io, sitemap_backup_rel) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-        if (dist_dir.statFile(io, prior_sitemap_path.?, .{ .follow_symlinks = false })) |stat| {
-            if (stat.kind == .sym_link) return error.TargetOutputSymlink;
-            if (stat.kind != .file) return error.SitemapOwnershipCorrupt;
-            try dist_dir.rename(prior_sitemap_path.?, cwd, sitemap_backup_rel, io);
-            sitemap_backed_up = true;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+        const prior_path = prior_sitemap_path.?;
+        var precommit_outputs = output_cleanup.CurrentOutputs.init(current_cleanup_paths);
+        defer precommit_outputs.deinit(gpa);
+        var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &precommit_outputs);
+        defer victim_selection.deinit(gpa);
+        const ownership_transfer = try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .sitemap, prior_path);
+        if (ownership_transfer) {
+            cwd.deleteFile(io, sitemap_backup_rel) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            if (output_cleanup.statFileConfined(io, dist_dir, prior_path)) |stat| {
+                if (stat.kind == .sym_link) return error.TargetOutputSymlink;
+                if (stat.kind != .file) return error.SitemapOwnershipCorrupt;
+                try output_cleanup.renameFileFromConfinedSource(io, dist_dir, prior_path, cwd, sitemap_backup_rel);
+                sitemap_backed_up = true;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
         }
     }
 
@@ -5069,7 +5099,7 @@ fn commitStagedTree(
         },
     ) catch |err| {
         if (sitemap_backed_up) {
-            try cwd.rename(sitemap_backup_rel, dist_dir, prior_sitemap_path.?, io);
+            try output_cleanup.renameFileToConfinedDestination(io, cwd, sitemap_backup_rel, dist_dir, prior_sitemap_path.?);
             // Restore the ownership marker too in case `.boris-cache/sitemap-output-path`
             // was already promoted before the failing payload, so a subsequent retry
             // still sees and cleans up `prior_sitemap_path`.
@@ -5089,12 +5119,19 @@ fn publishStandardSiteReport(
     ctx: *const standard_site_emit.VerificationContext,
     wke: *const standard_site_emit.WellKnownEmission,
     prior_emitted: bool,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
     if (prior_emitted and !ctx.surfaces.well_known.emittable) {
-        dist_dir.deleteFile(io, standard_site.well_known_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+        const ownership_proven = output_cleanup.fileBytesMatchConfined(io, dist_dir, standard_site.well_known_path, ctx.surfaces.well_known.content) catch |err| switch (err) {
+            error.TargetOutputSymlink => return err,
+            else => false,
         };
+        if (ownership_proven and !try victim_selection.conflicts(io, gpa, dist_dir, standard_site.well_known_path)) {
+            output_cleanup.deleteFileConfined(io, dist_dir, standard_site.well_known_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
     }
     var doc_emissions: std.ArrayList(standard_site_emit.DocumentEmission) = .empty;
     defer {
@@ -5114,6 +5151,13 @@ fn publishStandardSiteReport(
     try standard_site_emit.writeReport(io, dist_dir, report_json);
 }
 
+fn cacheEntryOutputPathIsConsistent(entry: ParsedCacheEntry) bool {
+    if (!identity.validateEntityId(entry.entity_id)) return false;
+    if (entry.output_path.len != entry.entity_id.len + ".html".len) return false;
+    if (!std.mem.startsWith(u8, entry.output_path, entry.entity_id)) return false;
+    return std.mem.endsWith(u8, entry.output_path, ".html");
+}
+
 fn cleanupStaleOutputs(
     io: Io,
     gpa: std.mem.Allocator,
@@ -5125,6 +5169,7 @@ fn cleanupStaleOutputs(
     theme_root: []const u8,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
     static_entries: []const static_files.Entry,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
     // Live page-output set for this build. Shared by stale cleanup AND the theme
     // scrub below, so a page published under `assets/` is never mistaken for an
@@ -5139,9 +5184,15 @@ fn cleanupStaleOutputs(
 
     if (parsed_manifest) |pm| {
         for (pm.value.entries) |entry| {
-            if (!live_paths.contains(entry.output_path)) {
-                dist_dir.deleteFile(io, entry.output_path) catch {};
-            }
+            if (!cacheEntryOutputPathIsConsistent(entry)) continue;
+            if (live_paths.contains(entry.output_path)) continue;
+            if (!try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path)) continue;
+
+            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                error.TargetOutputSymlink => return err,
+                else => {},
+            };
         }
     } else if (!options.incremental) {
         // Full rebuild: remove html outputs under dist that are not in this build.
@@ -5167,8 +5218,10 @@ fn cleanupStaleOutputs(
         }
         // Skip currently-declared static passthrough files (e.g. a root-level
         // `.html` embed): they are committed generations, not stale page
-        // outputs. Stale (no-longer-declared) static files are already
-        // removed by scrubStaleStaticFiles before this walker runs.
+        // outputs. Retired static files that the ownership-aware static scrub
+        // preserved (for example because their bytes were replaced) remain
+        // protected prior-inventory candidates for this walker rather than
+        // becoming independent scan victims.
         var static_html_paths: std.StringHashMapUnmanaged(void) = .empty;
         defer static_html_paths.deinit(gpa);
         for (static_entries) |entry| {
@@ -5207,7 +5260,12 @@ fn cleanupStaleOutputs(
             // must never delete `index.html` out from under it.
             if (std.mem.eql(u8, rel, artifact_inventory.proof_index_output_path)) continue;
             if (!live_paths.contains(rel)) {
-                dist_dir.deleteFile(io, entry.path) catch {};
+                if (!try victim_selection.mayDeleteScanCandidate(io, gpa, dist_dir, rel)) continue;
+                output_cleanup.deleteFileConfined(io, dist_dir, rel) catch |err| switch (err) {
+                    error.FileNotFound, error.InvalidArtifactPath => {},
+                    error.TargetOutputSymlink => return err,
+                    else => {},
+                };
             }
         }
     }
@@ -5216,12 +5274,12 @@ fn cleanupStaleOutputs(
     // in the theme inventory so prior dist does not retain orphans — but never a
     // live page output published under assets/.
     if (theme_root.len > 0) {
-        theme_mod.scrubOrphanThemeAssets(io, dist_dir, gpa, theme_bundle.assets, &live_paths);
+        try theme_mod.scrubOrphanThemeAssets(io, dist_dir, gpa, theme_bundle.assets, &live_paths, victim_selection);
     }
 
     // Content-local sibling assets: drop removed/renamed files under `*.assets/`.
     // Theme-owned `assets/` is never touched.
-    content_asset.scrubOrphanContentAssets(io, dist_dir, gpa, content_assets);
+    try content_asset.scrubOrphanContentAssets(io, dist_dir, gpa, content_assets, victim_selection);
 }
 
 const HeadingIndexes = struct {
@@ -5407,16 +5465,19 @@ fn compilePagesInner(
     }
 
     const output_reads_counter = if (options.timings) |t| t.counterPtr(.output_reads) else null;
+
+    // Establish the cache root with no-follow semantics before reading or
+    // scrubbing any cache metadata. A symlinked/non-directory `.boris-cache`
+    // is not compiler-owned scratch and fails closed before deletion.
+    if (dist_dir_opt) |dist_dir| {
+        try assemble.scrubStaleAtomicTemps(io, dist_dir, gpa);
+    }
+
     var prior_sitemap: PriorSitemapOwnership = if (dist_dir_opt) |dist_dir|
         try readPriorSitemapOwnership(io, gpa, dist_dir, output_reads_counter)
     else
         .{};
     defer prior_sitemap.deinit(gpa);
-
-    // Best-effort: remove orphan createFileAtomic temps left by interrupted runs.
-    if (dist_dir_opt) |dist_dir| {
-        assemble.scrubStaleAtomicTemps(io, dist_dir, gpa);
-    }
 
     // Sibling staging: render dirty pages here; commit only after full target success.
     const stage_rel = try stageRelForDist(gpa, options.dist_dir);
@@ -5570,6 +5631,9 @@ fn compilePagesInner(
         if (!staged) analysis_cache_reuse_possible = true;
     }
 
+    var current_cleanup_paths: std.ArrayList([]const u8) = .empty;
+    defer current_cleanup_paths.deinit(gpa);
+
     var site_overlay = try runPostRenderOverlay(
         io,
         gpa,
@@ -5586,6 +5650,7 @@ fn compilePagesInner(
         &content_assets,
         static_entries,
         prior_sitemap.marker_present,
+        &current_cleanup_paths,
     );
     defer site_overlay.deinit(gpa);
     staged_file_count += site_overlay.staged_files;
@@ -5598,6 +5663,8 @@ fn compilePagesInner(
     else
         .{};
     defer prior_cleanup.deinit(gpa);
+
+    const prior_inventory: ?*const artifact_inventory.Inventory = if (prior_cleanup.inventory) |*inventory| inventory else null;
 
     var committed_via_fresh_dir = false;
     if (fresh_target) {
@@ -5635,6 +5702,16 @@ fn compilePagesInner(
         }
     }
 
+    if (options.standard_site_verification != null) {
+        try current_cleanup_paths.append(gpa, standard_site_emit.ownership_path);
+        try current_cleanup_paths.append(gpa, standard_site_emit.report_output_path);
+        if (site_overlay.wke) |wke| {
+            if (wke.project_path) |path| try current_cleanup_paths.append(gpa, path);
+            if (wke.sideband_path) |path| try current_cleanup_paths.append(gpa, path);
+        }
+    }
+    try current_cleanup_paths.appendSlice(gpa, &artifact_inventory.reserved_paths);
+
     const dist_dir = dist_dir_opt.?;
     if (!committed_via_fresh_dir) {
         try commitStagedTree(
@@ -5646,57 +5723,40 @@ fn compilePagesInner(
             prior_sitemap.path,
             options.sitemap_path,
             options.dist_dir,
+            prior_inventory,
+            current_cleanup_paths.items,
             options.test_fail_commit_publish_path,
             options.timings,
         );
     }
 
-    var current_asset_count: usize = 0;
-    for (content_assets.pages) |p| current_asset_count += p.entries.len;
-    var current_cleanup_paths: std.ArrayList([]const u8) = .empty;
-    defer current_cleanup_paths.deinit(gpa);
-    try current_cleanup_paths.ensureTotalCapacity(
-        gpa,
-        db.len() + theme_bundle.assets.len + current_asset_count + static_entries.len + 2,
-    );
-    for (db.items()) |p| current_cleanup_paths.appendAssumeCapacity(p.output_path);
-    for (theme_bundle.assets) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
-    for (content_assets.pages) |p| for (p.entries) |a| {
-        current_cleanup_paths.appendAssumeCapacity(a.output_rel);
-    };
-    for (static_entries) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
-    if (options.sitemap_path) |s| current_cleanup_paths.appendAssumeCapacity(s);
-    if (options.feed) |feed| current_cleanup_paths.appendAssumeCapacity(feed.path);
+    var current_outputs = output_cleanup.CurrentOutputs.init(current_cleanup_paths.items);
+    defer current_outputs.deinit(gpa);
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
+    defer victim_selection.deinit(gpa);
 
     for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns or a
-        // spelling that resolves into that producer's output tree on this host.
-        var owned_now = false;
-        for (current_cleanup_paths.items) |current| {
-            if (static_files.hostCleanupPathsConflict(gpa, path, current)) {
-                owned_now = true;
-                break;
-            }
-        }
-        if (!owned_now) {
-            if (std.fs.path.dirname(path)) |parent| try compile_stage.ensureValidParentDirs(io, dist_dir, parent);
-            dist_dir.deleteFile(io, path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
-        }
+        // spelling that resolves into that producer's output tree on the target
+        // filesystem. Prior inventory ownership must also still match the exact
+        // committed bytes before the record can authorize deletion.
+        if (!try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .rss, path)) continue;
+        output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
     }
 
-    static_files.scrubStaleStaticFiles(io, gpa, dist_dir, prior_cleanup.static_paths, current_cleanup_paths.items);
+    try static_files.scrubStaleStaticFiles(io, gpa, dist_dir, &prior_cleanup, &victim_selection);
 
     // Standard.site verification evidence, derived from the exact committed
     // bytes and written post-commit like the other proof artifacts.
     if (options.standard_site_verification) |ctx| {
-        try publishStandardSiteReport(io, gpa, db, dist_dir, page_layouts, ctx, &site_overlay.wke.?, site_overlay.prior_emitted);
+        try publishStandardSiteReport(io, gpa, db, dist_dir, page_layouts, ctx, &site_overlay.wke.?, site_overlay.prior_emitted, &victim_selection);
     }
 
     if (!committed_via_fresh_dir) {
-        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries);
+        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries, &victim_selection);
 
         // Drop staging tree (errdefer also cleans on earlier failure).
         if (stage_dir_opt) |d| {

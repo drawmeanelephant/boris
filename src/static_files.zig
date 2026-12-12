@@ -26,6 +26,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
+const hash_util = @import("digest.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const unicode_caseless = @import("unicode_caseless.zig");
 
 pub const Error = error{
@@ -158,7 +160,8 @@ fn overlapsAny(key: []const u8, owned_keys: []const []u8) bool {
 
 /// Reject any passthrough path that overlaps another passthrough path or a
 /// compiler-owned output path (pages, theme assets, content-local assets,
-/// search index, sitemap) under portable filesystem folding. Overlap is
+/// search index, sitemap, and active extra-owned producer paths) under
+/// portable filesystem folding. Overlap is
 /// segment-wise: a file path also collides with a path beneath it.
 pub fn checkCollisions(
     gpa: std.mem.Allocator,
@@ -168,6 +171,7 @@ pub fn checkCollisions(
     content_paths: []const []const u8,
     search_path: []const u8,
     sitemap_path: ?[]const u8,
+    extra_owned_paths: []const []const u8,
 ) Error!void {
     const entry_keys = allocEntryKeys(gpa, entries) catch return error.OutOfMemory;
     defer unicode_caseless.freePortablePathKeys(gpa, entry_keys);
@@ -184,13 +188,16 @@ pub fn checkCollisions(
     else
         null;
     defer if (sitemap_key) |key| gpa.free(key);
+    const extra_owned_keys = unicode_caseless.allocPortablePathKeys(gpa, extra_owned_paths) catch return error.OutOfMemory;
+    defer unicode_caseless.freePortablePathKeys(gpa, extra_owned_keys);
 
     for (entry_keys, 0..) |key, i| {
         for (entry_keys[i + 1 ..]) |other| {
             if (unicode_caseless.pathKeysOverlap(key, other)) return error.StaticPathCollision;
         }
         if (overlapsAny(key, page_keys) or overlapsAny(key, theme_keys) or
-            overlapsAny(key, content_keys) or unicode_caseless.pathKeysOverlap(key, search_key)) return error.StaticPathCollision;
+            overlapsAny(key, content_keys) or overlapsAny(key, extra_owned_keys) or
+            unicode_caseless.pathKeysOverlap(key, search_key)) return error.StaticPathCollision;
         if (sitemap_key) |other| if (unicode_caseless.pathKeysOverlap(key, other)) return error.StaticPathCollision;
     }
 }
@@ -253,12 +260,14 @@ pub fn readPriorKindPaths(
 }
 
 pub const PriorCleanupPaths = struct {
+    inventory: ?artifact_inventory.Inventory = null,
     static_paths: [][]const u8 = &.{},
     feed_paths: [][]const u8 = &.{},
 
     pub fn deinit(self: *PriorCleanupPaths, gpa: std.mem.Allocator) void {
         freePriorStaticPaths(gpa, self.static_paths);
         freePriorStaticPaths(gpa, self.feed_paths);
+        if (self.inventory) |*inventory| inventory.deinit();
         self.* = .{};
     }
 };
@@ -274,7 +283,7 @@ pub fn readPriorCleanupPathsCounted(
     target_name: []const u8,
     output_reads_counter: ?*u64,
 ) !PriorCleanupPaths {
-    var file = dist_dir.openFile(io, artifact_inventory.output_path, .{}) catch
+    var file = output_cleanup.openFileConfined(io, dist_dir, artifact_inventory.output_path) catch
         return .{};
     defer file.close(io);
     if (output_reads_counter) |c| c.* += 1;
@@ -285,7 +294,7 @@ pub fn readPriorCleanupPathsCounted(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
-    defer inventory.deinit();
+    errdefer inventory.deinit();
 
     var static_paths: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -299,7 +308,6 @@ pub fn readPriorCleanupPathsCounted(
     }
 
     for (inventory.records) |record| {
-        if (pathMayAliasReservedOnCaseInsensitiveHost(gpa, record.path)) continue;
         switch (record.kind) {
             .static_file => {
                 const copy = try gpa.dupe(u8, record.path);
@@ -315,6 +323,7 @@ pub fn readPriorCleanupPathsCounted(
         }
     }
     return .{
+        .inventory = inventory,
         .static_paths = try static_paths.toOwnedSlice(gpa),
         .feed_paths = try feed_paths.toOwnedSlice(gpa),
     };
@@ -356,72 +365,21 @@ pub fn freePriorStaticPaths(gpa: std.mem.Allocator, paths: [][]const u8) void {
     if (paths.len > 0) gpa.free(paths);
 }
 
-fn pathsMayAlias(gpa: std.mem.Allocator, left: []const u8, right: []const u8, case_insensitive_host: bool) bool {
-    if (std.mem.eql(u8, left, right)) return true;
-    if (!case_insensitive_host) return false;
-    if (unicode_caseless.isAscii(left) and unicode_caseless.isAscii(right)) return std.ascii.eqlIgnoreCase(left, right);
-    // Portable equality is intentionally conservative here: full-fold pairs
-    // that are distinct on a particular host only retain a legacy stale file,
-    // while treating them as non-aliases could delete the current output they
-    // name on a case-insensitive or normalizing host.
-    return unicode_caseless.portablePathsEqual(gpa, left, right) catch true;
-}
-
-fn hostIsCaseInsensitive() bool {
-    return builtin.os.tag == .windows or builtin.os.tag == .macos;
-}
-
-fn byteCleanupPathHasPrefix(path: []const u8, prefix: []const u8) bool {
-    return std.mem.eql(u8, path, prefix) or
-        (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
-}
-
-fn byteCleanupPathsOverlap(left: []const u8, right: []const u8) bool {
-    return byteCleanupPathHasPrefix(left, right) or byteCleanupPathHasPrefix(right, left);
-}
-
-fn cleanupPathsConflict(gpa: std.mem.Allocator, prior: []const u8, current: []const u8, case_insensitive_host: bool) bool {
-    if (pathsMayAlias(gpa, prior, current, case_insensitive_host)) return true;
-    if (byteCleanupPathsOverlap(prior, current)) return true;
-    if (!case_insensitive_host) return false;
-    // On a case-insensitive or normalizing host, a folded parent/spelling can
-    // make the legacy path resolve into the current output tree even when the
-    // bytes do not overlap. Treat that as blocked rather than deleting live
-    // output or failing cleanup on a directory.
-    return unicode_caseless.portablePathsOverlap(gpa, prior, current) catch true;
-}
-
-/// True when a legacy cleanup path names, aliases, or cannot physically
-/// coexist with a current output path. Those paths must be left alone: either
-/// they are the current output on this host, or no separate stale file can
-/// exist beneath/above the current file in a way `deleteFile` can remove.
-pub fn hostCleanupPathsConflict(gpa: std.mem.Allocator, prior: []const u8, current: []const u8) bool {
-    return cleanupPathsConflict(gpa, prior, current, hostIsCaseInsensitive());
-}
-
-fn pathMayAliasReservedOnCaseInsensitiveHost(gpa: std.mem.Allocator, path: []const u8) bool {
-    if (!hostIsCaseInsensitive()) return false;
-    for (artifact_inventory.reserved_paths) |reserved| {
-        if (unicode_caseless.portablePathsOverlap(gpa, path, reserved) catch true) return true;
-    }
-    return false;
-}
-
 /// Delete committed passthrough files that are no longer in the current
 /// inventory. Never touches unrecorded deployment-owned files. Missing files
-/// are already gone; other deletion errors are swallowed so a successful
-/// commit is not rolled back by a cleanup hiccup (mirrors theme-asset scrub).
-pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_paths: []const []const u8) void {
-    for (prior_paths) |path| {
-        var live = false;
-        for (current_paths) |current| {
-            if (hostCleanupPathsConflict(gpa, path, current)) {
-                live = true;
-                break;
-            }
-        }
-        if (live) continue;
-        dist_dir.deleteFile(io, path) catch continue;
+/// are already gone; ordinary deletion errors are swallowed so a successful
+/// commit is not rolled back by a cleanup hiccup, while an unsafe parent chain
+/// fails loudly instead of making publication evidence silently green.
+pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_cleanup: *const PriorCleanupPaths, victim_selection: *output_cleanup.CleanupVictimSelection) !void {
+    if (prior_cleanup.static_paths.len == 0) return;
+
+    for (prior_cleanup.static_paths) |path| {
+        if (!try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .static_file, path)) continue;
+        output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            error.TargetOutputSymlink => return err,
+            else => continue,
+        };
     }
 }
 
@@ -555,43 +513,48 @@ test "checkCollisions detects duplicates and owned-output overlap" {
     const contents = [_][]const u8{"guides/intro.assets/d.svg"};
 
     const gpa = testing.allocator;
-    try checkCollisions(gpa, &entries, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml");
+    try checkCollisions(gpa, &entries, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml", &.{});
 
     const dup = [_]Entry{
         .{ .rel_path = @constCast("a.txt") },
         .{ .rel_path = @constCast("a.txt") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const case_dup = [_]Entry{
         .{ .rel_path = @constCast("å.txt") },
         .{ .rel_path = @constCast("Å.txt") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &case_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &case_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const expansion_dup = [_]Entry{
         .{ .rel_path = @constCast("ss.txt") },
         .{ .rel_path = @constCast("ß.txt") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &expansion_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &expansion_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const folded_file_dir = [_]Entry{
         .{ .rel_path = @constCast("Assets") },
         .{ .rel_path = @constCast("assets/site.css") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &folded_file_dir, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &folded_file_dir, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const hits_page = [_]Entry{.{ .rel_path = @constCast("INDEX.HTML") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_page, &pages, &themes, &contents, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_page, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{}));
 
     const hits_theme = [_]Entry{.{ .rel_path = @constCast("assets/CSS/site.css") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_theme, &pages, &themes, &contents, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_theme, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{}));
 
     const hits_sitemap = [_]Entry{.{ .rel_path = @constCast("SITEMAP.XML") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_sitemap, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml"));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_sitemap, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml", &.{}));
 
     const file_vs_dir = [_]Entry{.{ .rel_path = @constCast("Assets") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &file_vs_dir, &pages, &themes, &contents, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &file_vs_dir, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{}));
+
+    const standard_site_owned = [_][]const u8{".well-known/site.standard.publication"};
+    const hits_standard_site = [_]Entry{.{ .rel_path = @constCast(".WELL-KNOWN/SITE.STANDARD.PUBLICATION") }};
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_standard_site, &pages, &themes, &contents, "_boris/search/search-index.json", null, &standard_site_owned));
+    try checkCollisions(gpa, &hits_standard_site, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{});
 }
 
 test "readPriorCleanupPathsCounted reads committed inventory once for both static and rss paths" {
@@ -661,15 +624,42 @@ test "prior cleanup parsing preserves pre-hardening folded ownership" {
     try testing.expectEqualStrings("a.txt", prior.static_paths[1]);
 }
 
-test "legacy cleanup conflict rules depend on host path identity" {
-    const gpa = testing.allocator;
-    try testing.expect(!cleanupPathsConflict(gpa, "A.txt", "a.txt", false));
-    try testing.expect(cleanupPathsConflict(gpa, "A.txt", "a.txt", true));
-    try testing.expect(cleanupPathsConflict(gpa, "foo", "foo/bar", false));
-    try testing.expect(cleanupPathsConflict(gpa, "foo", "foo/bar", true));
-    try testing.expect(!cleanupPathsConflict(gpa, "foo-x", "foo/bar", true));
-    try testing.expect(!cleanupPathsConflict(gpa, "Å", "å/x", false));
-    try testing.expect(cleanupPathsConflict(gpa, "Å", "å/x", true));
+const TestPriorArtifact = struct {
+    path: []const u8,
+    bytes: []const u8,
+};
+
+fn testPriorCleanup(gpa: std.mem.Allocator, artifacts: []const TestPriorArtifact) !PriorCleanupPaths {
+    const records = try gpa.alloc(artifact_inventory.Record, artifacts.len);
+    errdefer gpa.free(records);
+    const paths = try gpa.alloc([]const u8, artifacts.len);
+    for (paths) |*path| path.* = "";
+    errdefer {
+        for (paths) |path| if (path.len > 0) gpa.free(path);
+        gpa.free(paths);
+    }
+    for (artifacts, 0..) |artifact, index| {
+        records[index] = .{
+            .path = artifact.path,
+            .kind = .static_file,
+            .producer = "static-files",
+            .required = true,
+            .status = .committed,
+            .bytes = artifact.bytes.len,
+            .sha256 = hash_util.hexDigest(hash_util.hashBytes(artifact.bytes)),
+            .format_version = null,
+        };
+        paths[index] = try gpa.dupe(u8, artifact.path);
+    }
+    return .{
+        .inventory = .{
+            .gpa = gpa,
+            .target = "public",
+            .records = records,
+            .owns_strings = false,
+        },
+        .static_paths = paths,
+    };
 }
 
 test "scrub preserves live aliases while cleaning distinct legacy files" {
@@ -679,17 +669,64 @@ test "scrub preserves live aliases while cleaning distinct legacy files" {
     defer tmp.cleanup();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "current" });
-    if (!hostIsCaseInsensitive()) {
+    const case_variants_alias = blk: {
+        tmp.dir.access(io, "A.txt", .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (!case_variants_alias) {
         try tmp.dir.writeFile(io, .{ .sub_path = "A.txt", .data = "stale" });
     }
-    var prior = [_][]const u8{ "A.txt", "a.txt" };
+    const prior_artifacts = [_]TestPriorArtifact{
+        .{ .path = "A.txt", .bytes = "stale" },
+        .{ .path = "a.txt", .bytes = "current" },
+    };
+    var prior = try testPriorCleanup(gpa, &prior_artifacts);
+    defer prior.deinit(gpa);
     const current = [_][]const u8{"a.txt"};
-    scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current);
+    var current_outputs = output_cleanup.CurrentOutputs.init(&current);
+    defer current_outputs.deinit(gpa);
+    const inventory = if (prior.inventory) |*inventory| inventory else null;
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(inventory, &current_outputs);
+    defer victim_selection.deinit(gpa);
+    try scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &victim_selection);
 
     const live = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .unlimited);
     defer gpa.free(live);
     try testing.expectEqualStrings("current", live);
-    if (!hostIsCaseInsensitive()) {
+    if (!case_variants_alias) {
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "A.txt", .{}));
     }
+}
+
+test "scrub rejects a symlinked parent and preserves the outside victim" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const victim_bytes = "Victim\n";
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/legacy.txt", .data = victim_bytes });
+    tmp.dir.symLink(io, "outside", "dir", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    const prior_artifacts = [_]TestPriorArtifact{
+        .{ .path = "dir/legacy.txt", .bytes = victim_bytes },
+    };
+    var prior = try testPriorCleanup(gpa, &prior_artifacts);
+    defer prior.deinit(gpa);
+    var current_outputs = output_cleanup.CurrentOutputs.init(&.{});
+    defer current_outputs.deinit(gpa);
+    const inventory = if (prior.inventory) |*inventory| inventory else null;
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(inventory, &current_outputs);
+    defer victim_selection.deinit(gpa);
+    try testing.expectError(
+        error.TargetOutputSymlink,
+        scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &victim_selection),
+    );
+    const victim_after = try tmp.dir.readFileAlloc(io, "outside/legacy.txt", gpa, .unlimited);
+    defer gpa.free(victim_after);
+    try testing.expectEqualStrings(victim_bytes, victim_after);
 }

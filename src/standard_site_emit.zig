@@ -19,6 +19,7 @@ const std = @import("std");
 const Io = std.Io;
 const json_out = @import("json_out.zig");
 const standard_site = @import("standard_site.zig");
+const output_cleanup = @import("output_cleanup.zig");
 
 pub const report_format = "boris-standard-site-verification";
 pub const report_schema_version: u32 = 1;
@@ -421,7 +422,7 @@ fn documentStatusName(status: DocumentStatus) []const u8 {
 // ---------------------------------------------------------------------------
 
 fn readFileAlloc(io: Io, dir: Io.Dir, path: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var file = try dir.openFile(io, path, .{});
+    var file = try output_cleanup.openFileConfined(io, dir, path);
     defer file.close(io);
     var reader = file.reader(io, &.{});
     return try reader.interface.allocRemaining(allocator, .unlimited);

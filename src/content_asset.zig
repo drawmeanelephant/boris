@@ -23,6 +23,7 @@ const include_mod = @import("include.zig");
 const diag = @import("diag.zig");
 const svg_policy = @import("svg_policy.zig");
 const unicode_caseless = @import("unicode_caseless.zig");
+const output_cleanup = @import("output_cleanup.zig");
 
 pub const AssetError = error{
     AssetPath,
@@ -511,14 +512,19 @@ pub fn isContentLocalOutputPath(rel: []const u8) bool {
 }
 
 /// Remove published content-local assets that are no longer in the live inventory.
-/// Theme-owned `assets/` is never touched. Errors while deleting are swallowed.
+/// Theme-owned `assets/` is never touched. Ordinary deletion errors are swallowed;
+/// an unsafe symlinked parent fails loudly.
 pub fn scrubOrphanContentAssets(
     io: Io,
     out_dir: Io.Dir,
     gpa: std.mem.Allocator,
     inv: *const SiteAssetInventory,
-) void {
-    scrubOrphanContentAssetsInner(io, out_dir, gpa, inv) catch {};
+    victim_selection: *output_cleanup.CleanupVictimSelection,
+) !void {
+    scrubOrphanContentAssetsInner(io, out_dir, gpa, inv, victim_selection) catch |err| switch (err) {
+        error.TargetOutputSymlink => return err,
+        else => {},
+    };
 }
 
 fn scrubOrphanContentAssetsInner(
@@ -526,6 +532,7 @@ fn scrubOrphanContentAssetsInner(
     out_dir: Io.Dir,
     gpa: std.mem.Allocator,
     inv: *const SiteAssetInventory,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
     var live: std.StringHashMapUnmanaged(void) = .empty;
     defer live.deinit(gpa);
@@ -548,7 +555,7 @@ fn scrubOrphanContentAssetsInner(
             try walker.enter(io, entry);
             continue;
         }
-        if (entry.kind != .file) continue;
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
 
         const rel = try gpa.dupe(u8, entry.path);
         for (rel) |*c| {
@@ -562,18 +569,28 @@ fn scrubOrphanContentAssetsInner(
             gpa.free(rel);
             continue;
         }
+        if (!try victim_selection.mayDeleteScanCandidate(io, gpa, out_dir, rel)) {
+            gpa.free(rel);
+            continue;
+        }
         try orphans.append(gpa, rel);
     }
 
     for (orphans.items) |rel| {
-        out_dir.deleteFile(io, rel) catch {};
+        output_cleanup.deleteFileConfined(io, out_dir, rel) catch |err| switch (err) {
+            error.TargetOutputSymlink => return err,
+            else => {},
+        };
         var parent_opt = std.fs.path.dirname(rel);
         while (parent_opt) |parent| {
             if (parent.len == 0) break;
             // Stop at the `*.assets` directory root after attempting to remove it
             // when empty; never climb into unrelated trees.
             const base = std.fs.path.basenamePosix(parent);
-            out_dir.deleteDir(io, parent) catch break;
+            output_cleanup.deleteDirConfined(io, out_dir, parent) catch |err| switch (err) {
+                error.TargetOutputSymlink => return err,
+                else => break,
+            };
             if (std.mem.endsWith(u8, base, ".assets")) break;
             parent_opt = std.fs.path.dirname(parent);
         }
@@ -1615,7 +1632,12 @@ test "copyAssetsToOutput and scrub orphans" {
     inv = try loadSiteAssets(io, gpa, content_dir, &.{"index.md"}, &.{"index"}, null);
 
     try copyAssetsToOutput(io, out_dir, &inv);
-    scrubOrphanContentAssets(io, out_dir, gpa, &inv);
+    const current_paths = [_][]const u8{"index.assets/keep.svg"};
+    var current_outputs = output_cleanup.CurrentOutputs.init(&current_paths);
+    defer current_outputs.deinit(gpa);
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(null, &current_outputs);
+    defer victim_selection.deinit(gpa);
+    try scrubOrphanContentAssets(io, out_dir, gpa, &inv, &victim_selection);
 
     const keep = try readFileAlloc(io, out_dir, "index.assets/keep.svg", gpa);
     defer gpa.free(keep);

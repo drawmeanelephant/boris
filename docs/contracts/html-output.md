@@ -569,8 +569,11 @@ On the OS/filesystem where `zig build test` runs:
 - Failed write/flush/publish deletes only the current temp; **prior final file
   is preserved** (fault-injection tests).
 - Orphan temp cleanup (`assemble.scrubStaleAtomicTemps`) is confined strictly
-  to the `.boris-cache/` namespace; live published user and theme assets (such as
-  `assets/0123456789abcdef` or `assets/worker.tmp`) are preserved across rebuilds.
+  to direct children of a real `.boris-cache/` directory opened with no-follow
+  semantics. A symlinked or non-directory `.boris-cache/` fails closed with
+  `TargetOutputSymlink` before any scrub; nested symlinks are never entered.
+  Live published user and theme assets (such as `assets/0123456789abcdef` or
+  `assets/worker.tmp`) are preserved across rebuilds.
 - No leftover hex temp names after success or injected publish failure.
 - Flush completes before Whiteboard reset in the compile loop.
 
@@ -609,6 +612,63 @@ On the OS/filesystem where `zig build test` runs:
 ### Symlink safety below output root (H-03)
 
 During staged file publication (`publishStageTree`), every destination parent path component relative to the output root is validated with no-follow semantics (`statFile` with `follow_symlinks = false`). If any parent component along the destination path is a symlink or a non-directory file, publication immediately fails with `error.TargetOutputSymlink`. Symlinked parent directories below the output root are rejected and never traversed or followed.
+
+Cleanup of prior page, static passthrough, RSS, compiler-owned Standard.site well-known, and orphan theme/content asset outputs uses the same confinement rule: parent components are opened with no-follow semantics and the final unlink is performed through the resulting parent directory handle. The sitemap previous-path backup/restore transaction opens the target-side parent for each leaf rename with the same no-follow confinement; the sibling backup path itself remains compiler-owned staging/recovery state outside the committed target. Cleanup does not create missing parent directories. Orphan-asset walkers never follow symlinked directories; a symlink leaf itself may be unlinked without being followed, but a symlinked directory is never entered. A symlinked or non-directory parent on a candidate deletion or rename path fails loudly rather than making the publication evidence silently green; a genuinely retired output inside real parent directories is still removed. Empty theme `assets/` trees are pruned component-wise after per-file ownership decisions rather than by wholesale recursive deletion. As with other local filesystem validation, this does not claim race-freedom against a concurrent writer replacing path components, but these cleanup operations never request symlink traversal.
+
+### Runtime output identity for cleanup
+
+The current-output set is derived from the same target-relative producer inputs used for the transaction inventory, plus the active Standard.site well-known/evidence artifacts and reserved proof paths. It is not a separate hand-maintained producer list.
+
+Every prior-output or scan-derived deletion candidate determines aliasing by resolving the candidate and current spellings in the committed target at runtime, not by inferring path identity from the host operating system and not by using Unicode or portable-key overlap as a correctness gate. Byte-exact `/`-bounded file/directory overlaps are structural conflicts. Byte-exact live-path and producer skip lists in the full-rebuild page walker and orphan asset walkers are fast paths only; they are not the ownership boundary for a scanned spelling. Every other existing deletion candidate is stat'ed through the confined target path. Missing prior output is not a conflict. Outside a structural overlap, a symlinked candidate leaf is not a conflict either: unlinking that leaf removes the link itself, never its target. Other non-file candidate output suppresses deletion because the post-commit target state is not the state cleanup expects.
+
+A regular-file candidate's runtime inode is compared with the runtime identities of current regular-file outputs, which are stat'ed once per cleanup batch. On a case-insensitive, normalizing, or otherwise aliasing target filesystem those spellings resolve to the same filesystem object and the legacy or old directory-entry spelling is left alone rather than deleting live output. This includes filesystem-specific folding rules Boris does not model, such as Linux `nfdicf` removal of Default_Ignorable_Code_Points. On a case-sensitive target filesystem genuinely distinct case-variant outputs are distinct objects, so the retired spelling is removed. If two spellings report the same runtime file identity, cleanup cannot portably prove that they are independent hard links and conservatively preserves the prior spelling. Portable runtime metadata does not expose a device or volume identifier, so an inode-number collision across mounted filesystems below the target can also conservatively suppress deletion. Ordinary retired output on a case-sensitive filesystem is a separate filesystem object with distinct runtime identity, so it is still removed.
+
+### Prior-run ownership evidence
+
+Cache and prior-run metadata are hints, not independent deletion authority.
+Incremental page-manifest entries, prior static-file and RSS inventory paths,
+and the sitemap ownership marker may select a candidate only when the prior
+committed artifact inventory parses through a confined target path and contains
+a `committed` record for the same target-relative path with the canonical kind
+and producer (`html-page`/`html-render`, `static-file`/`static-files`,
+`rss`/`rss`, or `sitemap`/`sitemap`). The live candidate must also be a regular
+file whose exact byte count and SHA-256 still match that inventory record, and
+the runtime current-output conflict decision above must not protect it. Only
+then may cleanup delete it or, for the sitemap transaction, move it into the
+compiler-owned sibling backup.
+
+Missing, unreadable, malformed, inconsistent, or byte-stale ownership evidence
+means **no destructive ownership transfer**: the candidate is left in place as
+deployment-owned rather than guessed at. This is deliberately conservative for
+damaged-cache cases; genuine unchanged retired pages, static files, RSS output,
+and obsolete sitemaps still satisfy the chain and are removed. Scan-derived
+full-rebuild and orphan-asset cleanup still uses namespace membership rather
+than prior cache metadata to select candidates, but scan victim selection is
+not independent deletion authority. Before deleting a scan candidate, cleanup
+consults the same parsed prior committed artifact inventory. If the exact
+target-relative path has a `committed` artifact record whose kind/producer pair
+is canonical, or if a scanned regular file resolves at runtime to the same
+filesystem object as such a record's path, the candidate is a protected
+prior-inventory candidate: it may be deleted only when its exact byte count and
+SHA-256 still match that record and the runtime current-output conflict
+decision permits deletion. As with current-output aliasing, runtime file
+identity is the probe; Unicode, portable-key, or host-case inference is not a
+correctness gate, and genuinely distinct variants on a case-sensitive
+filesystem remain distinct. A byte-replaced, unreadable, non-regular, or
+otherwise unproven candidate is preserved as deployment-owned. A scan candidate
+with no committed prior record remains
+subject to the documented namespace cleanup; if no valid prior inventory is
+available, it supplies no protected-candidate records. Empty directories are
+pruned only when actually empty after those per-file decisions, so preserving a
+foreign file also preserves its non-empty ancestors.
+
+The compiler-owned Standard.site well-known file is a fixed special case
+because verification evidence is reserved rather than inventoried as a payload:
+after its ownership marker says the prior build emitted the file, deletion also
+requires exact equality with the deterministic publication AT-URI bytes for the
+same current projection identity plus the runtime current-output check. If the
+publication identity changes, the old bytes cannot be proven compiler-owned by
+this chain and are left in place.
 
 ### Zero-page sites
 
@@ -649,10 +709,17 @@ Normative rules:
   `.well-known/security.txt` is a first-class use case.
 - **Declared collisions.** A passthrough path that duplicates another
   passthrough path or collides with a page route, theme asset, content-local
-  asset, the search index, or the selected sitemap path is
-  `StaticPathCollision` (exit 2, usage class). Passthrough files must be
-  declared, not incidental. Collision validation uses the portable filesystem
-  case-fold key defined in [identity-and-paths](identity-and-paths.md):
+  asset, the search index, the selected sitemap path, or an active
+  compiler-emitted Standard.site well-known file is `StaticPathCollision`
+  (exit 2, usage class). A simultaneous root Standard.site emission and static
+  producer at `.well-known/site.standard.publication` is therefore rejected
+  before target mutation. The handoff remains legal when verification is
+  inactive or limited because the compiler does not emit that project file in
+  either mode. Standard.site
+  evidence under `_boris/proof/` is already excluded by the compiler-owned
+  namespace rule above. Passthrough files must be declared, not incidental.
+  Collision validation uses the portable filesystem case-fold key defined in
+  [identity-and-paths](identity-and-paths.md):
   exact folded file-key equality and segment-wise file-vs-directory overlap
   are collisions, while byte-prefix siblings such as `assets-image.png` and
   `assets/image.png` are not.
@@ -663,16 +730,20 @@ Normative rules:
   `static-files`, and `semantics: "static"`.
 - **Stale-file scrub.** After a successful commit, prior-inventory
   `static-file` records that are no longer in the current set are deleted
-  from the live target. Unrecorded deployment-owned files are never touched.
+  from the live target only when the exact size and SHA-256 recorded in that
+  inventory still match the live candidate and the runtime current-output
+  conflict decision permits deletion. The static-file scrub never selects
+  unrecorded deployment-owned files as static candidates, and recorded paths
+  whose bytes have since been replaced are never touched.
   Prior cleanup ownership is read with a migration parser that also accepts
   inventories valid under the byte-exact path rules in effect before
   portable-key hardening, so renaming a legacy colliding file does not strand
   its old output; malformed or incompatible inventories still declare no
   static ownership (no scrub; the next successful commit self-heals). This
   compatibility read does not relax validation of newly produced inventories.
-  On case-insensitive or normalizing hosts, cleanup conservatively leaves a
-  legacy spelling that aliases the current output tree or compiler-reserved
-  evidence rather than deleting live output.
+  Cleanup ownership and aliasing decisions use the runtime output-identity
+  rules above, including filesystem-specific aliasing that Boris does not model
+  and conservative hard-link preservation.
 - **Empty directory.** A declared but empty directory commits no
   `static-file` records and is not an error.
 - **One target.** `--static-dir` is invalid with non-HTML projections and
