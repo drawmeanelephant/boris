@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const Io = std.Io;
-const cache = @import("cache.zig");
+const hash_util = @import("digest.zig");
 const image_dimensions = @import("image_dimensions.zig");
 const json_out = @import("json_out.zig");
 const unicode_caseless = @import("unicode_caseless.zig");
@@ -852,7 +852,7 @@ pub fn collectCounted(
         const bytes = try readOverlay(io, staged_dir, live_dir, gpa, spec);
         if (hooks.output_reads) |c| c.* += 1;
         defer gpa.free(bytes);
-        const digest = cache.hexDigest(cache.hashBytes(bytes));
+        const digest = hash_util.hexDigest(hash_util.hashBytes(bytes));
         if (hooks.output_hashes) |c| c.* += 1;
         records[idx] = makeRecord(spec, bytes.len, digest, image_dimensions.dimensions(spec.path, bytes));
     }
@@ -883,7 +883,7 @@ pub fn collectInputsCounted(
                 records[idx] = makeRecord(spec, pre.bytes, pre.sha256, pre.dimensions);
             },
             .memory => |bytes| {
-                const digest = cache.hexDigest(cache.hashBytes(bytes));
+                const digest = hash_util.hexDigest(hash_util.hashBytes(bytes));
                 if (hooks.output_hashes) |c| c.* += 1;
                 records[idx] = makeRecord(spec, bytes.len, digest, image_dimensions.dimensions(spec.path, bytes));
             },
@@ -891,7 +891,7 @@ pub fn collectInputsCounted(
                 const bytes = try readOverlay(io, staged_dir, live_dir, gpa, spec);
                 if (hooks.output_reads) |c| c.* += 1;
                 defer gpa.free(bytes);
-                const digest = cache.hexDigest(cache.hashBytes(bytes));
+                const digest = hash_util.hexDigest(hash_util.hashBytes(bytes));
                 if (hooks.output_hashes) |c| c.* += 1;
                 records[idx] = makeRecord(spec, bytes.len, digest, image_dimensions.dimensions(spec.path, bytes));
             },
@@ -927,7 +927,7 @@ pub fn collectFromPayloads(
         if (!std.mem.eql(u8, spec.producer, spec.kind.producerName())) return error.InvalidArtifactProducer;
         if (spec.format_version) |version| if (version.len == 0) return error.InvalidFormatVersion;
 
-        const digest = cache.hexDigest(cache.hashBytes(item.bytes));
+        const digest = hash_util.hexDigest(hash_util.hashBytes(item.bytes));
         records[filled] = .{
             .path = spec.path,
             .kind = spec.kind,
@@ -1282,7 +1282,7 @@ test "asset records carry dimensions and explicit semantics (#396)" {
     // inventories written before #752 have no advertised key.
     // (Built with appends rather than allocPrint — this module is on the
     // json_out emitter tier, which bans raw formatting calls everywhere.)
-    const digest = cache.hexDigest(cache.hashBytes("page"));
+    const digest = hash_util.hexDigest(hash_util.hashBytes("page"));
     var legacy: std.ArrayList(u8) = .empty;
     defer legacy.deinit(gpa);
     try legacy.appendSlice(gpa, "{\n  \"format\": \"");
@@ -1300,7 +1300,7 @@ test "asset records carry dimensions and explicit semantics (#396)" {
 
 test "inventory JSON has the fixed schema field set" {
     const gpa = std.testing.allocator;
-    const digest = cache.hexDigest(cache.hashBytes("page"));
+    const digest = hash_util.hexDigest(hash_util.hashBytes("page"));
     var inventory = Inventory{
         .gpa = gpa,
         .target = "public",
@@ -1418,7 +1418,7 @@ test "published artifact schema matches the fixed runtime vocabulary" {
 }
 
 fn expectPortableParseError(gpa: std.mem.Allocator, left: []const u8, right: []const u8, expected: anyerror) !void {
-    const digest = cache.hexDigest(cache.hashBytes("x"));
+    const digest = hash_util.hexDigest(hash_util.hashBytes("x"));
     const records = try gpa.alloc(Record, 2);
     const paths = [_][]const u8{ left, right };
     for (records, 0..) |*record, i| {
@@ -1488,7 +1488,7 @@ test "collectInputsCounted matches collectCounted byte-for-byte with honest coun
             .spec = specs[0],
             .source = .{ .precomputed = .{
                 .bytes = page_bytes.len,
-                .sha256 = cache.hexDigest(cache.hashBytes(page_bytes)),
+                .sha256 = hash_util.hexDigest(hash_util.hashBytes(page_bytes)),
             } },
         },
         .{
