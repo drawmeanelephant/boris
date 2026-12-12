@@ -135,6 +135,7 @@ const modules = [_]Module{
         .raw_trusted_allowed = 1,
     },
     .{ .name = "static_files.zig", .class = .other },
+    .{ .name = "output_cleanup.zig", .class = .other },
     .{ .name = "compile_static_files_test.zig", .class = .other },
     .{ .name = "context.zig", .class = .{ .emitter = .{
         .encoder = .hand_rolled,

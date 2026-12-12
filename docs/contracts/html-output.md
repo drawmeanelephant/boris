@@ -610,6 +610,8 @@ On the OS/filesystem where `zig build test` runs:
 
 During staged file publication (`publishStageTree`), every destination parent path component relative to the output root is validated with no-follow semantics (`statFile` with `follow_symlinks = false`). If any parent component along the destination path is a symlink or a non-directory file, publication immediately fails with `error.TargetOutputSymlink`. Symlinked parent directories below the output root are rejected and never traversed or followed.
 
+Cleanup of prior page, static passthrough, and RSS outputs uses the same confinement rule: parent components are opened with no-follow semantics and the final unlink is performed through the resulting parent directory handle. Cleanup does not create missing parent directories. A symlinked or non-directory parent fails loudly rather than making the publication evidence silently green; a genuinely retired output inside real parent directories is still removed. As with other local filesystem validation, this does not claim race-freedom against a concurrent writer replacing path components, but these cleanup operations never request symlink traversal.
+
 ### Zero-page sites
 
 A content root that scans to **zero pages** is still a successful publication
@@ -670,9 +672,21 @@ Normative rules:
   its old output; malformed or incompatible inventories still declare no
   static ownership (no scrub; the next successful commit self-heals). This
   compatibility read does not relax validation of newly produced inventories.
-  On case-insensitive or normalizing hosts, cleanup conservatively leaves a
-  legacy spelling that aliases the current output tree or compiler-reserved
-  evidence rather than deleting live output.
+  Cleanup determines aliasing by resolving the prior and current spellings in
+  the committed target at runtime, not by inferring path identity from the
+  host operating system. On a case-insensitive or normalizing target
+  filesystem those spellings resolve to the same filesystem object and the
+  legacy path is left alone rather than deleting live output. On a
+  case-sensitive target filesystem genuinely distinct case-variant outputs
+  are distinct objects, so the retired spelling is removed. If two spellings
+  that could be filesystem aliases report the same runtime file identity,
+  cleanup cannot portably prove that they are independent hard links and
+  conservatively preserves the prior spelling. Portable runtime metadata does
+  not expose a device or volume identifier, so an inode-number collision across
+  mounted filesystems below the target can also conservatively suppress
+  deletion. Ordinary retired output on a case-sensitive filesystem is a
+  separate filesystem object with distinct runtime identity, so it is still
+  removed.
 - **Empty directory.** A declared but empty directory commits no
   `static-file` records and is not an error.
 - **One target.** `--static-dir` is invalid with non-HTML projections and

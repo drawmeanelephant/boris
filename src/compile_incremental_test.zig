@@ -2,7 +2,6 @@
 //! Wiring: trailing import block in compile.zig (the `test-compile` root).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const page_mod = @import("page.zig");
 const parser = @import("parser.zig");
@@ -3638,6 +3637,48 @@ test "incremental cleanup preserves static handoff and removes retired pages" {
     try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
 }
 
+test "incremental cleanup rejects a symlinked retired parent and preserves the outside victim" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/incremental-retired-symlink-parent", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "content/dir/page.md", "Retired\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .incremental = true,
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/dir/page.md", .{work}));
+    const retired_parent = try std.fmt.allocPrint(a, "{s}/dist/dir", .{work});
+    try cwd.deleteTree(io, retired_parent);
+    const victim_bytes = "Victim\n";
+    try writeTreeFile(io, work, "victim-dir/page.html", victim_bytes);
+    cwd.symLink(io, "../victim-dir", retired_parent, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try std.testing.expectError(error.TargetOutputSymlink, compileHtmlSite(io, gpa, options));
+    const victim_after = try readFileAlloc(io, cwd, try std.fmt.allocPrint(a, "{s}/victim-dir/page.html", .{work}), gpa);
+    defer gpa.free(victim_after);
+    try std.testing.expectEqualStrings(victim_bytes, victim_after);
+}
+
 test "incremental cleanup preserves current output aliased by a case rename" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3666,6 +3707,15 @@ test "incremental cleanup preserves current output aliased by a case rename" {
     const initial_bytes = try readTargetPayload(io, gpa, dist, "a.html");
     defer gpa.free(initial_bytes);
 
+    const probe_lower = try std.fmt.allocPrint(a, "{s}/caseprobe.tmp", .{dist});
+    const probe_upper = try std.fmt.allocPrint(a, "{s}/CASEPROBE.TMP", .{dist});
+    try cwd.writeFile(io, .{ .sub_path = probe_lower, .data = "probe" });
+    const case_variants_alias = blk: {
+        cwd.access(io, probe_upper, .{}) catch break :blk false;
+        break :blk true;
+    };
+    try cwd.deleteFile(io, probe_lower);
+
     const lower_source = try std.fmt.allocPrint(a, "{s}/content/a.md", .{work});
     const upper_source = try std.fmt.allocPrint(a, "{s}/content/A.md", .{work});
     try cwd.rename(lower_source, cwd, upper_source, io);
@@ -3675,9 +3725,13 @@ test "incremental cleanup preserves current output aliased by a case rename" {
     defer gpa.free(renamed_bytes);
     try std.testing.expectEqualStrings(initial_bytes, renamed_bytes);
 
-    if (!(builtin.os.tag == .macos or builtin.os.tag == .windows)) {
-        var dist_dir = try cwd.openDir(io, dist, .{});
-        defer dist_dir.close(io);
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    if (case_variants_alias) {
+        const aliased_bytes = try readTargetPayload(io, gpa, dist, "a.html");
+        defer gpa.free(aliased_bytes);
+        try std.testing.expectEqualStrings(renamed_bytes, aliased_bytes);
+    } else {
         try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "a.html", .{}));
     }
 }

@@ -26,6 +26,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const unicode_caseless = @import("unicode_caseless.zig");
 
 pub const Error = error{
@@ -299,7 +300,6 @@ pub fn readPriorCleanupPathsCounted(
     }
 
     for (inventory.records) |record| {
-        if (pathMayAliasReservedOnCaseInsensitiveHost(gpa, record.path)) continue;
         switch (record.kind) {
             .static_file => {
                 const copy = try gpa.dupe(u8, record.path);
@@ -356,72 +356,33 @@ pub fn freePriorStaticPaths(gpa: std.mem.Allocator, paths: [][]const u8) void {
     if (paths.len > 0) gpa.free(paths);
 }
 
-fn pathsMayAlias(gpa: std.mem.Allocator, left: []const u8, right: []const u8, case_insensitive_host: bool) bool {
-    if (std.mem.eql(u8, left, right)) return true;
-    if (!case_insensitive_host) return false;
-    if (unicode_caseless.isAscii(left) and unicode_caseless.isAscii(right)) return std.ascii.eqlIgnoreCase(left, right);
-    // Portable equality is intentionally conservative here: full-fold pairs
-    // that are distinct on a particular host only retain a legacy stale file,
-    // while treating them as non-aliases could delete the current output they
-    // name on a case-insensitive or normalizing host.
-    return unicode_caseless.portablePathsEqual(gpa, left, right) catch true;
-}
-
-fn hostIsCaseInsensitive() bool {
-    return builtin.os.tag == .windows or builtin.os.tag == .macos;
-}
-
-fn byteCleanupPathHasPrefix(path: []const u8, prefix: []const u8) bool {
-    return std.mem.eql(u8, path, prefix) or
-        (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
-}
-
-fn byteCleanupPathsOverlap(left: []const u8, right: []const u8) bool {
-    return byteCleanupPathHasPrefix(left, right) or byteCleanupPathHasPrefix(right, left);
-}
-
-fn cleanupPathsConflict(gpa: std.mem.Allocator, prior: []const u8, current: []const u8, case_insensitive_host: bool) bool {
-    if (pathsMayAlias(gpa, prior, current, case_insensitive_host)) return true;
-    if (byteCleanupPathsOverlap(prior, current)) return true;
-    if (!case_insensitive_host) return false;
-    // On a case-insensitive or normalizing host, a folded parent/spelling can
-    // make the legacy path resolve into the current output tree even when the
-    // bytes do not overlap. Treat that as blocked rather than deleting live
-    // output or failing cleanup on a directory.
-    return unicode_caseless.portablePathsOverlap(gpa, prior, current) catch true;
-}
-
-/// True when a legacy cleanup path names, aliases, or cannot physically
-/// coexist with a current output path. Those paths must be left alone: either
-/// they are the current output on this host, or no separate stale file can
-/// exist beneath/above the current file in a way `deleteFile` can remove.
-pub fn hostCleanupPathsConflict(gpa: std.mem.Allocator, prior: []const u8, current: []const u8) bool {
-    return cleanupPathsConflict(gpa, prior, current, hostIsCaseInsensitive());
-}
-
-fn pathMayAliasReservedOnCaseInsensitiveHost(gpa: std.mem.Allocator, path: []const u8) bool {
-    if (!hostIsCaseInsensitive()) return false;
-    for (artifact_inventory.reserved_paths) |reserved| {
-        if (unicode_caseless.portablePathsOverlap(gpa, path, reserved) catch true) return true;
-    }
-    return false;
-}
-
 /// Delete committed passthrough files that are no longer in the current
 /// inventory. Never touches unrecorded deployment-owned files. Missing files
-/// are already gone; other deletion errors are swallowed so a successful
-/// commit is not rolled back by a cleanup hiccup (mirrors theme-asset scrub).
-pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_paths: []const []const u8) void {
+/// are already gone; ordinary deletion errors are swallowed so a successful
+/// commit is not rolled back by a cleanup hiccup, while an unsafe parent chain
+/// fails loudly instead of making publication evidence silently green.
+pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_paths: []const []const u8) !void {
+    if (prior_paths.len == 0) return;
+    const current_keys = try unicode_caseless.allocPortablePathKeys(gpa, current_paths);
+    defer unicode_caseless.freePortablePathKeys(gpa, current_keys);
+
     for (prior_paths) |path| {
+        const prior_key = try unicode_caseless.allocPortablePathKey(gpa, path);
+        defer gpa.free(prior_key);
+
         var live = false;
-        for (current_paths) |current| {
-            if (hostCleanupPathsConflict(gpa, path, current)) {
+        for (current_paths, current_keys) |current, current_key| {
+            if (try output_cleanup.cleanupPathsConflictKeyed(io, dist_dir, path, prior_key, current, current_key)) {
                 live = true;
                 break;
             }
         }
         if (live) continue;
-        dist_dir.deleteFile(io, path) catch continue;
+        output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            error.TargetOutputSymlink => return err,
+            else => continue,
+        };
     }
 }
 
@@ -661,17 +622,6 @@ test "prior cleanup parsing preserves pre-hardening folded ownership" {
     try testing.expectEqualStrings("a.txt", prior.static_paths[1]);
 }
 
-test "legacy cleanup conflict rules depend on host path identity" {
-    const gpa = testing.allocator;
-    try testing.expect(!cleanupPathsConflict(gpa, "A.txt", "a.txt", false));
-    try testing.expect(cleanupPathsConflict(gpa, "A.txt", "a.txt", true));
-    try testing.expect(cleanupPathsConflict(gpa, "foo", "foo/bar", false));
-    try testing.expect(cleanupPathsConflict(gpa, "foo", "foo/bar", true));
-    try testing.expect(!cleanupPathsConflict(gpa, "foo-x", "foo/bar", true));
-    try testing.expect(!cleanupPathsConflict(gpa, "Å", "å/x", false));
-    try testing.expect(cleanupPathsConflict(gpa, "Å", "å/x", true));
-}
-
 test "scrub preserves live aliases while cleaning distinct legacy files" {
     const io = testing.io;
     const gpa = testing.allocator;
@@ -679,17 +629,45 @@ test "scrub preserves live aliases while cleaning distinct legacy files" {
     defer tmp.cleanup();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "current" });
-    if (!hostIsCaseInsensitive()) {
+    const case_variants_alias = blk: {
+        tmp.dir.access(io, "A.txt", .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (!case_variants_alias) {
         try tmp.dir.writeFile(io, .{ .sub_path = "A.txt", .data = "stale" });
     }
     var prior = [_][]const u8{ "A.txt", "a.txt" };
     const current = [_][]const u8{"a.txt"};
-    scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current);
+    try scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current);
 
     const live = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .unlimited);
     defer gpa.free(live);
     try testing.expectEqualStrings("current", live);
-    if (!hostIsCaseInsensitive()) {
+    if (!case_variants_alias) {
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "A.txt", .{}));
     }
+}
+
+test "scrub rejects a symlinked parent and preserves the outside victim" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const victim_bytes = "Victim\n";
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/legacy.txt", .data = victim_bytes });
+    tmp.dir.symLink(io, "outside", "dir", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    var prior = [_][]const u8{"dir/legacy.txt"};
+    try testing.expectError(
+        error.TargetOutputSymlink,
+        scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &.{}),
+    );
+    const victim_after = try tmp.dir.readFileAlloc(io, "outside/legacy.txt", gpa, .unlimited);
+    defer gpa.free(victim_after);
+    try testing.expectEqualStrings(victim_bytes, victim_after);
 }

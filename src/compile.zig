@@ -57,6 +57,7 @@ const timings = @import("timings.zig");
 const compile_stage = @import("compile_stage.zig");
 const compile_cache = @import("compile_cache.zig");
 const compile_heading = @import("compile_heading.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const head_metadata = @import("head_metadata.zig");
 const rss = @import("rss.zig");
 const image_dimensions = @import("image_dimensions.zig");
@@ -5068,6 +5069,8 @@ fn cleanupStaleOutputs(
     if (parsed_manifest) |pm| {
         var current_producer_exact: std.StringHashMapUnmanaged(void) = .empty;
         defer current_producer_exact.deinit(gpa);
+        var current_cleanup_keys: ?[][]u8 = null;
+        defer if (current_cleanup_keys) |keys| unicode_caseless.freePortablePathKeys(gpa, keys);
         var current_producers_ready = false;
 
         for (pm.value.entries) |entry| {
@@ -5079,19 +5082,26 @@ fn cleanupStaleOutputs(
                 for (current_cleanup_paths) |current| {
                     current_producer_exact.putAssumeCapacity(current, {});
                 }
+                current_cleanup_keys = try unicode_caseless.allocPortablePathKeys(gpa, current_cleanup_paths);
                 current_producers_ready = true;
             }
 
             if (current_producer_exact.contains(entry.output_path)) continue;
+            const prior_key = try unicode_caseless.allocPortablePathKey(gpa, entry.output_path);
+            defer gpa.free(prior_key);
             var aliases_current_producer = false;
-            for (current_cleanup_paths) |current| {
-                if (static_files.hostCleanupPathsConflict(gpa, entry.output_path, current)) {
+            for (current_cleanup_paths, current_cleanup_keys.?) |current, current_key| {
+                if (try output_cleanup.cleanupPathsConflictKeyed(io, dist_dir, entry.output_path, prior_key, current, current_key)) {
                     aliases_current_producer = true;
                     break;
                 }
             }
             if (!aliases_current_producer) {
-                dist_dir.deleteFile(io, entry.output_path) catch {};
+                output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    error.TargetOutputSymlink => return err,
+                    else => {},
+                };
             }
         }
     } else if (!options.incremental) {
@@ -5158,7 +5168,11 @@ fn cleanupStaleOutputs(
             // must never delete `index.html` out from under it.
             if (std.mem.eql(u8, rel, artifact_inventory.proof_index_output_path)) continue;
             if (!live_paths.contains(rel)) {
-                dist_dir.deleteFile(io, entry.path) catch {};
+                output_cleanup.deleteFileConfined(io, dist_dir, rel) catch |err| switch (err) {
+                    error.FileNotFound, error.InvalidArtifactPath => {},
+                    error.TargetOutputSymlink => return err,
+                    else => {},
+                };
             }
         }
     }
@@ -5621,26 +5635,33 @@ fn compilePagesInner(
     current_cleanup_paths.appendAssumeCapacity(search_index.output_path);
     current_cleanup_paths.appendSliceAssumeCapacity(&artifact_inventory.reserved_paths);
 
-    for (prior_cleanup.feed_paths) |path| {
-        // Do not remove a route that another current producer now owns or a
-        // spelling that resolves into that producer's output tree on this host.
-        var owned_now = false;
-        for (current_cleanup_paths.items) |current| {
-            if (static_files.hostCleanupPathsConflict(gpa, path, current)) {
-                owned_now = true;
-                break;
+    if (prior_cleanup.feed_paths.len > 0) {
+        const current_cleanup_keys = try unicode_caseless.allocPortablePathKeys(gpa, current_cleanup_paths.items);
+        defer unicode_caseless.freePortablePathKeys(gpa, current_cleanup_keys);
+
+        for (prior_cleanup.feed_paths) |path| {
+            // Do not remove a route that another current producer now owns or a
+            // spelling that resolves into that producer's output tree on the target
+            // filesystem.
+            const prior_key = try unicode_caseless.allocPortablePathKey(gpa, path);
+            defer gpa.free(prior_key);
+            var owned_now = false;
+            for (current_cleanup_paths.items, current_cleanup_keys) |current, current_key| {
+                if (try output_cleanup.cleanupPathsConflictKeyed(io, dist_dir, path, prior_key, current, current_key)) {
+                    owned_now = true;
+                    break;
+                }
             }
-        }
-        if (!owned_now) {
-            if (std.fs.path.dirname(path)) |parent| try compile_stage.ensureValidParentDirs(io, dist_dir, parent);
-            dist_dir.deleteFile(io, path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
+            if (!owned_now) {
+                output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
         }
     }
 
-    static_files.scrubStaleStaticFiles(io, gpa, dist_dir, prior_cleanup.static_paths, current_cleanup_paths.items);
+    try static_files.scrubStaleStaticFiles(io, gpa, dist_dir, prior_cleanup.static_paths, current_cleanup_paths.items);
 
     // Standard.site verification evidence, derived from the exact committed
     // bytes and written post-commit like the other proof artifacts.
