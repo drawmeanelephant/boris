@@ -1921,7 +1921,7 @@ test "incremental Markdown links leave escaped and nested non-links stable like 
     );
 }
 
-test "incremental heading harvest naturally migrates raw v2 content-digest keys" {
+test "incremental heading harvest naturally migrates raw v3 content-digest keys" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = Io.Dir.cwd();
@@ -1956,19 +1956,31 @@ test "incremental heading harvest naturally migrates raw v2 content-digest keys"
     const harvest_current = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(harvest_current);
 
-    // Rewrite the otherwise-current v2 entry to the pre-fix key shape: the raw
+    // Rewrite the otherwise-current v3 entry to the pre-fix key shape: the raw
     // shared content digest, before documentation-link resolution became part
-    // of the derivation. The entry remains well-formed v2, so the next build
-    // must miss naturally once and then write the resolution-aware key.
+    // of the derivation. Its ids_digest is recomputed over that same raw key,
+    // so the next build proves natural key migration rather than an integrity
+    // failure: it must miss once and then write the resolution-aware key.
     const raw_key = cache.hexDigest(cache.computePageContentDigest("safe", target_source, &.{}, "", ""));
     const key_marker = "\"harvest_key\": \"";
     const key_start = std.mem.indexOf(u8, harvest_current, key_marker).? + key_marker.len;
     const current_key = harvest_current[key_start..][0..64];
     try std.testing.expect(!std.mem.eql(u8, current_key, &raw_key));
-    const legacy_harvest = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
+    const with_raw_key = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
         harvest_current[0..key_start],
         raw_key,
         harvest_current[key_start + 64 ..],
+    });
+    defer gpa.free(with_raw_key);
+
+    const legacy_ids = [_][]const u8{"l"};
+    const raw_ids_digest = cache.hexDigest(cache.computeHeadingHarvestIdsDigest("safe", &raw_key, &legacy_ids));
+    const digest_marker = "\"ids_digest\": \"";
+    const digest_start = std.mem.indexOf(u8, with_raw_key, digest_marker).? + digest_marker.len;
+    const legacy_harvest = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
+        with_raw_key[0..digest_start],
+        raw_ids_digest,
+        with_raw_key[digest_start + 64 ..],
     });
     defer gpa.free(legacy_harvest);
     try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = legacy_harvest });
@@ -2620,7 +2632,7 @@ test "--timings exact output_reads and output_hashes across full evidence deriva
     try std.testing.expect(std.mem.indexOf(u8, cold_refresh_json, "\"proof_pack\"") != null);
 }
 
-test "--timings attributes v5-to-v7 migration, v1-to-v2 heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
+test "--timings attributes v5-to-v7 migration, legacy heading harvest, and keeps dirty_pages zero on deferred fragment failure" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = Io.Dir.cwd();
@@ -2645,7 +2657,7 @@ test "--timings attributes v5-to-v7 migration, v1-to-v2 heading harvest, and kee
     const harvest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/heading-harvest.json", .{dist});
     defer gpa.free(harvest_path);
 
-    // Seed the current manifest + v2 heading harvest.
+    // Seed the current v7 manifest + v3 heading harvest.
     _ = try compileHtmlSite(io, gpa, .{
         .content_root = content,
         .dist_dir = dist,
@@ -2655,22 +2667,22 @@ test "--timings attributes v5-to-v7 migration, v1-to-v2 heading harvest, and kee
     });
     const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
     defer gpa.free(man_current);
-    const hh_v2 = try readFileAlloc(io, cwd, harvest_path, gpa);
-    defer gpa.free(hh_v2);
-    try std.testing.expect(std.mem.indexOf(u8, man_current, "boris-cache-v7-doclink-resolution") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hh_v2, "boris-heading-harvest-v2") != null);
+    const hh_v3 = try readFileAlloc(io, cwd, harvest_path, gpa);
+    defer gpa.free(hh_v3);
+    try std.testing.expect(std.mem.indexOf(u8, man_current, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, hh_v3, compile_heading.HEADING_HARVEST_FORMAT) != null);
 
     // Downgrade both cache files to pre-#1231 v5/v1 formats.
     const man_v5 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v5-constant-digests");
     defer gpa.free(man_v5);
     try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v5 });
-    const hh_v1 = try std.mem.replaceOwned(u8, gpa, hh_v2, compile_heading.HEADING_HARVEST_FORMAT, "boris-heading-harvest-v1");
+    const hh_v1 = try std.mem.replaceOwned(u8, gpa, hh_v3, compile_heading.HEADING_HARVEST_FORMAT, "boris-heading-harvest-v1");
     defer gpa.free(hh_v1);
     try cwd.writeFile(io, .{ .sub_path = harvest_path, .data = hh_v1 });
 
     // Migration build: reads both legacy cache files (+2 output_reads), skips
     // stale freshness checks (0), re-renders both pages, rewrites the current
-    // manifest/v2 harvest, and reuses unchanged evidence because rendered HTML
+    // manifest/v3 harvest, and reuses unchanged evidence because rendered HTML
     // bytes are identical.
     var mig_rec = timings.Recorder.init(io);
     const mig_stats = try compileHtmlSite(io, gpa, .{
@@ -2695,9 +2707,9 @@ test "--timings attributes v5-to-v7 migration, v1-to-v2 heading harvest, and kee
     const migrated_hh = try readFileAlloc(io, cwd, harvest_path, gpa);
     defer gpa.free(migrated_hh);
     try std.testing.expectEqualStrings(man_current, migrated_man);
-    try std.testing.expectEqualStrings(hh_v2, migrated_hh);
+    try std.testing.expectEqualStrings(hh_v3, migrated_hh);
 
-    // Subsequent unchanged rebuild reuses both pages and the v2 heading harvest.
+    // Subsequent unchanged rebuild reuses both pages and the v3 heading harvest.
     var warm_rec = timings.Recorder.init(io);
     const warm_stats = try compileHtmlSite(io, gpa, .{
         .content_root = content,

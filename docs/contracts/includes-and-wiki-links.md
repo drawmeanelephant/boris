@@ -150,8 +150,8 @@ error: EINCLUDEMISSING: path/to/page.md:line:col: message [remediation]
 - **Locus:** nested include/wiki failures report the fragment path where the
   directive or wiki-link actually appears (e.g. `includes/outer.md:2:1`), not
   only the parent page. Root-page failures keep the page source path.
-- Line/column are relative to the **body** of that locus file (after closed
-  frontmatter strip when present).
+- Line/column are 1-based positions in the locus file. Count any closed
+  frontmatter lines in that file when determining the line number.
 - Printed at **plan-time** (`SharedCompileState` transitive include collect) and
   at **render-time** (expand / wiki rewrite) and fingerprint wiki material when
   a missing/malformed reference is discovered.
