@@ -2670,6 +2670,36 @@ fn validatePrepublicationTarget(
     static_entries: []const static_files.Entry,
     include_cache: ?*include_mod.IncludeCache,
 ) !CompileStats {
+    // Validate has no fingerprint phase, but it still must scan wiki links in
+    // their authored bodies. Scanning only the include-expanded render input
+    // would rewrite every fragment diagnostic to the including page; these
+    // hits preserve the fragment path, line, column, and frontmatter shift in
+    // the same form publication fingerprinting uses.
+    var ref_node_map = try wikilink.buildNodeMap(gpa, site.nodes);
+    defer ref_node_map.deinit(gpa);
+    const validate_fragment_hits = try gpa.alloc(std.ArrayList(wikilink.IdLoc), db.len());
+    for (validate_fragment_hits) |*list| list.* = .empty;
+    defer {
+        for (validate_fragment_hits) |*list| list.deinit(gpa);
+        gpa.free(validate_fragment_hits);
+    }
+    {
+        if (options.timings) |t| t.start(.dependency_resolve);
+        defer if (options.timings) |t| t.stop(.dependency_resolve);
+        for (db.items(), 0..) |page, page_idx| {
+            const wiki_scan = try scanPageWikiReferences(
+                gpa,
+                page,
+                page_idx,
+                options,
+                shared,
+                &ref_node_map,
+                &validate_fragment_hits[page_idx],
+            );
+            gpa.free(wiki_scan.ref_material);
+        }
+    }
+
     if (options.timings) |t| t.start(.heading_harvest);
     const heading_built = try buildSiteHeadingIndex(
         io,
@@ -2681,7 +2711,7 @@ fn validatePrepublicationTarget(
         options.input_format,
         null,
         null,
-        null,
+        validate_fragment_hits,
         options.timings,
         options.diagnostics,
         include_cache,
@@ -2691,6 +2721,18 @@ fn validatePrepublicationTarget(
     defer heading_index.deinit(gpa);
     var heading_snapshot = heading_built[1];
     defer heading_snapshot.deinit();
+
+    for (db.items(), 0..) |page, page_idx| {
+        if (validate_fragment_hits[page_idx].items.len == 0) continue;
+        var wiki_fail: wikilink.FailInfo = .{};
+        wikilink.validateFragmentHits(validate_fragment_hits[page_idx].items, &heading_index, &wiki_fail) catch |err| {
+            if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
+                wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
+                return error.ReferenceFailed;
+            }
+            return err;
+        };
+    }
 
     // Output link audit, in memory. `validate` writes nothing, so instead of
     // the publish path's staged/live overlay it audits the exact assembled
@@ -3717,6 +3759,77 @@ const LayoutConstantDigests = struct {
     theme: ?[32]u8,
 };
 
+const WikiReferenceScan = struct {
+    ref_material: []u8,
+    body_offset: usize,
+    line_base: u32,
+};
+
+/// Scan the page body plus every transitive include body in their authored
+/// loci. The scan both produces compact reference material and captures
+/// fragment-bearing hits with the fragment file path/line/column preserved.
+fn scanPageWikiReferences(
+    gpa: std.mem.Allocator,
+    page: DurablePage,
+    page_idx: usize,
+    options: CompileOptions,
+    shared: *const SharedCompileState,
+    ref_node_map: *const wikilink.NodeMap,
+    fragment_hits: *std.ArrayList(wikilink.IdLoc),
+) !WikiReferenceScan {
+    const inc_owned = shared.include_bytes[page_idx];
+    const page_source = shared.source_bytes[page_idx];
+    const parsed_src = parser.parse(page_source);
+    const body_offset: usize = if (parsed_src.diagnostic == null) parsed_src.doc.body_offset else 0;
+    const body_for_wiki: []const u8 = if (parsed_src.diagnostic == null) parsed_src.doc.body else page_source;
+    // Scanners measure offsets in the body; the diagnostics contract
+    // specifies the full-source line. Shift by the frontmatter.
+    const fail_line_base = include_mod.frontmatterLineBase(page_source, body_offset);
+    const inc_paths = shared.include_paths[page_idx];
+    var wiki_bodies = try gpa.alloc([]const u8, 1 + inc_owned.len);
+    defer gpa.free(wiki_bodies);
+    var wiki_paths = try gpa.alloc([]const u8, 1 + inc_owned.len);
+    defer gpa.free(wiki_paths);
+    var wiki_line_bases = try gpa.alloc(u32, 1 + inc_owned.len);
+    defer gpa.free(wiki_line_bases);
+    wiki_bodies[0] = body_for_wiki;
+    wiki_paths[0] = page.source_path;
+    wiki_line_bases[0] = fail_line_base;
+    for (inc_owned, 0..) |inc_file, j| {
+        const inc = include_mod.bodyAndLineBase(inc_file);
+        wiki_bodies[1 + j] = inc.body;
+        wiki_paths[1 + j] = inc_paths[j];
+        wiki_line_bases[1 + j] = inc.line_base;
+    }
+    var wiki_fail: wikilink.FailInfo = .{};
+    const ref_material = wikilink.referenceMaterialMultiWithMap(
+        gpa,
+        wiki_bodies,
+        wiki_paths,
+        ref_node_map,
+        &wiki_fail,
+        .{
+            // Fragment validation is deferred until the heading index is built
+            // after this scan; hits are captured in the same pass.
+            .heading_index = null,
+            .validate_fragments = false,
+            .fragment_hits = fragment_hits,
+            .body_line_bases = wiki_line_bases,
+        },
+    ) catch |err| {
+        if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
+            wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
+            return error.ReferenceFailed;
+        }
+        return err;
+    };
+    return .{
+        .ref_material = ref_material,
+        .body_offset = body_offset,
+        .line_base = fail_line_base,
+    };
+}
+
 fn fingerprintPage(
     gpa: std.mem.Allocator,
     page: DurablePage,
@@ -3758,54 +3871,21 @@ fn fingerprintPage(
     defer if (relation_material.len > 0) gpa.free(relation_material);
     // Wiki reference material from page body + transitive include fragment bodies
     // so title/path renames dirty parents that only wiki-link via includes.
-    // Parse once here so both body slice and frontmatter line shift are reused
-    // by deferred validation without reparsing the full source buffer.
-    const page_source = shared.source_bytes[page_idx];
-    const parsed_src = parser.parse(page_source);
-    const body_offset: usize = if (parsed_src.diagnostic == null) parsed_src.doc.body_offset else 0;
-    const body_for_wiki: []const u8 = if (parsed_src.diagnostic == null) parsed_src.doc.body else page_source;
-    // Scanners measure offsets in the body; the diagnostics contract
-    // specifies the full-source line. Shift by the frontmatter.
-    const fail_line_base = include_mod.frontmatterLineBase(page_source, body_offset);
-    const inc_paths = shared.include_paths[page_idx];
-    var wiki_bodies = try gpa.alloc([]const u8, 1 + inc_owned.len);
-    defer gpa.free(wiki_bodies);
-    var wiki_paths = try gpa.alloc([]const u8, 1 + inc_owned.len);
-    defer gpa.free(wiki_paths);
-    var wiki_line_bases = try gpa.alloc(u32, 1 + inc_owned.len);
-    defer gpa.free(wiki_line_bases);
-    wiki_bodies[0] = body_for_wiki;
-    wiki_paths[0] = page.source_path;
-    wiki_line_bases[0] = fail_line_base;
-    for (inc_owned, 0..) |inc_file, j| {
-        const inc = include_mod.bodyAndLineBase(inc_file);
-        wiki_bodies[1 + j] = inc.body;
-        wiki_paths[1 + j] = inc_paths[j];
-        wiki_line_bases[1 + j] = inc.line_base;
-    }
-    var wiki_fail: wikilink.FailInfo = .{};
-    const ref_material = wikilink.referenceMaterialMultiWithMap(
+    // The same scan captures fragment hits in their authored loci for deferred
+    // validation after heading harvest.
+    const wiki_scan = try scanPageWikiReferences(
         gpa,
-        wiki_bodies,
-        wiki_paths,
+        page,
+        page_idx,
+        options,
+        shared,
         ref_node_map,
-        &wiki_fail,
-        .{
-            // Fragment validation is deferred until the heading index is built
-            // after fingerprinting (#1216); hits are captured in the same scan.
-            .heading_index = null,
-            .validate_fragments = false,
-            .fragment_hits = fragment_hits,
-            .body_line_bases = wiki_line_bases,
-        },
-    ) catch |err| {
-        if (err == error.ReferenceMissing or err == error.ReferenceSyntax or err == error.PathError) {
-            wikilink.printDiagnostic(gpa, err, page.source_path, wiki_fail, options.diagnostics);
-            return error.ReferenceFailed;
-        }
-        return err;
-    };
+        fragment_hits,
+    );
+    const ref_material = wiki_scan.ref_material;
     defer gpa.free(ref_material);
+    const body_offset = wiki_scan.body_offset;
+    const fail_line_base = wiki_scan.line_base;
 
     const head_material = if (options.head) |cfg|
         try head_metadata.emit(gpa, cfg, &page, options.output_profile, options.feed)

@@ -17,6 +17,7 @@ pub const CONTENT_DIGEST_DOMAIN = "boris-page:content";
 pub const LAYOUT_DIGEST_DOMAIN = "boris-const:layout";
 pub const NAV_DIGEST_DOMAIN = "boris-const:nav";
 pub const THEME_DIGEST_DOMAIN = "boris-const:theme";
+pub const HEADING_IDS_DIGEST_DOMAIN = "boris-heading-harvest:ids";
 
 /// Hash a u64 length prefix in fixed little-endian (host-independent).
 fn updateLen(hasher: *Sha256, len: u64) void {
@@ -70,6 +71,30 @@ fn updateConstantDigest(
 /// SHA-256 of published HTML (or any) bytes for content-addressed output freshness.
 pub const hashBytes = hash_util.hashBytes;
 pub const hexDigest = hash_util.hexDigest;
+
+/// SHA-256 integrity digest for one heading-harvest cache entry. The entity
+/// and harvest key are mixed with the length-prefixed id sequence so a damaged
+/// or spliced ids array cannot be reused merely because the input key matches.
+pub fn computeHeadingHarvestIdsDigest(
+    entity_id: []const u8,
+    harvest_key: []const u8,
+    ids: []const []const u8,
+) [32]u8 {
+    var hasher = Sha256.init(.{});
+    hasher.update(HEADING_IDS_DIGEST_DOMAIN);
+    updateLen(&hasher, entity_id.len);
+    hasher.update(entity_id);
+    updateLen(&hasher, harvest_key.len);
+    hasher.update(harvest_key);
+    updateLen(&hasher, ids.len);
+    for (ids) |id| {
+        updateLen(&hasher, id.len);
+        hasher.update(id);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
 
 /// Compute a deterministic fingerprint for an HTML page from:
 /// - a fixed renderer/cache format version constant
@@ -661,6 +686,26 @@ test "fingerprint length prefixes are little-endian fixed" {
     const key = computePageFingerprint("t", "l", "id", "s", &.{}, "L", "n");
     const key2 = computePageFingerprint("t", "l", "id", "s", &.{}, "L", "n");
     try std.testing.expectEqualSlices(u8, &key, &key2);
+}
+
+test "heading harvest ids digest is deterministic and tamper-sensitive" {
+    const ids = [_][]const u8{ "alpha", "beta" };
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const base = computeHeadingHarvestIdsDigest("guides/target", key, &ids);
+    const same = computeHeadingHarvestIdsDigest("guides/target", key, &ids);
+    try std.testing.expectEqualSlices(u8, &base, &same);
+    const base_hex = hexDigest(base);
+    // Contract vector: domain bytes, then fixed little-endian u64 lengths and
+    // bytes for entity, key, id count, and each ordered id.
+    try std.testing.expectEqualStrings("f671611196a8f66d5cfcecd03e0e23871cea66908f2cd328da808b46225549c1", &base_hex);
+
+    const damaged = [_][]const u8{ "alpha", "gamma" };
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeHeadingHarvestIdsDigest("guides/target", key, &damaged)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeHeadingHarvestIdsDigest("guides/other", key, &ids)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeHeadingHarvestIdsDigest("guides/target", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", &ids)));
+
+    const reordered = [_][]const u8{ "beta", "alpha" };
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeHeadingHarvestIdsDigest("guides/target", key, &reordered)));
 }
 
 test "output digest helpers are deterministic and content-sensitive" {
