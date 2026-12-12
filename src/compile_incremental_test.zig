@@ -1752,6 +1752,78 @@ test "incremental Markdown links match clean failure when a linked source path d
     try std.testing.expectEqual(diag.Code.EROUTEMISSING, incremental_collector.list.items[0].code);
 }
 
+test "incremental Markdown links keep heading harvest valid for structurally unsafe ids" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-doclink-heading-structure", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/t.md", "---\nid: t\n---\n# [l](target.md)\n");
+    try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
+    try writeTreeFile(io, work, "content/ref.md", "---\nid: ref\n---\n[[t#l]]\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const clean_dist = try std.fmt.allocPrint(gpa, "{s}/dist-clean", .{work});
+    defer gpa.free(clean_dist);
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), (try compileHtmlSite(io, gpa, options)).pages_written);
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+    const harvest_before = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
+    defer gpa.free(harvest_before);
+    try std.testing.expect(std.mem.indexOf(u8, harvest_before, "\"ids\": [\"l\"]") != null);
+
+    try writeTreeFile(io, work, "content/target.md", "---\nid: foo(\n---\ntarget\n");
+
+    var incremental_collector = diag.Collector.init(gpa, io);
+    defer incremental_collector.deinit();
+    var incremental_options = options;
+    incremental_options.diagnostics = &incremental_collector;
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, incremental_options)).pages_written);
+
+    const incremental_html = try readTargetPayload(io, gpa, dist, "t.html");
+    defer gpa.free(incremental_html);
+    try std.testing.expectEqualStrings("<h1 id=\"l\"><a href=\"foo(.html\">l</a></h1>\n", incremental_html);
+    const harvest_after = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
+    defer gpa.free(harvest_after);
+    try std.testing.expectEqualStrings(harvest_before, harvest_after);
+    try std.testing.expect(std.mem.indexOf(u8, harvest_after, "\"ids\": [\"l\"]") != null);
+    try std.testing.expectEqual(@as(usize, 0), incremental_collector.list.items.len);
+
+    var clean_collector = diag.Collector.init(gpa, io);
+    defer clean_collector.deinit();
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = clean_dist,
+        .layout_path = layout_path,
+        .incremental = false,
+        .quiet = true,
+        .diagnostics = &clean_collector,
+    });
+    const clean_html = try readTargetPayload(io, gpa, clean_dist, "t.html");
+    defer gpa.free(clean_html);
+    try std.testing.expectEqualStrings(clean_html, incremental_html);
+    try std.testing.expectEqual(@as(usize, 0), clean_collector.list.items.len);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, options)).pages_written);
+}
+
 test "incremental: prior v4 cache format forces exactly one cold rebuild then reuses" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

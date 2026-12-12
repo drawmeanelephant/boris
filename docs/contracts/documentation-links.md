@@ -49,7 +49,7 @@ One leading `/` resolves from the content root. The resolved source path must
 match an existing graph node's `source_path` exactly. A matching node's
 `entity_id` is converted with `identity.htmlOutputPath`, then
 `identity.relativeHref` produces the page-relative public href. Query strings
-and fragments are copied verbatim — verbatim means the rewriter does not know
+and fragments are copied without interpretation — the rewriter does not know
 whether the fragment names a real anchor. The published-output link audit
 checks the rendered result instead: a local reference whose route resolves to
 a published page but whose `#fragment` matches no rendered element `id` on
@@ -58,6 +58,24 @@ repaired; see [diagnostics.md](diagnostics.md)).
 
 Boris's current output contract is `{entity_id}.html`; there is no directory
 `index.html` → directory-URL mapping in this slice.
+
+The replacement is serialized back into the inline-link destination grammar,
+never concatenated as opaque bytes. When the complete replacement can remain a
+valid bare Markdown destination it stays bare, preserving ordinary rewritten
+bytes. Otherwise a bare-authored destination is re-emitted in angle-bracket
+form; an angle-authored destination remains inside its authored brackets. In
+angle form, unescaped `<` and `>` bytes in the generated path-plus-suffix are
+backslash-escaped so they remain destination content rather than delimiters.
+Titles and the delimiter/closing parenthesis outside the destination are
+unchanged. Entity-id punctuation admitted by the identity contract — notably
+unbalanced parentheses or angle brackets — therefore cannot break the inline
+link open and turn destination bytes into rendered text. Query and fragment
+logical bytes are preserved exactly; any added backslash is representation
+escaping consumed by Markdown, not a semantic rewrite of the suffix. Because a
+rewrite either preserves the inline-link structure or leaves the authored
+destination unchanged, resolution changes cannot alter link text or
+heading-derived ids; heading harvest therefore remains keyed by content inputs
+rather than documentation-link resolution state.
 
 ## Unchanged inputs
 
@@ -89,5 +107,6 @@ graph.
 
 Focused unit and HTML integration tests cover nested and root-relative links,
 query/fragment preservation, titles and angle destinations, escaping,
-exclusions, code/fence/raw-HTML boundaries, missing targets (including literal
-`.md` / `.mdx` routes at publication), and traversal.
+structure-sensitive entity ids (including unbalanced parentheses and angle
+brackets), exclusions, code/fence/raw-HTML boundaries, missing targets
+(including literal `.md` / `.mdx` routes at publication), and traversal.
