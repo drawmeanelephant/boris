@@ -115,9 +115,10 @@ and runtime-conflict proof, while truly unrecorded namespace candidates remain
 scan-owned. During the v6→v7 cache migration, a valid legacy cache output path
 additionally acts as same-run protection evidence only: it never authorizes
 deletion, but it prevents another cleanup kind or pass from overriding the
-migration proof's fail-closed decision. That transitional protection ends with
-the successful v7 commit; subsequent runs apply the ordinary current-inventory
-scan ownership rules.
+migration proof's fail-closed decision. Protection applies to the exact legacy
+spelling and to filesystem spellings resolving to the same runtime object.
+That transitional protection ends with the successful v7 commit; subsequent
+runs apply the ordinary current-inventory scan ownership rules.
 
 ## Authoritative collection
 

@@ -481,8 +481,11 @@ protection evidence for the shared victim-selection boundary. It never
 authorizes deletion by itself: when the html-page proof above does not
 authorize retirement, non-html producer cleanup and scan cleanup must not use
 another pass or another inventory kind to delete that path during the v6→v7
-migration run. This makes the fail-closed migration decision authoritative
-across static, theme, content-local, and scan cleanup in that run.
+migration run. Protection recognizes the exact legacy spelling and any
+filesystem spelling that resolves to the same runtime object; such a spelling
+is not a way around the fail-closed decision. This makes the decision
+authoritative across static, theme, content-local, and scan cleanup in that
+run.
 
 The protection is transitional, not a tombstone or durable quarantine. A
 successful v7 commit writes a cache and inventory that omit the retired page.
