@@ -1946,6 +1946,67 @@ fn expectDoclinkEndToEnd(
     try std.testing.expectEqualStrings(expected_html, html);
 }
 
+test "documentation links respect Oliver block boundaries in multiline titles" {
+    try expectDoclinkEndToEnd("interrupted-titles",
+        \\[l](target.md "title
+        \\# interrupt
+        \\")
+        \\
+        \\[l](target.md "title
+        \\
+        \\more")
+        \\
+        \\[l](target.md "title
+        \\> interrupt
+        \\")
+        \\
+        \\[l](target.md "title
+        \\- interrupt
+        \\")
+        \\
+        \\[l](target.md "title
+        \\# [real](target.md)
+        \\")
+        \\
+    , null, "",
+        \\<p>[l](target.md &quot;title</p>
+        \\<h1 id="interrupt">interrupt</h1>
+        \\<p>&quot;)</p>
+        \\<p>[l](target.md &quot;title</p>
+        \\<p>more&quot;)</p>
+        \\<p>[l](target.md &quot;title</p>
+        \\<blockquote>
+        \\<p>interrupt
+        \\&quot;)</p>
+        \\</blockquote>
+        \\<p>[l](target.md &quot;title</p>
+        \\<ul>
+        \\<li>interrupt
+        \\&quot;)</li>
+        \\</ul>
+        \\<p>[l](target.md &quot;title</p>
+        \\<h1 id="real"><a href="safe.html">real</a></h1>
+        \\<p>&quot;)</p>
+        \\
+    );
+    try expectDoclinkEndToEnd(
+        "image-title",
+        "![alt](https://example.org/x \"image\n[literal](target.md)\") [real](target.md)\n",
+        null,
+        "",
+        "<p><img src=\"https://example.org/x\" alt=\"alt\" title=\"image\n[literal](target.md)\" /> <a href=\"safe.html\">real</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "continued-titles",
+        "[l](target.md \"title\nmore\")\n\n[l](target.md \"a \\\"b\\\"\nmore\")\n\n[l](\n<target.md>\n'title'\n)\n",
+        null,
+        "",
+        "<p><a href=\"safe.html\" title=\"title\nmore\">l</a></p>\n" ++
+            "<p><a href=\"safe.html\" title=\"a &quot;b&quot;\nmore\">l</a></p>\n" ++
+            "<p><a href=\"safe.html\" title=\"title\">l</a></p>\n",
+    );
+}
+
 test "documentation links keep valid include and nested-label forms end to end" {
     try expectDoclinkEndToEnd(
         "title-include",

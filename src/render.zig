@@ -146,6 +146,33 @@ pub fn renderProfile(md: []const u8, arena: *std.heap.ArenaAllocator, profile: O
     return .{ .bytes = list.items };
 }
 
+pub const LinkSpans = std.AutoHashMapUnmanaged(struct { start: usize, end: usize }, void);
+
+/// Source offsets apply only to the supplied Markdown, before Boris expands
+/// includes and other authoring constructs. Footnotes are separate subtrees.
+pub fn markdownLinkSpans(allocator: std.mem.Allocator, md: []const u8) !LinkSpans {
+    var result = try oliver.parse(allocator, md, .markdown, .{ .markdown = markdown_options });
+    defer result.deinit();
+
+    var spans: LinkSpans = .empty;
+    errdefer spans.deinit(allocator);
+    try collectLinkSpans(allocator, result.document.root, &spans);
+    for (result.document.footnotes.items) |def| {
+        try collectLinkSpans(allocator, def.node, &spans);
+    }
+    return spans;
+}
+
+fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, spans: *LinkSpans) !void {
+    var it = try oliver.document.Document.Iterator.init(allocator, root);
+    defer it.deinit();
+    while (try it.next()) |node| {
+        if (node.tag == .link or node.tag == .image) {
+            try spans.put(allocator, .{ .start = node.span.start, .end = node.span.end }, {});
+        }
+    }
+}
+
 /// A publication-safe-Markdown defect found by `inspectMarkdown`.
 ///
 /// These are the structural conditions NIP-23 forbids a creating client
