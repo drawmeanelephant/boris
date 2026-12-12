@@ -74,6 +74,45 @@ pub fn hashBytes(bytes: []const u8) [32]u8 {
     return digest;
 }
 
+pub const HEADING_HARVEST_KEY_DOMAIN = "boris-heading-harvest:doclink-resolution-v1";
+
+/// Derive the side-cache key for rendered heading harvest. This is a
+/// domain-separated composition of the shared content digest with the exact
+/// canonical documentation-link resolution material that can change rendered
+/// inline Markdown structure. It deliberately is not the raw content digest:
+/// keys written before resolution state was part of the derivation naturally
+/// miss once, while unchanged inputs keep ordinary harvest reuse.
+pub fn computeHeadingHarvestKeyCounted(
+    content_digest: [32]u8,
+    doclink_material: []const u8,
+    hashed_bytes: ?*u64,
+) [32]u8 {
+    var hasher = Sha256.init(.{});
+    var total: u64 = 0;
+
+    hasher.update(HEADING_HARVEST_KEY_DOMAIN);
+    total += HEADING_HARVEST_KEY_DOMAIN.len;
+
+    updateLen(&hasher, 32);
+    hasher.update(&content_digest);
+    total += 8 + 32;
+
+    updateLen(&hasher, doclink_material.len);
+    hasher.update(doclink_material);
+    total += 8 + doclink_material.len;
+
+    if (hashed_bytes) |hb| hb.* = total;
+
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// Same as `computeHeadingHarvestKeyCounted` without byte accounting.
+pub fn computeHeadingHarvestKey(content_digest: [32]u8, doclink_material: []const u8) [32]u8 {
+    return computeHeadingHarvestKeyCounted(content_digest, doclink_material, null);
+}
+
 /// Lowercase hex encoding of a 32-byte digest (stable, deterministic).
 pub fn hexDigest(digest: [32]u8) [64]u8 {
     const hex_chars = "0123456789abcdef";
@@ -1069,4 +1108,17 @@ test "getAffectedPages deduplicates synthetic duplicate node ids" {
     }
     try std.testing.expectEqual(@as(usize, 1), affected.len);
     try std.testing.expectEqualStrings("dup", affected[0]);
+}
+
+test "heading harvest keys are domain-separated and track doclink resolution" {
+    const content = computePageContentDigest("id", "source", &.{}, "", "");
+    const empty_key = computeHeadingHarvestKey(content, "");
+    const missing_key = computeHeadingHarvestKey(content, "missing");
+    const resolved_key = computeHeadingHarvestKey(content, "resolved");
+    const repeat_key = computeHeadingHarvestKey(content, "resolved");
+
+    try std.testing.expect(!std.mem.eql(u8, &content, &empty_key));
+    try std.testing.expect(!std.mem.eql(u8, &empty_key, &missing_key));
+    try std.testing.expect(!std.mem.eql(u8, &missing_key, &resolved_key));
+    try std.testing.expectEqualSlices(u8, &resolved_key, &repeat_key);
 }

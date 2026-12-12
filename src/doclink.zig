@@ -122,22 +122,55 @@ fn blockHtmlAt(body: []const u8, index: usize) bool {
     return i > start and isBlockHtmlTag(body[start..i]);
 }
 
-fn findLabelEnd(body: []const u8, open: usize) ?usize {
-    var nested: usize = 0;
-    var i = open + 1;
-    while (i < body.len) : (i += 1) {
-        if (isEscaped(body, i)) continue;
-        switch (body[i]) {
-            '[' => nested += 1,
-            ']' => {
-                if (nested == 0) return i;
-                nested -= 1;
-            },
-            '\n', '\r' => return null,
-            else => {},
-        }
+const max_bracket_depth: usize = 1024;
+
+const BracketOpener = struct {
+    position: usize,
+    image: bool,
+};
+
+fn blankLineAt(body: []const u8, index: usize) bool {
+    if (!atLineStart(body, index)) return false;
+    var i = index;
+    while (i < body.len and (body[i] == ' ' or body[i] == '\t')) : (i += 1) {}
+    return i >= body.len or body[i] == '\n' or body[i] == '\r';
+}
+
+/// Broadly detect the closing shape of a Markdown link-reference definition.
+/// This deliberately over-accepts (including inside constructs, containers,
+/// and ordinary prose): false positives only make nested-label rewriting more
+/// conservative, while false negatives could let a reference-formed inner
+/// link activate before an outer candidate. Every real definition carries
+/// this `]:` byte shape, even when its label spans lines.
+fn hasPossibleReferenceDefinitions(body: []const u8) bool {
+    return std.mem.indexOf(u8, body, "]:") != null;
+}
+
+fn firstPossibleIncludeDirective(body: []const u8) ?usize {
+    return std.mem.indexOf(u8, body, "{{include");
+}
+
+fn hasUnescapedBracket(bytes: []const u8) bool {
+    for (bytes, 0..) |b, i| {
+        if ((b == '[' or b == ']') and !isEscaped(bytes, i)) return true;
     }
-    return null;
+    return false;
+}
+
+/// Inline-link recognition is used for activation even when Boris declines
+/// the rewrite. Rewriting itself remains conservative for multiline labels,
+/// labels containing Boris wiki-link tokens (which become links before
+/// Oliver runs), and nested bracket text that could be a reference link:
+/// those forms are left byte-for-byte intact rather than risking a rewrite
+/// Oliver would not recognize as one inline link.
+fn rewriteCandidateEligible(body: []const u8, opener: usize, closer: usize, link_end: usize, references_possible: bool) bool {
+    if (std.mem.indexOf(u8, body[opener..link_end], "{{include") != null) return false;
+    const label_span = body[opener..closer];
+    if (std.mem.indexOfAny(u8, label_span, "\r\n") != null) return false;
+    const label = body[opener + 1 .. closer];
+    if (std.mem.indexOf(u8, label, "[[") != null) return false;
+    if (references_possible and hasUnescapedBracket(label)) return false;
+    return true;
 }
 
 const max_destination_depth: usize = 32;
@@ -211,7 +244,6 @@ fn parseDestination(body: []const u8, open_paren: usize) ?Destination {
         if (parens != 0) return null;
     }
     const dest_end = i;
-    if (dest_end == dest_start) return null;
 
     i = skipLinkSeparator(body, if (angle) i + 1 else i) orelse return null;
     if (i >= body.len) return null;
@@ -503,9 +535,15 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
     var fence_run: usize = 0;
     var code_run: usize = 0;
     var html_block = false;
+    var openers: [max_bracket_depth]BracketOpener = undefined;
+    var opener_count: usize = 0;
+    var newest_link_opener: ?usize = null;
+    const first_include = firstPossibleIncludeDirective(body);
+    const references_possible = hasPossibleReferenceDefinitions(body) or first_include != null;
 
     while (i < body.len) {
         if (atLineStart(body, i)) {
+            if (blankLineAt(body, i)) opener_count = 0;
             if (html_block) {
                 if (lineEnd(body, i) == i) {
                     html_block = false;
@@ -516,6 +554,7 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
                 }
             }
             if (fenceAt(body, i)) |f| {
+                opener_count = 0;
                 if (fence_ch == 0) {
                     fence_ch = f.ch;
                     fence_run = f.run;
@@ -528,6 +567,7 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
                 continue;
             }
             if (fence_ch == 0 and blockHtmlAt(body, i) and !componentTagAt(body, i)) {
+                opener_count = 0;
                 html_block = true;
                 i = lineEnd(body, i);
                 if (i < body.len) i += 1;
@@ -575,16 +615,49 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
             i += 1;
             continue;
         }
-        if (body[i] == '[' and (i == 0 or body[i - 1] != '!')) {
-            if (findLabelEnd(body, i)) |label_end| {
-                if (label_end + 1 < body.len and body[label_end + 1] == '(') {
-                    if (parseDestination(body, label_end + 1)) |dest| {
-                        try visitor.onDestination(dest);
-                        i = dest.link_end;
-                        continue;
+        if (body[i] == '!' and !isEscaped(body, i) and
+            i + 1 < body.len and body[i + 1] == '[' and !isEscaped(body, i + 1))
+        {
+            if (opener_count == openers.len) return; // fail closed: no further rewrites
+            openers[opener_count] = .{ .position = i, .image = true };
+            opener_count += 1;
+            i += 2;
+            continue;
+        }
+        if (body[i] == '[' and !isEscaped(body, i)) {
+            if (opener_count == openers.len) return; // fail closed: no further rewrites
+            openers[opener_count] = .{ .position = i, .image = false };
+            opener_count += 1;
+            i += 1;
+            continue;
+        }
+        if (body[i] == ']' and !isEscaped(body, i) and opener_count > 0) {
+            const opener = openers[opener_count - 1];
+            opener_count -= 1;
+
+            // Oliver/CommonMark activation: once an inner link forms, every
+            // earlier non-image `[` opener is inactive. An inactive opener's
+            // closer is literal, so the outer shape can never be rewritten as
+            // though it were the active link.
+            if (!opener.image and newest_link_opener != null and newest_link_opener.? > opener.position) {
+                i += 1;
+                continue;
+            }
+
+            if (i + 1 < body.len and body[i + 1] == '(') {
+                if (parseDestination(body, i + 1)) |dest| {
+                    if (!opener.image) {
+                        newest_link_opener = if (newest_link_opener) |prior| @max(prior, opener.position) else opener.position;
+                        if (rewriteCandidateEligible(body, opener.position, i, dest.link_end, references_possible)) {
+                            try visitor.onDestination(dest);
+                        }
                     }
+                    i = dest.link_end;
+                    continue;
                 }
             }
+            i += 1;
+            continue;
         }
         i += 1;
     }
@@ -863,6 +936,84 @@ test "documentation links escape generated angle brackets without changing safe 
     const deep_expected = try std.fmt.allocPrint(gpa, "[l](<{s}.html>)", .{deep_id});
     defer gpa.free(deep_expected);
     try std.testing.expectEqualStrings(deep_expected, deep);
+}
+
+test "documentation links match Oliver recognition for escaped, nested, and ordinary inline links" {
+    const render = @import("render.zig");
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    const cases = [_]struct { body: []const u8, html: []const u8 }{
+        .{
+            .body = "# \\[l](target.md)\n",
+            .html = "<h1 id=\"ltargetmd\">[l](target.md)</h1>\n",
+        },
+        .{
+            .body = "# [outer [inner](https://example.test)](target.md)\n",
+            .html = "<h1 id=\"outer-innertargetmd\">[outer <a href=\"https://example.test\">inner</a>](target.md)</h1>\n",
+        },
+        .{
+            .body = "# [outer [inner]](target.md)\n\n[inner]: https://example.test\n",
+            .html = "<h1 id=\"outer-innertargetmd\">[outer <a href=\"https://example.test\">inner</a>](target.md)</h1>\n",
+        },
+        .{
+            .body = "[outer [inner]](target.md)\n\n[inner\n]: https://example.test\n",
+            .html = "<p>[outer <a href=\"https://example.test\">inner</a>](target.md)</p>\n",
+        },
+        .{
+            .body = "# [l](target.md)\n",
+            .html = "<h1 id=\"l\"><a href=\"safe.html\">l</a></h1>\n",
+        },
+    };
+
+    for (cases) |case| {
+        const rewritten = try rewrite(gpa, case.body, options);
+        defer gpa.free(rewritten);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const html = try render.render(rewritten, &arena);
+        try std.testing.expectEqualStrings(case.html, html.bytes);
+    }
+}
+
+test "documentation links treat includes as possible reference-definition sources" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+    const body = "[outer [inner]](target.md)\n\n{{include refs.md}}\n";
+    const rewritten = try rewrite(gpa, body, options);
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings(body, rewritten);
+
+    const label_include = "[outer {{include label.md}}](target.md)\n";
+    const label_rewritten = try rewrite(gpa, label_include, options);
+    defer gpa.free(label_rewritten);
+    try std.testing.expectEqualStrings(label_include, label_rewritten);
+
+    const title_include = "[l](target.md \"{{include title.md}}\")\n";
+    const title_rewritten = try rewrite(gpa, title_include, options);
+    defer gpa.free(title_rewritten);
+    try std.testing.expectEqualStrings(title_include, title_rewritten);
+
+    const outside_include = "[l](target.md)\n\n{{include refs.md}}\n";
+    const outside_rewritten = try rewrite(gpa, outside_include, options);
+    defer gpa.free(outside_rewritten);
+    try std.testing.expectEqualStrings("[l](safe.html)\n\n{{include refs.md}}\n", outside_rewritten);
+}
+
+test "documentation links preserve Oliver image activation boundaries" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
+
+    const image_outer = try rewrite(gpa, "# ![outer [inner](https://example.test)](target.md)\n", options);
+    defer gpa.free(image_outer);
+    try std.testing.expectEqualStrings("# ![outer [inner](https://example.test)](target.md)\n", image_outer);
+
+    const link_outer = try rewrite(gpa, "# [outer ![alt](image.png)](target.md)\n", options);
+    defer gpa.free(link_outer);
+    try std.testing.expectEqualStrings("# [outer ![alt](image.png)](safe.html)\n", link_outer);
 }
 
 test "documentation links preserve spaces in authored angle destinations" {

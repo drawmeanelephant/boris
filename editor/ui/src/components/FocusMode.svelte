@@ -303,12 +303,23 @@
   // writing surface. Focus is not redirected; it keeps moving to whatever
   // the author Tabbed to. The summary is inside the details element, so
   // contains() covers focus bouncing between summary and panel controls.
+  // relatedTarget is not guaranteed during every platform/browser focus
+  // transition: when it is null, decide after the transition settles instead
+  // of treating an inside move as a dismissal.
   function handlePanelFocusout(event: FocusEvent) {
     const details = event.currentTarget as HTMLDetailsElement;
     if (!details.open) return;
     const next = event.relatedTarget;
-    if (next instanceof Node && details.contains(next)) return;
-    details.open = false;
+    if (next instanceof Node) {
+      if (!details.contains(next)) details.open = false;
+      return;
+    }
+    setTimeout(() => {
+      if (!details.open) return;
+      const active = document.activeElement;
+      if (active instanceof Node && details.contains(active)) return;
+      details.open = false;
+    }, 0);
   }
 
   function handleWindowResize() {

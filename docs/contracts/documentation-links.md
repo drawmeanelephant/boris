@@ -71,11 +71,31 @@ unchanged. Entity-id punctuation admitted by the identity contract — notably
 unbalanced parentheses or angle brackets — therefore cannot break the inline
 link open and turn destination bytes into rendered text. Query and fragment
 logical bytes are preserved exactly; any added backslash is representation
-escaping consumed by Markdown, not a semantic rewrite of the suffix. Because a
-rewrite either preserves the inline-link structure or leaves the authored
-destination unchanged, resolution changes cannot alter link text or
-heading-derived ids; heading harvest therefore remains keyed by content inputs
-rather than documentation-link resolution state.
+escaping consumed by Markdown, not a semantic rewrite of the suffix.
+
+Recognition follows Oliver's inline-link activation boundary for escaped
+openers and nested inline links. An escaped opening bracket
+(`\[label](target.md)`) is literal text, not a link candidate. When otherwise
+valid links nest, the inner link is the active one and an outer non-image
+opener is inactive, so Boris must not rewrite the outer destination as though
+it were the active link. Rewriting may
+be more conservative than recognition — multiline labels, labels containing
+Boris wiki-link tokens (which become links before Oliver runs), candidates
+whose bytes contain a possible include directive (because expansion can alter
+inline structure), and nested-bracket text that could instead be a reference
+link are left byte-for-byte unchanged — but a conservative nonrewrite must not
+make an inactive outer link look active. Image destinations are never
+rewritten, although image openers still participate in bracket nesting.
+
+For a correctly recognized inline link, destination bytes are not link text;
+for escaped and inactive nested forms, Boris leaves the authored bytes as
+Oliver's literal/non-link structure. Those are the properties that protect
+heading-derived ids. The incremental heading harvest cache nevertheless does
+not use that reasoning as a substitute for input completeness: it caches
+post-rewrite rendered structure, so its key deliberately includes the canonical
+documentation-link resolution material in addition to the shared content
+digest. Resolution-only changes may therefore reharvest unchanged ids. See
+[heading-ids.md](heading-ids.md).
 
 ## Unchanged inputs
 

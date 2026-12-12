@@ -430,8 +430,9 @@ On `--incremental`, a page is **reused** only when all of the following hold:
 1. Prior `dist/.boris-cache/manifest.json` parses and its `format_version`
    equals the fingerprint discriminator (`boris-cache-v7-doclink-resolution`,
    which folds canonical documentation-link resolution state alongside the
-   shared per-page content digest reused by heading harvest and the
-   once-per-build constant layout/theme digests).
+   shared per-page content digest — itself an input to resolution-aware
+   heading-harvest key derivation — and the once-per-build constant
+   layout/theme digests).
 2. A manifest entry matches the page’s `entity_id`, `output_path`, effective
    `selected_layout`, and current **input** fingerprint (source / includes /
    selected layout path + digest / target / nav digest / documentation-link
