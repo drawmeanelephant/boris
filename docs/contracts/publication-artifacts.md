@@ -112,7 +112,12 @@ decision before deleting or moving anything. Scan cleanup treats any committed
 record at the exact scanned path—or a record whose path resolves to the same
 runtime filesystem object—as a protected candidate under the same byte/digest
 and runtime-conflict proof, while truly unrecorded namespace candidates remain
-scan-owned.
+scan-owned. During the v6→v7 cache migration, a valid legacy cache output path
+additionally acts as same-run protection evidence only: it never authorizes
+deletion, but it prevents another cleanup kind or pass from overriding the
+migration proof's fail-closed decision. That transitional protection ends with
+the successful v7 commit; subsequent runs apply the ordinary current-inventory
+scan ownership rules.
 
 ## Authoritative collection
 

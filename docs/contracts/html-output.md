@@ -476,6 +476,23 @@ v7 entries remain governed by the current-format cleanup rules; this narrow
 migration rule only prevents the format transition itself from stranding a
 genuinely retired, still inventory-proven page.
 
+A valid target-relative output path in the legacy manifest is also same-run
+protection evidence for the shared victim-selection boundary. It never
+authorizes deletion by itself: when the html-page proof above does not
+authorize retirement, non-html producer cleanup and scan cleanup must not use
+another pass or another inventory kind to delete that path during the v6→v7
+migration run. This makes the fail-closed migration decision authoritative
+across static, theme, content-local, and scan cleanup in that run.
+
+The protection is transitional, not a tombstone or durable quarantine. A
+successful v7 commit writes a cache and inventory that omit the retired page.
+Later runs therefore evaluate any remaining file under the ordinary
+current-inventory and namespace rules: outside scan-owned namespaces it remains
+in place unless independent ownership is proven; inside a documented
+scan-owned namespace it is an unrecorded namespace candidate and may be removed
+on the next green run even when its bytes were foreign. Boris does not retain a
+permanent ownership marker for bytes it never proved it owned.
+
 Manifest entry shape (deterministic field order; entries follow PageDb order):
 
 ```json

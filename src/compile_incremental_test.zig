@@ -2546,6 +2546,140 @@ test "incremental v6 migration without prior inventory preserves retired page fa
     try std.testing.expectEqualStrings(genuine, after);
 }
 
+test "incremental v6 migration namespace protection is transitional scan ownership" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-namespace-transition", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/victim.md", "---\nid: x.assets/foo\n---\nRetired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const victim_output = try std.fmt.allocPrint(gpa, "{s}/x.assets/foo.html", .{dist});
+    defer gpa.free(victim_output);
+    const victim_source = try std.fmt.allocPrint(gpa, "{s}/victim.md", .{content});
+    defer gpa.free(victim_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const foreign = "foreign namespace replacement\n";
+    try cwd.writeFile(io, .{ .sub_path = victim_output, .data = foreign });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, victim_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    const after_first = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_first);
+    try std.testing.expectEqualStrings(foreign, after_first);
+
+    // The protection is deliberately scoped to the migration run. Once the
+    // successful v7 inventory no longer records the retired page, ordinary
+    // content-local scan ownership applies to the unrecorded namespace file.
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, victim_output, .{ .follow_symlinks = false }));
+}
+
+test "incremental v6 migration wrong-kind inventory cannot delete through static cleanup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-wrong-kind-inventory", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/victim.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const victim_output = try std.fmt.allocPrint(gpa, "{s}/victim.html", .{dist});
+    defer gpa.free(victim_output);
+    const victim_source = try std.fmt.allocPrint(gpa, "{s}/victim.md", .{content});
+    defer gpa.free(victim_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const genuine = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(genuine);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+
+    const inventory_bytes = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(inventory_bytes);
+    var inventory_json = try std.json.parseFromSlice(std.json.Value, gpa, inventory_bytes, .{});
+    defer inventory_json.deinit();
+    const artifacts = inventory_json.value.object.getPtr("artifacts").?;
+    var mutated = false;
+    for (artifacts.array.items) |*record| {
+        const path = record.object.get("path").?.string;
+        if (!std.mem.eql(u8, path, "victim.html")) continue;
+        try record.object.put(inventory_json.arena.allocator(), "kind", .{ .string = "static-file" });
+        try record.object.put(inventory_json.arena.allocator(), "producer", .{ .string = "static-files" });
+        try record.object.put(inventory_json.arena.allocator(), "semantics", .{ .string = "static" });
+        mutated = true;
+    }
+    try std.testing.expect(mutated);
+    const wrong_kind_inventory = try std.json.Stringify.valueAlloc(gpa, inventory_json.value, .{});
+    defer gpa.free(wrong_kind_inventory);
+    try cwd.writeFile(io, .{ .sub_path = artifacts_path, .data = wrong_kind_inventory });
+    try cwd.deleteFile(io, victim_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    const after_first = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_first);
+    try std.testing.expectEqualStrings(genuine, after_first);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const after_second = try readFileAlloc(io, cwd, victim_output, gpa);
+    defer gpa.free(after_second);
+    try std.testing.expectEqualStrings(genuine, after_second);
+}
+
 test "incremental: constant layout and theme digests preserve per-layout invalidation" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

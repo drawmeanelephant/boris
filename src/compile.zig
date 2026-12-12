@@ -5056,6 +5056,17 @@ fn writeInventoryOverlay(
     if (options.timings) |t| t.bump(.stage_renames, 1);
 }
 
+fn protectLegacyV6OutputPaths(
+    gpa: std.mem.Allocator,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
+) !void {
+    const lm = legacy_v6_manifest orelse return;
+    for (lm.value.entries) |entry| {
+        try victim_selection.protectLegacyV6OutputPath(gpa, entry.output_path);
+    }
+}
+
 fn commitStagedTree(
     io: Io,
     gpa: std.mem.Allocator,
@@ -5067,6 +5078,7 @@ fn commitStagedTree(
     dist_dir_rel: []const u8,
     prior_inventory: ?*const artifact_inventory.Inventory,
     current_cleanup_paths: []const []const u8,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
     test_fail_commit_publish_path: ?[]const u8,
     recorder: ?*timings.Recorder,
 ) !void {
@@ -5089,6 +5101,7 @@ fn commitStagedTree(
         defer precommit_outputs.deinit(gpa);
         var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &precommit_outputs);
         defer victim_selection.deinit(gpa);
+        try protectLegacyV6OutputPaths(gpa, &victim_selection, legacy_v6_manifest);
         const ownership_transfer = try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .sitemap, prior_path);
         if (ownership_transfer) {
             cwd.deleteFile(io, sitemap_backup_rel) catch |err| switch (err) {
@@ -5797,6 +5810,7 @@ fn compilePagesInner(
             options.dist_dir,
             prior_inventory,
             current_cleanup_paths.items,
+            cache_state.legacy_v6_manifest,
             options.test_fail_commit_publish_path,
             options.timings,
         );
@@ -5806,6 +5820,7 @@ fn compilePagesInner(
     defer current_outputs.deinit(gpa);
     var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
     defer victim_selection.deinit(gpa);
+    try protectLegacyV6OutputPaths(gpa, &victim_selection, cache_state.legacy_v6_manifest);
 
     for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns or a
