@@ -610,7 +610,15 @@ On the OS/filesystem where `zig build test` runs:
 
 During staged file publication (`publishStageTree`), every destination parent path component relative to the output root is validated with no-follow semantics (`statFile` with `follow_symlinks = false`). If any parent component along the destination path is a symlink or a non-directory file, publication immediately fails with `error.TargetOutputSymlink`. Symlinked parent directories below the output root are rejected and never traversed or followed.
 
-Cleanup of prior page, static passthrough, and RSS outputs uses the same confinement rule: parent components are opened with no-follow semantics and the final unlink is performed through the resulting parent directory handle. Cleanup does not create missing parent directories. A symlinked or non-directory parent fails loudly rather than making the publication evidence silently green; a genuinely retired output inside real parent directories is still removed. As with other local filesystem validation, this does not claim race-freedom against a concurrent writer replacing path components, but these cleanup operations never request symlink traversal.
+Cleanup of prior page, static passthrough, RSS, compiler-owned Standard.site well-known, and orphan theme/content asset outputs uses the same confinement rule: parent components are opened with no-follow semantics and the final unlink is performed through the resulting parent directory handle. The sitemap previous-path backup/restore transaction opens the target-side parent for each leaf rename with the same no-follow confinement; the sibling backup path itself remains compiler-owned staging/recovery state outside the committed target. Cleanup does not create missing parent directories. Orphan-asset walkers never follow symlinked directories, so those directories yield no deletion candidates. A symlinked or non-directory parent on a candidate deletion or rename path fails loudly rather than making the publication evidence silently green; a genuinely retired output inside real parent directories is still removed. As with other local filesystem validation, this does not claim race-freedom against a concurrent writer replacing path components, but these cleanup operations never request symlink traversal.
+
+### Runtime output identity for cleanup
+
+The current-output set is derived from the same target-relative producer inputs used for the transaction inventory, plus the active Standard.site well-known/evidence artifacts and reserved proof paths. It is not a separate hand-maintained producer list.
+
+Prior-output cleanup determines aliasing by resolving the prior and current spellings in the committed target at runtime, not by inferring path identity from the host operating system and not by using Unicode or portable-key overlap as a correctness gate. Byte-exact `/`-bounded file/directory overlaps are structural conflicts. Every other existing deletion candidate is stat'ed through the confined target path. Missing prior output is not a conflict. Outside a structural overlap, a symlinked prior leaf is not a conflict either: unlinking that leaf removes the link itself, never its target. Other non-file prior output suppresses deletion because the post-commit target state is not the state cleanup expects.
+
+A regular-file prior candidate's runtime inode is compared with the runtime identities of current regular-file outputs, which are stat'ed once per cleanup batch. On a case-insensitive, normalizing, or otherwise aliasing target filesystem those spellings resolve to the same filesystem object and the legacy path is left alone rather than deleting live output. This includes filesystem-specific folding rules Boris does not model, such as Linux `nfdicf` removal of Default_Ignorable_Code_Points. On a case-sensitive target filesystem genuinely distinct case-variant outputs are distinct objects, so the retired spelling is removed. If two spellings report the same runtime file identity, cleanup cannot portably prove that they are independent hard links and conservatively preserves the prior spelling. Portable runtime metadata does not expose a device or volume identifier, so an inode-number collision across mounted filesystems below the target can also conservatively suppress deletion. Ordinary retired output on a case-sensitive filesystem is a separate filesystem object with distinct runtime identity, so it is still removed.
 
 ### Zero-page sites
 
@@ -672,21 +680,9 @@ Normative rules:
   its old output; malformed or incompatible inventories still declare no
   static ownership (no scrub; the next successful commit self-heals). This
   compatibility read does not relax validation of newly produced inventories.
-  Cleanup determines aliasing by resolving the prior and current spellings in
-  the committed target at runtime, not by inferring path identity from the
-  host operating system. On a case-insensitive or normalizing target
-  filesystem those spellings resolve to the same filesystem object and the
-  legacy path is left alone rather than deleting live output. On a
-  case-sensitive target filesystem genuinely distinct case-variant outputs
-  are distinct objects, so the retired spelling is removed. If two spellings
-  that could be filesystem aliases report the same runtime file identity,
-  cleanup cannot portably prove that they are independent hard links and
-  conservatively preserves the prior spelling. Portable runtime metadata does
-  not expose a device or volume identifier, so an inode-number collision across
-  mounted filesystems below the target can also conservatively suppress
-  deletion. Ordinary retired output on a case-sensitive filesystem is a
-  separate filesystem object with distinct runtime identity, so it is still
-  removed.
+  Cleanup ownership and aliasing decisions use the runtime output-identity
+  rules above, including filesystem-specific aliasing that Boris does not model
+  and conservative hard-link preservation.
 - **Empty directory.** A declared but empty directory commits no
   `static-file` records and is not an error.
 - **One target.** `--static-dir` is invalid with non-HTML projections and

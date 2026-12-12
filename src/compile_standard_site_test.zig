@@ -64,6 +64,66 @@ const kit = @import("compile_test_kit.zig");
 const readTargetPayload = kit.readTargetPayload;
 const writeTreeFile = kit.writeTreeFile;
 
+fn freeVerificationSurfaces(gpa: std.mem.Allocator, surfaces: standard_site.VerificationSurfaces) void {
+    gpa.free(surfaces.well_known.content);
+    gpa.free(surfaces.well_known.required_public_url);
+    if (surfaces.well_known.project_path) |path| gpa.free(path);
+    for (surfaces.document_links) |link| {
+        gpa.free(link.page);
+        gpa.free(link.href);
+    }
+    gpa.free(surfaces.document_links);
+}
+
+const VerificationFixture = struct {
+    config: standard_site.TargetConfig,
+    projection: standard_site.Projection,
+    surfaces: standard_site.VerificationSurfaces,
+
+    fn init(gpa: std.mem.Allocator, base_path: []const u8, pages: []const standard_site.PageInput) !VerificationFixture {
+        const root_site = base_path.len == 0;
+        const base_url = if (root_site) "https://example.com/" else "https://example.com/docs/";
+        var config: standard_site.TargetConfig = .{
+            .location = try standard_site.parseLocation(gpa, base_url, "https://example.com", base_path),
+            .did = try gpa.dupe(u8, "did:plc:testtesttesttesttest"),
+        };
+        errdefer config.deinit(gpa);
+        var projection = try standard_site.project(gpa, .{
+            .config = &config,
+            .site_title = "Boris",
+            .pages = pages,
+        });
+        errdefer projection.deinit(gpa);
+        const surfaces = try standard_site.verificationSurfaces(gpa, &config, &projection);
+        errdefer freeVerificationSurfaces(gpa, surfaces);
+        return .{ .config = config, .projection = projection, .surfaces = surfaces };
+    }
+
+    fn deinit(self: *VerificationFixture, gpa: std.mem.Allocator) void {
+        freeVerificationSurfaces(gpa, self.surfaces);
+        self.projection.deinit(gpa);
+        self.config.deinit(gpa);
+    }
+};
+
+fn appendVerificationPageInputs(gpa: std.mem.Allocator, db: *const PageDb, page_inputs: *std.ArrayList(standard_site.PageInput)) !void {
+    for (db.items()) |p| {
+        try page_inputs.append(gpa, .{
+            .entity_id = p.entity_id,
+            .output_path = p.output_path,
+            .title = p.title,
+            .status = if (p.status) |s| switch (s) {
+                .published => .published,
+                .archived => .archived,
+                .draft => .draft,
+            } else .none,
+            .published_at = p.published_at,
+            .summary = p.summary,
+            .tags = p.tags,
+        });
+    }
+}
+
 test "standard-site verification emits head links, well-known file, and report" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -350,4 +410,391 @@ test "standard-site base-path build records limited and reports missing head slo
         if (d.code == .EVERIFICATIONHEAD and d.severity == .warning) saw_head_warning = true;
     }
     try std.testing.expect(saw_head_warning);
+}
+
+test "standard-site limited transition rejects a symlinked well-known parent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standard-site-limited-symlink", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\published_at: 2026-08-15T00:00:00Z
+        \\summary: The front page.
+        \\---
+        \\# Home
+        \\
+    );
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work});
+
+    var layout_arena = std.heap.ArenaAllocator.init(gpa);
+    defer layout_arena.deinit();
+    const layout = try loadLayoutOnce(io, cwd, layout_path, layout_arena.allocator());
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    var db = PageDb.init(gpa, retain_arena.allocator());
+    defer db.deinit();
+    try loadAndPromote(io, gpa, &db, content);
+    var page_inputs: std.ArrayList(standard_site.PageInput) = .empty;
+    defer page_inputs.deinit(gpa);
+    try appendVerificationPageInputs(gpa, &db, &page_inputs);
+
+    var root_fixture = try VerificationFixture.init(gpa, "", page_inputs.items);
+    defer root_fixture.deinit(gpa);
+    const root_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &root_fixture.surfaces,
+        .projection = &root_fixture.projection,
+    };
+    _ = try compilePages(io, gpa, &db, layout, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &root_ctx,
+    });
+    const emitted = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(emitted);
+    try std.testing.expectEqualStrings(root_fixture.projection.publication.at_uri, emitted);
+
+    const well_known_parent = try std.fmt.allocPrint(a, "{s}/.well-known", .{dist});
+    try cwd.deleteTree(io, well_known_parent);
+    const victim_bytes = "Victim\n";
+    try writeTreeFile(io, work, "victim-dir/site.standard.publication", victim_bytes);
+    cwd.symLink(io, "../victim-dir", well_known_parent, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    var limited_fixture = try VerificationFixture.init(gpa, "/docs", page_inputs.items);
+    defer limited_fixture.deinit(gpa);
+    const limited_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &limited_fixture.surfaces,
+        .projection = &limited_fixture.projection,
+    };
+    try std.testing.expectError(error.TargetOutputSymlink, compilePages(io, gpa, &db, layout, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &limited_ctx,
+    }));
+
+    const victim_path = try std.fmt.allocPrint(a, "{s}/victim-dir/site.standard.publication", .{work});
+    const victim_after = try kit.readAllFile(io, cwd, victim_path, gpa);
+    defer gpa.free(victim_after);
+    try std.testing.expectEqualStrings(victim_bytes, victim_after);
+}
+
+test "standard-site emitted well-known is current output during static cleanup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standard-site-static-transition", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layouts/main.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\published_at: 2026-08-15T00:00:00Z
+        \\summary: The front page.
+        \\---
+        \\# Home
+        \\
+    );
+    const static_bytes = "Static\n";
+    try writeTreeFile(io, work, "static/.well-known/site.standard.publication", static_bytes);
+    try writeTreeFile(io, work, "static/retired.txt", "Retired\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work});
+    const static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work});
+
+    var layout_arena = std.heap.ArenaAllocator.init(gpa);
+    defer layout_arena.deinit();
+    const layout = try loadLayoutOnce(io, cwd, layout_path, layout_arena.allocator());
+    var retain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer retain_arena.deinit();
+    var db = PageDb.init(gpa, retain_arena.allocator());
+    defer db.deinit();
+    try loadAndPromote(io, gpa, &db, content);
+    var page_inputs: std.ArrayList(standard_site.PageInput) = .empty;
+    defer page_inputs.deinit(gpa);
+    try appendVerificationPageInputs(gpa, &db, &page_inputs);
+
+    var limited_fixture = try VerificationFixture.init(gpa, "/docs", page_inputs.items);
+    defer limited_fixture.deinit(gpa);
+    const limited_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &limited_fixture.surfaces,
+        .projection = &limited_fixture.projection,
+    };
+    _ = try compilePages(io, gpa, &db, layout, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .static_dir = static_dir,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &limited_ctx,
+    });
+    const static_committed = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(static_committed);
+    try std.testing.expectEqualStrings(static_bytes, static_committed);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/.well-known/site.standard.publication", .{static_dir}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/retired.txt", .{static_dir}));
+
+    var root_fixture = try VerificationFixture.init(gpa, "", page_inputs.items);
+    defer root_fixture.deinit(gpa);
+    const root_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &root_fixture.surfaces,
+        .projection = &root_fixture.projection,
+    };
+    _ = try compilePages(io, gpa, &db, layout, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .static_dir = static_dir,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &root_ctx,
+    });
+
+    const emitted = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(emitted);
+    try std.testing.expectEqualStrings(root_fixture.projection.publication.at_uri, emitted);
+    try std.testing.expectError(error.FileNotFound, readTargetPayload(io, gpa, dist, "retired.txt"));
+
+    const owner = try readTargetPayload(io, gpa, dist, standard_site_emit.ownership_path);
+    defer gpa.free(owner);
+    try std.testing.expectEqualStrings("emitted\n", owner);
+    const report_json = try readTargetPayload(io, gpa, dist, standard_site_emit.report_output_path);
+    defer gpa.free(report_json);
+    try std.testing.expect(std.mem.indexOf(u8, report_json, "\"status\": \"emitted\"") != null);
+}
+
+test "standard-site evidence artifacts are current outputs during stale static cleanup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standard-site-evidence-cleanup", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layout.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\published_at: 2026-08-15T00:00:00Z
+        \\summary: The front page.
+        \\---
+        \\# Home
+        \\
+    );
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const layout_path = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const page_inputs = [_]standard_site.PageInput{.{
+        .entity_id = "index",
+        .output_path = "index.html",
+        .title = "Home",
+        .status = .published,
+        .published_at = "2026-08-15T00:00:00Z",
+        .summary = "The front page.",
+    }};
+
+    var fixture = try VerificationFixture.init(gpa, "/docs", &page_inputs);
+    defer fixture.deinit(gpa);
+    const ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &fixture.surfaces,
+        .projection = &fixture.projection,
+    };
+    const options: compile.CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &ctx,
+    };
+    _ = try compile.compileHtmlSite(io, gpa, options);
+
+    const owner_before = try readTargetPayload(io, gpa, dist, standard_site_emit.ownership_path);
+    defer gpa.free(owner_before);
+    const report_before = try readTargetPayload(io, gpa, dist, standard_site_emit.report_output_path);
+    defer gpa.free(report_before);
+    const sideband_before = try readTargetPayload(io, gpa, dist, standard_site_emit.sideband_output_path);
+    defer gpa.free(sideband_before);
+
+    // A forged-but-schema-valid prior inventory must not make static cleanup
+    // delete evidence artifacts committed by the current Standard.site producer.
+    const inventory_path = try std.fmt.allocPrint(a, "{s}/_boris/proof/artifacts.json", .{dist});
+    const inventory = try cwd.readFileAlloc(io, inventory_path, gpa, .unlimited);
+    defer gpa.free(inventory);
+    const array_open = "  \"artifacts\": [\n";
+    const array_pos = std.mem.indexOf(u8, inventory, array_open) orelse return error.TestUnexpectedResult;
+    const insert_at = array_pos + array_open.len;
+
+    const forged = [_]struct { path: []const u8, bytes: []const u8 }{
+        .{ .path = standard_site_emit.sideband_output_path, .bytes = sideband_before },
+        .{ .path = standard_site_emit.report_output_path, .bytes = report_before },
+        .{ .path = standard_site_emit.ownership_path, .bytes = owner_before },
+    };
+    var tampered: std.ArrayList(u8) = .empty;
+    defer tampered.deinit(gpa);
+    try tampered.appendSlice(gpa, inventory[0..insert_at]);
+    for (forged) |record| {
+        const digest = cache.hexDigest(cache.hashBytes(record.bytes));
+        const record_json = try std.fmt.allocPrint(gpa,
+            \\    {{
+            \\      "path": "{s}",
+            \\      "kind": "static-file",
+            \\      "producer": "static-files",
+            \\      "required": true,
+            \\      "status": "committed",
+            \\      "bytes": {d},
+            \\      "sha256": "{s}",
+            \\      "format_version": null,
+            \\      "dimensions": null,
+            \\      "semantics": "static",
+            \\      "advertised": null
+            \\    }},
+            \\
+        , .{ record.path, record.bytes.len, &digest });
+        defer gpa.free(record_json);
+        try tampered.appendSlice(gpa, record_json);
+    }
+    try tampered.appendSlice(gpa, inventory[insert_at..]);
+    try cwd.writeFile(io, .{ .sub_path = inventory_path, .data = tampered.items });
+
+    _ = try compile.compileHtmlSite(io, gpa, options);
+
+    const owner_after = try readTargetPayload(io, gpa, dist, standard_site_emit.ownership_path);
+    defer gpa.free(owner_after);
+    try std.testing.expectEqualStrings(owner_before, owner_after);
+    const report_after = try readTargetPayload(io, gpa, dist, standard_site_emit.report_output_path);
+    defer gpa.free(report_after);
+    try std.testing.expectEqualStrings(report_before, report_after);
+    const sideband_after = try readTargetPayload(io, gpa, dist, standard_site_emit.sideband_output_path);
+    defer gpa.free(sideband_after);
+    try std.testing.expectEqualStrings(sideband_before, sideband_after);
+}
+
+test "standard-site limited cleanup preserves a static handoff" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standard-site-static-handoff", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layout.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\published_at: 2026-08-15T00:00:00Z
+        \\summary: The front page.
+        \\---
+        \\# Home
+        \\
+    );
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const layout_path = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work});
+    const page_inputs = [_]standard_site.PageInput{.{
+        .entity_id = "index",
+        .output_path = "index.html",
+        .title = "Home",
+        .status = .published,
+        .published_at = "2026-08-15T00:00:00Z",
+        .summary = "The front page.",
+    }};
+
+    var root_fixture = try VerificationFixture.init(gpa, "", &page_inputs);
+    defer root_fixture.deinit(gpa);
+    const root_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &root_fixture.surfaces,
+        .projection = &root_fixture.projection,
+    };
+    var limited_fixture = try VerificationFixture.init(gpa, "/docs", &page_inputs);
+    defer limited_fixture.deinit(gpa);
+    const limited_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &limited_fixture.surfaces,
+        .projection = &limited_fixture.projection,
+    };
+
+    _ = try compile.compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &root_ctx,
+    });
+    const emitted = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(emitted);
+    try std.testing.expectEqualStrings(root_fixture.projection.publication.at_uri, emitted);
+
+    _ = try compile.compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &limited_ctx,
+    });
+    try std.testing.expectError(error.FileNotFound, readTargetPayload(io, gpa, dist, standard_site.well_known_path));
+
+    _ = try compile.compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &root_ctx,
+    });
+    const static_bytes = "Static\n";
+    try writeTreeFile(io, work, "static/.well-known/site.standard.publication", static_bytes);
+    _ = try compile.compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .static_dir = static_dir,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &limited_ctx,
+    });
+
+    const handed_off = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(handed_off);
+    try std.testing.expectEqualStrings(static_bytes, handed_off);
+    const owner = try readTargetPayload(io, gpa, dist, standard_site_emit.ownership_path);
+    defer gpa.free(owner);
+    try std.testing.expectEqualStrings("limited\n", owner);
 }

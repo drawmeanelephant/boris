@@ -140,8 +140,11 @@ reports the limitation.
 The build also stages a compiler-owned ownership marker
 (`_boris/proof/standard-site.owner`, bytes `emitted\n` or `limited\n`) so a
 later limited build removes only the decoy well-known file it emitted itself;
-a corrupt marker fails closed. The marker carries no identity, timestamp, or
-host data.
+a current static/passthrough producer at that path is preserved instead. A
+corrupt marker fails closed. The marker carries no identity, timestamp, or
+host data. The marker, sideband, verification report, and emitted well-known
+file are current evidence/output artifacts for stale-cleanup ownership while
+verification is active.
 
 ### Verification report
 

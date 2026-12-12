@@ -133,9 +133,13 @@ Boris records the current sitemap path under the target-owned
 `.boris-cache/sitemap-output-path` ownership marker. When the configured path
 changes or sitemap publication is disabled, the previous compiler-owned
 sitemap is moved aside immediately before commit, restored if commit fails,
-and removed with checked I/O after successful commit. Repeated, incremental,
-parallel, watch, and failed builds therefore cannot retain an obsolete Boris
-sitemap at a previously configured path.
+and removed with checked I/O after successful commit. The target-side parent
+of the previous path is opened component-by-component with no-follow
+semantics for both moves; a symlinked or non-directory parent fails the build
+with `TargetOutputSymlink` rather than moving bytes outside the target. The
+sibling backup path is compiler-owned recovery state outside the committed
+target. Repeated, incremental, parallel, watch, and failed builds therefore
+cannot retain an obsolete Boris sitemap at a previously configured path.
 
 Ownership-marker reads are migration compatibility reads: a marker written
 before portable-key hardening remains readable under the prior byte-exact

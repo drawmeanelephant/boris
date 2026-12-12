@@ -361,23 +361,11 @@ pub fn freePriorStaticPaths(gpa: std.mem.Allocator, paths: [][]const u8) void {
 /// are already gone; ordinary deletion errors are swallowed so a successful
 /// commit is not rolled back by a cleanup hiccup, while an unsafe parent chain
 /// fails loudly instead of making publication evidence silently green.
-pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_paths: []const []const u8) !void {
+pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_outputs: *output_cleanup.CurrentOutputs) !void {
     if (prior_paths.len == 0) return;
-    const current_keys = try unicode_caseless.allocPortablePathKeys(gpa, current_paths);
-    defer unicode_caseless.freePortablePathKeys(gpa, current_keys);
 
     for (prior_paths) |path| {
-        const prior_key = try unicode_caseless.allocPortablePathKey(gpa, path);
-        defer gpa.free(prior_key);
-
-        var live = false;
-        for (current_paths, current_keys) |current, current_key| {
-            if (try output_cleanup.cleanupPathsConflictKeyed(io, dist_dir, path, prior_key, current, current_key)) {
-                live = true;
-                break;
-            }
-        }
-        if (live) continue;
+        if (try current_outputs.conflicts(io, gpa, dist_dir, path)) continue;
         output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
             error.FileNotFound => {},
             error.TargetOutputSymlink => return err,
@@ -638,7 +626,9 @@ test "scrub preserves live aliases while cleaning distinct legacy files" {
     }
     var prior = [_][]const u8{ "A.txt", "a.txt" };
     const current = [_][]const u8{"a.txt"};
-    try scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current);
+    var current_outputs = output_cleanup.CurrentOutputs.init(&current);
+    defer current_outputs.deinit(gpa);
+    try scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current_outputs);
 
     const live = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .unlimited);
     defer gpa.free(live);
@@ -663,9 +653,11 @@ test "scrub rejects a symlinked parent and preserves the outside victim" {
     };
 
     var prior = [_][]const u8{"dir/legacy.txt"};
+    var current_outputs = output_cleanup.CurrentOutputs.init(&.{});
+    defer current_outputs.deinit(gpa);
     try testing.expectError(
         error.TargetOutputSymlink,
-        scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &.{}),
+        scrubStaleStaticFiles(io, gpa, tmp.dir, &prior, &current_outputs),
     );
     const victim_after = try tmp.dir.readFileAlloc(io, "outside/legacy.txt", gpa, .unlimited);
     defer gpa.free(victim_after);

@@ -2,8 +2,8 @@
 //! cleanup.
 //!
 //! Parent components are opened one at a time with no-follow semantics and the
-//! final unlink/stat uses the resulting parent directory handle. This keeps the
-//! operations beneath the cleanup root and prevents a symlinked parent from
+//! final unlink/stat/rename uses the resulting parent directory handle. This
+//! keeps the operations beneath the cleanup root and prevents a symlinked parent from
 //! being followed. Like other filesystem validation, this is not a claim of
 //! race-freedom against a concurrent writer that replaces components after
 //! they have been opened; it does ensure that the operations themselves never
@@ -12,7 +12,6 @@
 const std = @import("std");
 const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
-const unicode_caseless = @import("unicode_caseless.zig");
 
 fn validateCleanupPath(path: []const u8) !void {
     if (!artifact_inventory.validateRelativePath(path)) return error.InvalidArtifactPath;
@@ -75,6 +74,46 @@ pub fn deleteFileConfined(io: Io, root: Io.Dir, path: []const u8) !void {
     try parent.dir.deleteFile(io, std.fs.path.basenamePosix(path));
 }
 
+/// Delete the empty directory at `path` beneath `root` through a parent
+/// directory handle opened with no-follow semantics.
+pub fn deleteDirConfined(io: Io, root: Io.Dir, path: []const u8) !void {
+    var parent = try openParentNoFollow(io, root, path);
+    defer parent.close(io);
+    try parent.dir.deleteDir(io, std.fs.path.basenamePosix(path));
+}
+
+/// Rename the leaf at `source_path` after opening its existing parent beneath
+/// `source_root` with no-follow semantics. The destination is intentionally
+/// not confined by this helper; callers use it for the compiler-owned sibling
+/// backup path outside the committed target.
+pub fn renameFileFromConfinedSource(
+    io: Io,
+    source_root: Io.Dir,
+    source_path: []const u8,
+    dest_root: Io.Dir,
+    dest_path: []const u8,
+) !void {
+    var parent = try openParentNoFollow(io, source_root, source_path);
+    defer parent.close(io);
+    try parent.dir.rename(std.fs.path.basenamePosix(source_path), dest_root, dest_path, io);
+}
+
+/// Rename into the leaf at `dest_path` after opening its existing parent
+/// beneath `dest_root` with no-follow semantics. The source is intentionally
+/// not confined by this helper; callers use it for the compiler-owned sibling
+/// backup path outside the committed target.
+pub fn renameFileToConfinedDestination(
+    io: Io,
+    source_root: Io.Dir,
+    source_path: []const u8,
+    dest_root: Io.Dir,
+    dest_path: []const u8,
+) !void {
+    var parent = try openParentNoFollow(io, dest_root, dest_path);
+    defer parent.close(io);
+    try source_root.rename(source_path, parent.dir, std.fs.path.basenamePosix(dest_path), io);
+}
+
 fn cleanupPathHasPrefix(path: []const u8, prefix: []const u8) bool {
     return std.mem.eql(u8, path, prefix) or
         (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/');
@@ -84,65 +123,91 @@ fn cleanupPathsOverlap(left: []const u8, right: []const u8) bool {
     return cleanupPathHasPrefix(left, right) or cleanupPathHasPrefix(right, left);
 }
 
-/// Decide whether deleting `prior` could affect the current producer at
-/// `current` on the filesystem that actually contains the committed target.
-/// `prior_key` and `current_key` must be the portable filesystem path keys for
-/// their respective paths; batch callers precompute those keys once instead of
-/// paying for filesystem probes or Unicode folding on every pair.
+/// Runtime ownership facts for the current committed output set.
 ///
-/// Exact `/`-bounded overlaps are structural conflicts on every filesystem.
-/// Otherwise the portable key overlap is a conservative necessary condition
-/// for filesystem spelling aliasing. If it is absent, the two names cannot be
-/// case/normalization spellings of one another, so no filesystem probe is
-/// needed. When they might alias, both spellings are resolved beneath the
-/// target root with no-follow semantics. Distinct on-disk files are distinct
-/// even when their byte spellings collide under the portable cross-filesystem
-/// key; this is what lets a genuinely retired `a.html` be removed beside
-/// `A.html` on a case-sensitive volume. If both spellings resolve to the same
-/// inode, they are treated as aliases. That is necessarily true on a
-/// case-insensitive or normalizing filesystem; it is also conservative for
-/// manually created hard links whose names look like spelling aliases, because
-/// portable metadata cannot distinguish those directory entries from
-/// filesystem aliases. Hard links with names that cannot be spelling aliases
-/// are independent directory entries, so unlinking the retired one does not
-/// affect the current one.
+/// The inode set is loaded lazily, once per cleanup batch, so callers do not
+/// pay one target stat per current output when every candidate is already an
+/// exact current-path overlap (or when there are no candidates). Correctness
+/// does not depend on Unicode, case, normalization, or host operating-system
+/// rules: every non-structural candidate is resolved on the target filesystem
+/// and compared with the actual runtime identities of current outputs.
 ///
 /// The portable stat interface does not expose a device or volume identifier.
 /// A target tree that spans filesystems can therefore theoretically collide on
 /// inode number alone. That collision only suppresses deletion of the prior
-/// spelling; it cannot make deletion remove the current spelling.
-///
-/// Missing prior or current output is not a conflict: there is no shared
-/// filesystem object for the delete to affect. A non-file current output
-/// suppresses deletion because the post-commit producer state is not the
-/// state cleanup expects.
-pub fn cleanupPathsConflictKeyed(io: Io, root: Io.Dir, prior: []const u8, prior_key: []const u8, current: []const u8, current_key: []const u8) !bool {
-    if (cleanupPathsOverlap(prior, current)) return true;
-    if (!unicode_caseless.pathKeysOverlap(prior_key, current_key)) return false;
+/// spelling; it cannot make deletion remove the current spelling. Manually
+/// created hard links are indistinguishable from filesystem aliases under this
+/// portable metadata, so they also conservatively suppress deletion.
+pub const CurrentOutputs = struct {
+    paths: []const []const u8,
+    inodes: std.AutoHashMapUnmanaged(Io.File.INode, void) = .empty,
+    loaded: bool = false,
 
-    const prior_stat = statFileConfined(io, root, prior) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    if (prior_stat.kind != .file) return true;
+    pub fn init(paths: []const []const u8) CurrentOutputs {
+        return .{ .paths = paths };
+    }
 
-    const current_stat = statFileConfined(io, root, current) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    if (current_stat.kind != .file) return true;
+    pub fn deinit(self: *CurrentOutputs, gpa: std.mem.Allocator) void {
+        self.inodes.deinit(gpa);
+    }
 
-    return prior_stat.inode == current_stat.inode;
-}
+    fn load(self: *CurrentOutputs, io: Io, gpa: std.mem.Allocator, root: Io.Dir) !void {
+        if (self.loaded) return;
+        try self.inodes.ensureTotalCapacity(gpa, @intCast(self.paths.len));
+        for (self.paths) |path| {
+            const current_stat = statFileConfined(io, root, path) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (current_stat.kind != .file) continue;
+            _ = self.inodes.getOrPutAssumeCapacity(current_stat.inode);
+        }
+        self.loaded = true;
+    }
 
-/// Convenience wrapper for focused callers. Batch cleanup callers should
-/// precompute keys and use `cleanupPathsConflictKeyed`.
+    /// Decide whether deleting `prior` could affect any current producer on
+    /// the filesystem that actually contains the committed target.
+    ///
+    /// Exact `/`-bounded overlaps are structural conflicts on every filesystem.
+    /// Otherwise the prior spelling is stat'ed beneath the target root with
+    /// no-follow semantics and its inode is compared with the current-output
+    /// inode set. This deliberately has no portable-key or Unicode prefilter:
+    /// filesystems whose runtime aliasing rules differ from Boris's portable
+    /// collision key (for example Linux `nfdicf` casefolding, which strips
+    /// Default_Ignorable_Code_Points) still receive the decisive runtime probe.
+    /// Distinct on-disk files are distinct even when their byte spellings
+    /// collide under filesystem folding; this is what lets a genuinely retired
+    /// `a.html` be removed beside `A.html` on a case-sensitive volume.
+    ///
+    /// Missing prior output is not a conflict: there is no filesystem object
+    /// for the delete to affect. Outside a structural overlap, a symlinked
+    /// prior leaf is not a conflict either: unlinking that leaf removes the
+    /// link itself, never its target. Other
+    /// non-file prior output suppresses deletion because the post-commit
+    /// producer state is not the state cleanup expects.
+    pub fn conflicts(self: *CurrentOutputs, io: Io, gpa: std.mem.Allocator, root: Io.Dir, prior: []const u8) !bool {
+        for (self.paths) |current| {
+            if (cleanupPathsOverlap(prior, current)) return true;
+        }
+
+        const prior_stat = statFileConfined(io, root, prior) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        if (prior_stat.kind == .sym_link) return false;
+        if (prior_stat.kind != .file) return true;
+
+        try self.load(io, gpa, root);
+        return self.inodes.contains(prior_stat.inode);
+    }
+};
+
+/// Convenience wrapper for focused callers. Batch cleanup callers should use
+/// one `CurrentOutputs` value so current files are stat'ed once per build.
 pub fn cleanupPathsConflict(gpa: std.mem.Allocator, io: Io, root: Io.Dir, prior: []const u8, current: []const u8) !bool {
-    const prior_key = try unicode_caseless.allocPortablePathKey(gpa, prior);
-    defer gpa.free(prior_key);
-    const current_key = try unicode_caseless.allocPortablePathKey(gpa, current);
-    defer gpa.free(current_key);
-    return cleanupPathsConflictKeyed(io, root, prior, prior_key, current, current_key);
+    var current_outputs = CurrentOutputs.init(&.{current});
+    defer current_outputs.deinit(gpa);
+    return current_outputs.conflicts(io, gpa, root, prior);
 }
 
 const testing = std.testing;
@@ -175,6 +240,44 @@ test "confined delete rejects a symlinked parent and preserves the outside victi
 
     try testing.expectError(error.TargetOutputSymlink, deleteFileConfined(io, tmp.dir, "dir/page.html"));
     const victim_after = try tmp.dir.readFileAlloc(io, "outside/page.html", testing.allocator, .unlimited);
+    defer testing.allocator.free(victim_after);
+    try testing.expectEqualStrings(victim_bytes, victim_after);
+}
+
+test "confined directory delete rejects a symlinked parent and preserves the outside directory" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "outside/empty");
+    tmp.dir.symLink(io, "outside", "dir", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try testing.expectError(error.TargetOutputSymlink, deleteDirConfined(io, tmp.dir, "dir/empty"));
+    const st = try tmp.dir.statFile(io, "outside/empty", .{ .follow_symlinks = false });
+    try testing.expect(st.kind == .directory);
+}
+
+test "confined rename rejects a symlinked source parent and preserves the outside victim" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const victim_bytes = "Victim\n";
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/sitemap.xml", .data = victim_bytes });
+    tmp.dir.symLink(io, "outside", "sub", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try testing.expectError(
+        error.TargetOutputSymlink,
+        renameFileFromConfinedSource(io, tmp.dir, "sub/sitemap.xml", tmp.dir, "backup.xml"),
+    );
+    const victim_after = try tmp.dir.readFileAlloc(io, "outside/sitemap.xml", testing.allocator, .unlimited);
     defer testing.allocator.free(victim_after);
     try testing.expectEqualStrings(victim_bytes, victim_after);
 }
@@ -240,14 +343,51 @@ test "runtime cleanup conflict follows target Unicode normalization behavior" {
     try testing.expectEqualStrings("current", current);
 }
 
-test "runtime cleanup conflict handles hard links by spelling-alias shape" {
+test "runtime cleanup conflict unlinks a symlink leaf without following it" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const victim_bytes = "Victim\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.txt", .data = victim_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "current.txt", .data = "current" });
+    tmp.dir.symLink(io, "victim.txt", "stale.txt", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try testing.expect(!try cleanupPathsConflict(gpa, io, tmp.dir, "stale.txt", "current.txt"));
+    try deleteFileConfined(io, tmp.dir, "stale.txt");
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "stale.txt", .{ .follow_symlinks = false }));
+    const victim_after = try tmp.dir.readFileAlloc(io, "victim.txt", gpa, .unlimited);
+    defer gpa.free(victim_after);
+    try testing.expectEqualStrings(victim_bytes, victim_after);
+}
+
+test "runtime cleanup conflict has no portable-key correctness gate" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "page.txt", .data = "current" });
+    const invisible_alias = "page\u{200b}.txt";
+    tmp.dir.hardLink("page.txt", tmp.dir, invisible_alias, io, .{}) catch return;
+
+    const unicode_caseless = @import("unicode_caseless.zig");
+    try testing.expect(!try unicode_caseless.portablePathsOverlap(gpa, invisible_alias, "page.txt"));
+    try testing.expect(try cleanupPathsConflict(gpa, io, tmp.dir, invisible_alias, "page.txt"));
+}
+
+test "runtime cleanup conflict conservatively preserves hard-linked identity" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "current" });
     tmp.dir.hardLink("a.txt", tmp.dir, "unrelated.txt", io, .{}) catch return;
-    try testing.expect(!try cleanupPathsConflict(testing.allocator, io, tmp.dir, "unrelated.txt", "a.txt"));
+    try testing.expect(try cleanupPathsConflict(testing.allocator, io, tmp.dir, "unrelated.txt", "a.txt"));
 
     const case_variants_alias = blk: {
         tmp.dir.access(io, "A.txt", .{}) catch break :blk false;

@@ -970,3 +970,56 @@ test "HTML sitemap rejects output ownership collisions and ambiguous multi-targe
         .site_url = "https://example.test",
     }));
 }
+
+test "sitemap ownership backup rejects a symlinked parent and preserves the outside victim" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sitemap-backup-symlink-parent", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layout.html", "<html><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md", "# Home\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const layout = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "sub/sitemap.xml",
+        .site_url = "https://example.test",
+    });
+    try cwd.access(io, try std.fmt.allocPrint(a, "{s}/sub/sitemap.xml", .{dist}), .{});
+
+    const nested_parent = try std.fmt.allocPrint(a, "{s}/sub", .{dist});
+    try cwd.deleteTree(io, nested_parent);
+    const victim_bytes = "Victim\n";
+    try writeTreeFile(io, work, "victim-dir/sitemap.xml", victim_bytes);
+    cwd.symLink(io, "../victim-dir", nested_parent, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+
+    try std.testing.expectError(error.TargetOutputSymlink, compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "sitemap.xml",
+        .site_url = "https://example.test",
+    }));
+
+    const victim_path = try std.fmt.allocPrint(a, "{s}/victim-dir/sitemap.xml", .{work});
+    const victim_after = try readFileAlloc(io, cwd, victim_path, gpa);
+    defer gpa.free(victim_after);
+    try std.testing.expectEqualStrings(victim_bytes, victim_after);
+}
