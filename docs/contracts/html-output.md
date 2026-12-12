@@ -642,9 +642,25 @@ means **no destructive ownership transfer**: the candidate is left in place as
 deployment-owned rather than guessed at. This is deliberately conservative for
 damaged-cache cases; genuine unchanged retired pages, static files, RSS output,
 and obsolete sitemaps still satisfy the chain and are removed. Scan-derived
-full-rebuild and orphan-asset cleanup does not use prior cache metadata as its
-ownership source, but it still uses the same confinement and runtime-conflict
-boundary.
+full-rebuild and orphan-asset cleanup still uses namespace membership rather
+than prior cache metadata to select candidates, but scan victim selection is
+not independent deletion authority. Before deleting a scan candidate, cleanup
+consults the same parsed prior committed artifact inventory. If the exact
+target-relative path has a `committed` artifact record whose kind/producer pair
+is canonical, or if a scanned regular file resolves at runtime to the same
+filesystem object as such a record's path, the candidate is a protected
+prior-inventory candidate: it may be deleted only when its exact byte count and
+SHA-256 still match that record and the runtime current-output conflict
+decision permits deletion. As with current-output aliasing, runtime file
+identity is the probe; Unicode, portable-key, or host-case inference is not a
+correctness gate, and genuinely distinct variants on a case-sensitive
+filesystem remain distinct. A byte-replaced, unreadable, non-regular, or
+otherwise unproven candidate is preserved as deployment-owned. A scan candidate
+with no committed prior record remains
+subject to the documented namespace cleanup; if no valid prior inventory is
+available, it supplies no protected-candidate records. Empty directories are
+pruned only when actually empty after those per-file decisions, so preserving a
+foreign file also preserves its non-empty ancestors.
 
 The compiler-owned Standard.site well-known file is a fixed special case
 because verification evidence is reserved rather than inventoried as a payload:
@@ -716,8 +732,9 @@ Normative rules:
   `static-file` records that are no longer in the current set are deleted
   from the live target only when the exact size and SHA-256 recorded in that
   inventory still match the live candidate and the runtime current-output
-  conflict decision permits deletion. Unrecorded deployment-owned files, and
-  recorded paths whose bytes have since been replaced, are never touched.
+  conflict decision permits deletion. The static-file scrub never selects
+  unrecorded deployment-owned files as static candidates, and recorded paths
+  whose bytes have since been replaced are never touched.
   Prior cleanup ownership is read with a migration parser that also accepts
   inventories valid under the byte-exact path rules in effect before
   portable-key hardening, so renaming a legacy colliding file does not strand

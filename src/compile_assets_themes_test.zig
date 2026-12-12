@@ -1340,3 +1340,163 @@ test "empty theme asset prune preserves aliased page output" {
     defer dist_dir.close(io);
     try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "assets/css/a.css", .{}));
 }
+
+test "managed theme scan preserves foreign prior static and page artifacts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    for (0..2) |scenario_index| {
+        const is_static = scenario_index == 0;
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/theme-scan-prior-artifact-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "theme/layouts/main.html", "{{content}}");
+        try writeTreeFile(io, work, "theme/assets/css/style.css", "body{}\n");
+        try writeTreeFile(io, work, "content/index.md", "Home\n");
+        try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/static", .{work}));
+        if (is_static) {
+            try writeTreeFile(io, work, "static/assets/nested/victim.txt", "Original victim static\n");
+            try writeTreeFile(io, work, "static/assets/genuine.txt", "Original genuine static\n");
+        } else {
+            try writeTreeFile(io, work, "content/assets/victim.md", "Victim page\n");
+            try writeTreeFile(io, work, "content/assets/genuine.md", "Genuine page\n");
+        }
+
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+        const options: compile.CompileOptions = .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = try std.fmt.allocPrint(a, "{s}/theme/layouts/main.html", .{work}),
+            .static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work}),
+            .incremental = true,
+            .quiet = true,
+        };
+        _ = try compileHtmlSite(io, gpa, options);
+
+        const victim_source = if (is_static) "static/assets/nested/victim.txt" else "content/assets/victim.md";
+        const genuine_source = if (is_static) "static/assets/genuine.txt" else "content/assets/genuine.md";
+        const victim_rel = if (is_static) "assets/nested/victim.txt" else "assets/victim.html";
+        const genuine_rel = if (is_static) "assets/genuine.txt" else "assets/genuine.html";
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ dist, victim_rel }), .{});
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ dist, genuine_rel }), .{});
+
+        try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ work, victim_source }));
+        try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ work, genuine_source }));
+        const foreign_bytes = if (is_static) "Foreign static scan replacement\n" else "Foreign page scan replacement\n";
+        try writeTreeFile(io, work, try std.fmt.allocPrint(a, "dist/{s}", .{victim_rel}), foreign_bytes);
+        _ = try compileHtmlSite(io, gpa, options);
+
+        const victim_after = try kit.readTargetPayload(io, gpa, dist, victim_rel);
+        defer gpa.free(victim_after);
+        try std.testing.expectEqualStrings(foreign_bytes, victim_after);
+        if (is_static) {
+            const nested_stat = try cwd.statFile(io, try std.fmt.allocPrint(a, "{s}/assets/nested", .{dist}), .{ .follow_symlinks = false });
+            try std.testing.expectEqual(std.Io.File.Kind.directory, nested_stat.kind);
+        }
+        try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ dist, genuine_rel }), .{}));
+    }
+}
+
+test "content-local scan preserves foreign prior static artifact" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/content-scan-prior-static", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "static/index.assets/victim.txt", "Original victim static\n");
+    try writeTreeFile(io, work, "static/index.assets/genuine.txt", "Original genuine static\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: compile.CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work}),
+        .incremental = true,
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/index.assets/victim.txt", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/index.assets/genuine.txt", .{work}));
+    const foreign_bytes = "Foreign content-local static replacement\n";
+    try writeTreeFile(io, work, "dist/index.assets/victim.txt", foreign_bytes);
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const victim_after = try kit.readTargetPayload(io, gpa, dist, "index.assets/victim.txt");
+    defer gpa.free(victim_after);
+    try std.testing.expectEqualStrings(foreign_bytes, victim_after);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/index.assets/genuine.txt", .{dist}), .{}));
+}
+
+test "orphan asset scans preserve foreign prior asset bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    for (0..2) |scenario_index| {
+        const is_theme = scenario_index == 0;
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/asset-scan-prior-artifact-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "theme/layouts/main.html", "{{content}}");
+        try writeTreeFile(io, work, "theme/assets/css/style.css", "body{}\n");
+        if (is_theme) {
+            try writeTreeFile(io, work, "content/index.md", "Home\n");
+            try writeTreeFile(io, work, "theme/assets/victim.css", "victim-original{}\n");
+            try writeTreeFile(io, work, "theme/assets/genuine.css", "genuine-original{}\n");
+        } else {
+            try writeTreeFile(io, work, "content/index.md", "# Home\n\n![v](index.assets/victim.txt)\n\n![g](index.assets/genuine.txt)\n");
+            try writeTreeFile(io, work, "content/index.assets/victim.txt", "victim content original\n");
+            try writeTreeFile(io, work, "content/index.assets/genuine.txt", "genuine content original\n");
+        }
+
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+        const options: compile.CompileOptions = .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = try std.fmt.allocPrint(a, "{s}/theme/layouts/main.html", .{work}),
+            .incremental = true,
+            .quiet = true,
+        };
+        _ = try compileHtmlSite(io, gpa, options);
+
+        const victim_rel = if (is_theme) "assets/victim.css" else "index.assets/victim.txt";
+        const genuine_rel = if (is_theme) "assets/genuine.css" else "index.assets/genuine.txt";
+        if (is_theme) {
+            try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/theme/assets/victim.css", .{work}));
+            try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/theme/assets/genuine.css", .{work}));
+        } else {
+            try writeTreeFile(io, work, "content/index.md", "# Home\n");
+            try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/index.assets/victim.txt", .{work}));
+            try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/index.assets/genuine.txt", .{work}));
+        }
+        const foreign_bytes = if (is_theme) "Foreign theme asset replacement\n" else "Foreign content asset replacement\n";
+        try writeTreeFile(io, work, try std.fmt.allocPrint(a, "dist/{s}", .{victim_rel}), foreign_bytes);
+        _ = try compileHtmlSite(io, gpa, options);
+
+        const victim_after = try kit.readTargetPayload(io, gpa, dist, victim_rel);
+        defer gpa.free(victim_after);
+        try std.testing.expectEqualStrings(foreign_bytes, victim_after);
+        try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ dist, genuine_rel }), .{}));
+    }
+}

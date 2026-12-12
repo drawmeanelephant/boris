@@ -519,9 +519,9 @@ pub fn scrubOrphanContentAssets(
     out_dir: Io.Dir,
     gpa: std.mem.Allocator,
     inv: *const SiteAssetInventory,
-    current_outputs: *output_cleanup.CurrentOutputs,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
-    scrubOrphanContentAssetsInner(io, out_dir, gpa, inv, current_outputs) catch |err| switch (err) {
+    scrubOrphanContentAssetsInner(io, out_dir, gpa, inv, victim_selection) catch |err| switch (err) {
         error.TargetOutputSymlink => return err,
         else => {},
     };
@@ -532,7 +532,7 @@ fn scrubOrphanContentAssetsInner(
     out_dir: Io.Dir,
     gpa: std.mem.Allocator,
     inv: *const SiteAssetInventory,
-    current_outputs: *output_cleanup.CurrentOutputs,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
     var live: std.StringHashMapUnmanaged(void) = .empty;
     defer live.deinit(gpa);
@@ -569,7 +569,7 @@ fn scrubOrphanContentAssetsInner(
             gpa.free(rel);
             continue;
         }
-        if (try current_outputs.conflicts(io, gpa, out_dir, rel)) {
+        if (!try victim_selection.mayDeleteScanCandidate(io, gpa, out_dir, rel)) {
             gpa.free(rel);
             continue;
         }
@@ -1635,7 +1635,9 @@ test "copyAssetsToOutput and scrub orphans" {
     const current_paths = [_][]const u8{"index.assets/keep.svg"};
     var current_outputs = output_cleanup.CurrentOutputs.init(&current_paths);
     defer current_outputs.deinit(gpa);
-    try scrubOrphanContentAssets(io, out_dir, gpa, &inv, &current_outputs);
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(null, &current_outputs);
+    defer victim_selection.deinit(gpa);
+    try scrubOrphanContentAssets(io, out_dir, gpa, &inv, &victim_selection);
 
     const keep = try readFileAlloc(io, out_dir, "index.assets/keep.svg", gpa);
     defer gpa.free(keep);

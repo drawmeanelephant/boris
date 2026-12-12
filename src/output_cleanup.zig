@@ -151,6 +151,21 @@ pub fn fileMatchesDigestConfined(
     return std.mem.eql(u8, &hash_util.hexDigest(digest), &expected_sha256);
 }
 
+/// Find a committed record for `path` in a parsed canonical inventory. The
+/// parser has already enforced kind/producer agreement; the explicit producer
+/// check keeps hand-built test inventories honest as well.
+pub fn committedArtifactRecordForPath(
+    inventory: *const artifact_inventory.Inventory,
+    path: []const u8,
+) ?artifact_inventory.Record {
+    for (inventory.records) |record| {
+        if (record.status == .committed and
+            std.mem.eql(u8, record.path, path) and
+            std.mem.eql(u8, record.producer, record.kind.producerName())) return record;
+    }
+    return null;
+}
+
 /// Find a committed record for `path` of exactly `kind` in a parsed canonical
 /// inventory. The parser has already enforced kind/producer agreement.
 pub fn committedArtifactRecord(
@@ -159,7 +174,9 @@ pub fn committedArtifactRecord(
     path: []const u8,
 ) ?artifact_inventory.Record {
     for (inventory.records) |record| {
-        if (record.kind == kind and record.status == .committed and std.mem.eql(u8, record.path, path)) return record;
+        if (record.kind == kind and record.status == .committed and
+            std.mem.eql(u8, record.path, path) and
+            std.mem.eql(u8, record.producer, record.kind.producerName())) return record;
     }
     return null;
 }
@@ -332,6 +349,120 @@ pub const CurrentOutputs = struct {
 
         try self.load(io, gpa, root);
         return self.inodes.contains(prior_stat.inode);
+    }
+};
+
+/// Shared victim selection for every cleanup pass in one target publication.
+///
+/// The two deletion families intentionally have different admission rules:
+///
+/// - first-pass producer cleanup knows which canonical artifact kind it is
+///   retiring, so `mayDeletePriorArtifact` requires that exact kind plus the
+///   inventory byte proof;
+/// - scan cleanup knows only that a file lies in a namespace it scans, so
+///   `mayDeleteScanCandidate` preserves any exact path—or runtime filesystem
+///   alias—that has a prior committed artifact record unless the live bytes
+///   still exactly match that record. Truly unrecorded scan candidates remain
+///   subject to the scan's namespace semantics.
+///
+/// Both families share the same runtime current-output conflict decision. A
+/// scan pass is therefore never independent authority that can override the
+/// ownership proof a producer cleanup pass just refused.
+pub const CleanupVictimSelection = struct {
+    prior_inventory: ?*const artifact_inventory.Inventory,
+    current_outputs: *CurrentOutputs,
+    prior_inodes: std.AutoHashMapUnmanaged(Io.File.INode, usize) = .empty,
+    prior_inodes_loaded: bool = false,
+
+    pub fn init(
+        prior_inventory: ?*const artifact_inventory.Inventory,
+        current_outputs: *CurrentOutputs,
+    ) CleanupVictimSelection {
+        return .{
+            .prior_inventory = prior_inventory,
+            .current_outputs = current_outputs,
+        };
+    }
+
+    pub fn deinit(self: *CleanupVictimSelection, gpa: std.mem.Allocator) void {
+        self.prior_inodes.deinit(gpa);
+    }
+
+    pub fn conflicts(self: *CleanupVictimSelection, io: Io, gpa: std.mem.Allocator, root: Io.Dir, path: []const u8) !bool {
+        return self.current_outputs.conflicts(io, gpa, root, path);
+    }
+
+    fn loadPriorInodes(self: *CleanupVictimSelection, io: Io, gpa: std.mem.Allocator, root: Io.Dir, inventory: *const artifact_inventory.Inventory) !void {
+        if (self.prior_inodes_loaded) return;
+        try self.prior_inodes.ensureTotalCapacity(gpa, @intCast(inventory.records.len));
+        for (inventory.records, 0..) |record, index| {
+            if (record.status != .committed) continue;
+            if (!std.mem.eql(u8, record.producer, record.kind.producerName())) continue;
+            const st = statFileConfined(io, root, record.path) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (st.kind != .file) continue;
+            if (!self.prior_inodes.contains(st.inode)) self.prior_inodes.putAssumeCapacity(st.inode, index);
+        }
+        self.prior_inodes_loaded = true;
+    }
+
+    /// Find exact-spelling prior evidence first, then use runtime file identity
+    /// to recognize filesystem spellings that resolve to the same object. The
+    /// runtime probe—not Unicode or host-case inference—is the aliasing test,
+    /// so genuinely distinct case/normalization variants on a case-sensitive
+    /// filesystem remain distinct. Symlink leaves are not treated as prior
+    /// artifact identities here: unlinking a symlink leaf does not mutate its
+    /// target, and its target bytes are not ownership evidence for the leaf.
+    fn scanCandidateRecord(self: *CleanupVictimSelection, io: Io, gpa: std.mem.Allocator, root: Io.Dir, path: []const u8) !?artifact_inventory.Record {
+        const inventory = self.prior_inventory orelse return null;
+        if (committedArtifactRecordForPath(inventory, path)) |record| return record;
+
+        const candidate_stat = statFileConfined(io, root, path) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (candidate_stat.kind != .file) return null;
+        try self.loadPriorInodes(io, gpa, root, inventory);
+        const index = self.prior_inodes.get(candidate_stat.inode) orelse return null;
+        return inventory.records[index];
+    }
+
+    /// Decide whether a producer-owned prior artifact may be deleted. The
+    /// caller supplies the canonical kind it is retiring; a record of another
+    /// kind at the same path is not authority for this pass.
+    pub fn mayDeletePriorArtifact(
+        self: *CleanupVictimSelection,
+        io: Io,
+        gpa: std.mem.Allocator,
+        root: Io.Dir,
+        kind: artifact_inventory.Kind,
+        path: []const u8,
+    ) !bool {
+        if (try self.conflicts(io, gpa, root, path)) return false;
+        return priorArtifactOwnershipProven(io, root, self.prior_inventory, kind, path);
+    }
+
+    /// Decide whether a scan-derived candidate may be deleted. A candidate
+    /// with no prior committed artifact record remains subject to the scan's
+    /// documented namespace cleanup. A candidate with such a record is a
+    /// protected prior-inventory candidate: only exact live byte/digest proof
+    /// of that same canonical artifact authorizes deletion. Replaced,
+    /// symlinked, missing, unreadable, or otherwise unproven bytes preserve it.
+    pub fn mayDeleteScanCandidate(
+        self: *CleanupVictimSelection,
+        io: Io,
+        gpa: std.mem.Allocator,
+        root: Io.Dir,
+        path: []const u8,
+    ) !bool {
+        if (try self.conflicts(io, gpa, root, path)) return false;
+        const record = try self.scanCandidateRecord(io, gpa, root, path) orelse return true;
+        return artifactRecordMatchesTargetFile(io, root, record) catch |err| switch (err) {
+            error.TargetOutputSymlink => return err,
+            else => false,
+        };
     }
 };
 
@@ -530,4 +661,52 @@ test "runtime cleanup conflict conservatively preserves hard-linked identity" {
         tmp.dir.hardLink("a.txt", tmp.dir, "A.txt", io, .{}) catch return;
     }
     try testing.expect(try cleanupPathsConflict(testing.allocator, io, tmp.dir, "A.txt", "a.txt"));
+}
+
+test "scan victim selection protects any committed prior artifact by exact bytes" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const original = "original victim bytes\n";
+    const records = try gpa.alloc(artifact_inventory.Record, 1);
+    records[0] = .{
+        .path = "victim.txt",
+        .kind = .static_file,
+        .producer = "static-files",
+        .required = true,
+        .status = .committed,
+        .bytes = original.len,
+        .sha256 = hash_util.hexDigest(hash_util.hashBytes(original)),
+        .format_version = null,
+    };
+    var inventory: artifact_inventory.Inventory = .{
+        .gpa = gpa,
+        .target = "public",
+        .records = records,
+        .owns_strings = false,
+    };
+    defer inventory.deinit();
+
+    var current_outputs = CurrentOutputs.init(&.{});
+    defer current_outputs.deinit(gpa);
+    var selection = CleanupVictimSelection.init(&inventory, &current_outputs);
+    defer selection.deinit(gpa);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.txt", .data = original });
+    const linked = blk: {
+        tmp.dir.hardLink("victim.txt", tmp.dir, "alias.txt", io, .{}) catch break :blk false;
+        break :blk true;
+    };
+    try testing.expect(try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "victim.txt"));
+    try testing.expect(try selection.mayDeletePriorArtifact(io, gpa, tmp.dir, .static_file, "victim.txt"));
+    try testing.expect(!try selection.mayDeletePriorArtifact(io, gpa, tmp.dir, .html_page, "victim.txt"));
+    try testing.expect(try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "unrecorded.txt"));
+    if (linked) try testing.expect(try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "alias.txt"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.txt", .data = "foreign replacement\n" });
+    try testing.expect(!try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "victim.txt"));
+    try testing.expect(!try selection.mayDeletePriorArtifact(io, gpa, tmp.dir, .static_file, "victim.txt"));
+    if (linked) try testing.expect(!try selection.mayDeleteScanCandidate(io, gpa, tmp.dir, "alias.txt"));
 }

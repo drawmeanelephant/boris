@@ -3979,3 +3979,42 @@ test "full rebuild scan preserves current output aliased by a case rename" {
     defer gpa.free(checks_bytes);
     try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
 }
+
+test "full rebuild scan preserves foreign prior static html bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/full-scan-prior-static-html", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "static/victim.html", "<p>victim original</p>\n");
+    try writeTreeFile(io, work, "static/genuine.html", "<p>genuine original</p>\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work}),
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/victim.html", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/genuine.html", .{work}));
+    const foreign_bytes = "Foreign full-scan static replacement\n";
+    try writeTreeFile(io, work, "dist/victim.html", foreign_bytes);
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const victim_after = try readTargetPayload(io, gpa, dist, "victim.html");
+    defer gpa.free(victim_after);
+    try std.testing.expectEqualStrings(foreign_bytes, victim_after);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/genuine.html", .{dist}), .{}));
+}

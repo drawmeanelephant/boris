@@ -408,9 +408,9 @@ pub fn scrubOrphanThemeAssets(
     gpa: std.mem.Allocator,
     live_assets: []const AssetEntry,
     page_outputs: *const std.StringHashMapUnmanaged(void),
-    current_outputs: *output_cleanup.CurrentOutputs,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
-    scrubOrphanThemeAssetsInner(io, out_dir, gpa, live_assets, page_outputs, current_outputs) catch |err| switch (err) {
+    scrubOrphanThemeAssetsInner(io, out_dir, gpa, live_assets, page_outputs, victim_selection) catch |err| switch (err) {
         error.TargetOutputSymlink => return err,
         else => {},
     };
@@ -422,7 +422,7 @@ fn scrubOrphanThemeAssetsInner(
     gpa: std.mem.Allocator,
     live_assets: []const AssetEntry,
     page_outputs: *const std.StringHashMapUnmanaged(void),
-    current_outputs: *output_cleanup.CurrentOutputs,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
     const root_stat = out_dir.statFile(io, "assets", .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -483,7 +483,7 @@ fn scrubOrphanThemeAssetsInner(
             gpa.free(rel);
             continue;
         }
-        if (try current_outputs.conflicts(io, gpa, out_dir, rel)) {
+        if (!try victim_selection.mayDeleteScanCandidate(io, gpa, out_dir, rel)) {
             gpa.free(rel);
             continue;
         }
@@ -543,7 +543,9 @@ fn scrubOrphanThemeAssetsForTest(
     while (page_it.next()) |path| current_paths.appendAssumeCapacity(path.*);
     var current_outputs = output_cleanup.CurrentOutputs.init(current_paths.items);
     defer current_outputs.deinit(gpa);
-    try scrubOrphanThemeAssets(io, out_dir, gpa, live_assets, page_outputs, &current_outputs);
+    var victim_selection = output_cleanup.CleanupVictimSelection.init(null, &current_outputs);
+    defer victim_selection.deinit(gpa);
+    try scrubOrphanThemeAssets(io, out_dir, gpa, live_assets, page_outputs, &victim_selection);
 }
 
 test "themeRootFromLayoutPath derives parent of layouts/" {
