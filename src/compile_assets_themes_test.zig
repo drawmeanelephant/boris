@@ -1197,3 +1197,146 @@ test "example reference-theme: layouts, components, page-local assets" {
     defer gpa.free(local_bytes);
     try std.testing.expect(local_bytes.len > 0);
 }
+
+test "orphan theme scan preserves current asset aliased by a case rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/theme-scan-case-rename", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><link href=\"{{asset-url assets/css/style.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme/assets/css/style.css", "aaa");
+    try writeTreeFile(io, work, "theme/assets/css/stale.css", "stale");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: compile.CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/theme/layouts/main.html", .{work}),
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    const case_variants_alias = try kit.caseVariantsAlias(io, dist_dir);
+
+    try cwd.rename(try std.fmt.allocPrint(a, "{s}/theme/assets/css/style.css", .{work}), cwd, try std.fmt.allocPrint(a, "{s}/theme/assets/css/STYLE.css", .{work}), io);
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/theme/assets/css/stale.css", .{work}));
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><link href=\"{{asset-url assets/css/STYLE.css}}\">{{content}}</html>");
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const renamed = try kit.readTargetPayload(io, gpa, dist, "assets/css/STYLE.css");
+    defer gpa.free(renamed);
+    try std.testing.expectEqualStrings("aaa", renamed);
+    if (case_variants_alias) {
+        const aliased = try kit.readTargetPayload(io, gpa, dist, "assets/css/style.css");
+        defer gpa.free(aliased);
+        try std.testing.expectEqualStrings(renamed, aliased);
+    } else {
+        try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "assets/css/style.css", .{}));
+    }
+    try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "assets/css/stale.css", .{}));
+
+    const checks_bytes = try kit.readTargetPayload(io, gpa, dist, publication_checks.output_path);
+    defer gpa.free(checks_bytes);
+    try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
+}
+
+test "orphan content asset scan preserves current asset aliased by a case rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/content-scan-case-rename", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "![x](index.assets/keep.txt)\n");
+    try writeTreeFile(io, work, "content/index.assets/keep.txt", "aaa");
+    try writeTreeFile(io, work, "content/index.assets/drop.txt", "drop");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: compile.CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    const case_variants_alias = try kit.caseVariantsAlias(io, dist_dir);
+
+    try cwd.rename(try std.fmt.allocPrint(a, "{s}/content/index.assets/keep.txt", .{work}), cwd, try std.fmt.allocPrint(a, "{s}/content/index.assets/KEEP.txt", .{work}), io);
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/index.assets/drop.txt", .{work}));
+    try writeTreeFile(io, work, "content/index.md", "![x](index.assets/KEEP.txt)\n");
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const renamed = try kit.readTargetPayload(io, gpa, dist, "index.assets/KEEP.txt");
+    defer gpa.free(renamed);
+    try std.testing.expectEqualStrings("aaa", renamed);
+    if (case_variants_alias) {
+        const aliased = try kit.readTargetPayload(io, gpa, dist, "index.assets/keep.txt");
+        defer gpa.free(aliased);
+        try std.testing.expectEqualStrings(renamed, aliased);
+    } else {
+        try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "index.assets/keep.txt", .{}));
+    }
+    try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "index.assets/drop.txt", .{}));
+
+    const checks_bytes = try kit.readTargetPayload(io, gpa, dist, publication_checks.output_path);
+    defer gpa.free(checks_bytes);
+    try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
+}
+
+test "empty theme asset prune preserves aliased page output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/theme-empty-prune-page", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "content/Assets/page.md", "Page\n");
+    try writeTreeFile(io, work, "theme/layouts/main.html", "<html><link href=\"{{asset-url assets/css/a.css}}\">{{content}}</html>");
+    try writeTreeFile(io, work, "theme/assets/css/a.css", "aaa");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: compile.CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/theme/layouts/main.html", .{work}),
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/theme/assets/css/a.css", .{work}));
+    try writeTreeFile(io, work, "theme/layouts/main.html", "{{content}}");
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const page = try kit.readTargetPayload(io, gpa, dist, "Assets/page.html");
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Page") != null);
+
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "assets/css/a.css", .{}));
+}

@@ -519,8 +519,9 @@ pub fn scrubOrphanContentAssets(
     out_dir: Io.Dir,
     gpa: std.mem.Allocator,
     inv: *const SiteAssetInventory,
+    current_outputs: *output_cleanup.CurrentOutputs,
 ) !void {
-    scrubOrphanContentAssetsInner(io, out_dir, gpa, inv) catch |err| switch (err) {
+    scrubOrphanContentAssetsInner(io, out_dir, gpa, inv, current_outputs) catch |err| switch (err) {
         error.TargetOutputSymlink => return err,
         else => {},
     };
@@ -531,6 +532,7 @@ fn scrubOrphanContentAssetsInner(
     out_dir: Io.Dir,
     gpa: std.mem.Allocator,
     inv: *const SiteAssetInventory,
+    current_outputs: *output_cleanup.CurrentOutputs,
 ) !void {
     var live: std.StringHashMapUnmanaged(void) = .empty;
     defer live.deinit(gpa);
@@ -553,7 +555,7 @@ fn scrubOrphanContentAssetsInner(
             try walker.enter(io, entry);
             continue;
         }
-        if (entry.kind != .file) continue;
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
 
         const rel = try gpa.dupe(u8, entry.path);
         for (rel) |*c| {
@@ -564,6 +566,10 @@ fn scrubOrphanContentAssetsInner(
             continue;
         }
         if (live.contains(rel)) {
+            gpa.free(rel);
+            continue;
+        }
+        if (try current_outputs.conflicts(io, gpa, out_dir, rel)) {
             gpa.free(rel);
             continue;
         }
@@ -1626,7 +1632,10 @@ test "copyAssetsToOutput and scrub orphans" {
     inv = try loadSiteAssets(io, gpa, content_dir, &.{"index.md"}, &.{"index"}, null);
 
     try copyAssetsToOutput(io, out_dir, &inv);
-    try scrubOrphanContentAssets(io, out_dir, gpa, &inv);
+    const current_paths = [_][]const u8{"index.assets/keep.svg"};
+    var current_outputs = output_cleanup.CurrentOutputs.init(&current_paths);
+    defer current_outputs.deinit(gpa);
+    try scrubOrphanContentAssets(io, out_dir, gpa, &inv, &current_outputs);
 
     const keep = try readFileAlloc(io, out_dir, "index.assets/keep.svg", gpa);
     defer gpa.free(keep);

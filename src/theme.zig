@@ -408,8 +408,9 @@ pub fn scrubOrphanThemeAssets(
     gpa: std.mem.Allocator,
     live_assets: []const AssetEntry,
     page_outputs: *const std.StringHashMapUnmanaged(void),
+    current_outputs: *output_cleanup.CurrentOutputs,
 ) !void {
-    scrubOrphanThemeAssetsInner(io, out_dir, gpa, live_assets, page_outputs) catch |err| switch (err) {
+    scrubOrphanThemeAssetsInner(io, out_dir, gpa, live_assets, page_outputs, current_outputs) catch |err| switch (err) {
         error.TargetOutputSymlink => return err,
         else => {},
     };
@@ -421,6 +422,7 @@ fn scrubOrphanThemeAssetsInner(
     gpa: std.mem.Allocator,
     live_assets: []const AssetEntry,
     page_outputs: *const std.StringHashMapUnmanaged(void),
+    current_outputs: *output_cleanup.CurrentOutputs,
 ) !void {
     const root_stat = out_dir.statFile(io, "assets", .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -447,21 +449,29 @@ fn scrubOrphanThemeAssetsInner(
         for (orphans.items) |p| gpa.free(p);
         orphans.deinit(gpa);
     }
+    var directories: std.ArrayList([]u8) = .empty;
+    defer {
+        for (directories.items) |p| gpa.free(p);
+        directories.deinit(gpa);
+    }
 
     var walker = try assets_dir.walkSelectively(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        if (entry.kind == .directory) {
-            try walker.enter(io, entry);
-            continue;
-        }
-        if (entry.kind != .file) continue;
-
         // entry.path is relative to assets/; theme-relative is assets/<path>.
         const rel = try std.fmt.allocPrint(gpa, "assets/{s}", .{entry.path});
         // Normalize separators if the host walk emits backslashes.
         for (rel) |*c| {
             if (c.* == '\\') c.* = '/';
+        }
+        if (entry.kind == .directory) {
+            try directories.append(gpa, rel);
+            try walker.enter(io, entry);
+            continue;
+        }
+        if (entry.kind != .file and entry.kind != .sym_link) {
+            gpa.free(rel);
+            continue;
         }
         if (live.contains(rel)) {
             gpa.free(rel);
@@ -470,6 +480,10 @@ fn scrubOrphanThemeAssetsInner(
         // A content page can legitimately publish under `assets/` (entity id
         // namespaced there); it is a live page output, not an orphan asset.
         if (page_outputs.contains(rel)) {
+            gpa.free(rel);
+            continue;
+        }
+        if (try current_outputs.conflicts(io, gpa, out_dir, rel)) {
             gpa.free(rel);
             continue;
         }
@@ -493,27 +507,44 @@ fn scrubOrphanThemeAssetsInner(
         }
     }
 
-    // When the theme inventory is empty, drop the leftover assets/ tree — but
-    // only when no live page output is published under it. A wholesale wipe
-    // would otherwise destroy page outputs namespaced under assets/.
-    if (live_assets.len == 0 and !anyPageOutputUnderAssets(page_outputs)) {
-        out_dir.deleteTree(io, "assets") catch {};
+    std.mem.sort([]u8, directories.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return a.len > b.len;
+        }
+    }.lessThan);
+    for (directories.items) |rel| {
+        output_cleanup.deleteDirConfined(io, out_dir, rel) catch |err| switch (err) {
+            error.TargetOutputSymlink => return err,
+            else => continue,
+        };
     }
-}
-
-/// True when any live page output is published under `assets/`, which makes a
-/// wholesale `assets/` tree removal unsafe.
-fn anyPageOutputUnderAssets(page_outputs: *const std.StringHashMapUnmanaged(void)) bool {
-    var it = page_outputs.keyIterator();
-    while (it.next()) |k| {
-        if (std.mem.startsWith(u8, k.*, "assets/")) return true;
-    }
-    return false;
+    output_cleanup.deleteDirConfined(io, out_dir, "assets") catch |err| switch (err) {
+        error.TargetOutputSymlink => return err,
+        else => {},
+    };
 }
 
 // =============================================================================
 // Tests
 // =============================================================================
+
+fn scrubOrphanThemeAssetsForTest(
+    io: Io,
+    out_dir: Io.Dir,
+    gpa: std.mem.Allocator,
+    live_assets: []const AssetEntry,
+    page_outputs: *const std.StringHashMapUnmanaged(void),
+) !void {
+    var current_paths: std.ArrayList([]const u8) = .empty;
+    defer current_paths.deinit(gpa);
+    try current_paths.ensureTotalCapacity(gpa, @intCast(live_assets.len + page_outputs.count()));
+    for (live_assets) |asset| current_paths.appendAssumeCapacity(asset.rel_path);
+    var page_it = page_outputs.keyIterator();
+    while (page_it.next()) |path| current_paths.appendAssumeCapacity(path.*);
+    var current_outputs = output_cleanup.CurrentOutputs.init(current_paths.items);
+    defer current_outputs.deinit(gpa);
+    try scrubOrphanThemeAssets(io, out_dir, gpa, live_assets, page_outputs, &current_outputs);
+}
 
 test "themeRootFromLayoutPath derives parent of layouts/" {
     try std.testing.expectEqualStrings(
@@ -712,14 +743,14 @@ test "scrubOrphanThemeAssets removes deleted and renamed assets" {
     var no_pages: std.StringHashMapUnmanaged(void) = .empty;
     defer no_pages.deinit(gpa);
 
-    try scrubOrphanThemeAssets(io, out_dir, gpa, &live, &no_pages);
+    try scrubOrphanThemeAssetsForTest(io, out_dir, gpa, &live, &no_pages);
 
     try out_dir.access(io, "assets/css/keep.css", .{});
     try std.testing.expectError(error.FileNotFound, out_dir.access(io, "assets/css/old.css", .{}));
     try std.testing.expectError(error.FileNotFound, out_dir.access(io, "assets/fonts/gone.woff", .{}));
 
     // Empty inventory removes the (now-empty) assets/ tree.
-    try scrubOrphanThemeAssets(io, out_dir, gpa, &.{}, &no_pages);
+    try scrubOrphanThemeAssetsForTest(io, out_dir, gpa, &.{}, &no_pages);
     try std.testing.expectError(error.FileNotFound, out_dir.access(io, "assets", .{}));
 }
 
@@ -756,14 +787,14 @@ test "scrubOrphanThemeAssets preserves page outputs published under assets/" {
     defer page_outputs.deinit(gpa);
     try page_outputs.put(gpa, "assets/css/docs.html", {});
 
-    try scrubOrphanThemeAssets(io, out_dir, gpa, &live, &page_outputs);
+    try scrubOrphanThemeAssetsForTest(io, out_dir, gpa, &live, &page_outputs);
 
     // Theme asset kept; page output NOT scrubbed as a false orphan.
     try out_dir.access(io, "assets/css/theme.css", .{});
     try out_dir.access(io, "assets/css/docs.html", .{});
 
     // Worst variant: an empty theme inventory must not wipe the page output.
-    try scrubOrphanThemeAssets(io, out_dir, gpa, &.{}, &page_outputs);
+    try scrubOrphanThemeAssetsForTest(io, out_dir, gpa, &.{}, &page_outputs);
     try out_dir.access(io, "assets/css/docs.html", .{});
 }
 
@@ -785,7 +816,7 @@ test "scrubOrphanThemeAssets rejects a symlinked assets root and preserves the o
     defer no_pages.deinit(gpa);
     try std.testing.expectError(
         error.TargetOutputSymlink,
-        scrubOrphanThemeAssets(io, tmp.dir, gpa, &.{}, &no_pages),
+        scrubOrphanThemeAssetsForTest(io, tmp.dir, gpa, &.{}, &no_pages),
     );
     const victim_after = try tmp.dir.readFileAlloc(io, "outside/victim.css", gpa, .unlimited);
     defer gpa.free(victim_after);
@@ -809,7 +840,7 @@ test "scrubOrphanThemeAssets removes a nested symlink without following it" {
 
     var no_pages: std.StringHashMapUnmanaged(void) = .empty;
     defer no_pages.deinit(gpa);
-    try scrubOrphanThemeAssets(io, tmp.dir, gpa, &.{}, &no_pages);
+    try scrubOrphanThemeAssetsForTest(io, tmp.dir, gpa, &.{}, &no_pages);
 
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "assets", .{}));
     const victim_after = try tmp.dir.readFileAlloc(io, "outside/victim.css", gpa, .unlimited);

@@ -3800,3 +3800,52 @@ test "incremental cleanup rejects inconsistent manifest output authority" {
         try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
     }
 }
+
+test "full rebuild scan preserves current output aliased by a case rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/full-scan-case-rename", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/a.md", "First\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+    const initial_bytes = try readTargetPayload(io, gpa, dist, "a.html");
+    defer gpa.free(initial_bytes);
+
+    var dist_dir = try cwd.openDir(io, dist, .{});
+    defer dist_dir.close(io);
+    const case_variants_alias = try kit.caseVariantsAlias(io, dist_dir);
+
+    try cwd.rename(try std.fmt.allocPrint(a, "{s}/content/a.md", .{work}), cwd, try std.fmt.allocPrint(a, "{s}/content/A.md", .{work}), io);
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const renamed_bytes = try readTargetPayload(io, gpa, dist, "A.html");
+    defer gpa.free(renamed_bytes);
+    try std.testing.expectEqualStrings(initial_bytes, renamed_bytes);
+    if (case_variants_alias) {
+        const aliased_bytes = try readTargetPayload(io, gpa, dist, "a.html");
+        defer gpa.free(aliased_bytes);
+        try std.testing.expectEqualStrings(renamed_bytes, aliased_bytes);
+    } else {
+        try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "a.html", .{}));
+    }
+
+    const checks_bytes = try readTargetPayload(io, gpa, dist, publication_checks.output_path);
+    defer gpa.free(checks_bytes);
+    try kit.expectPublicationChecksShape(gpa, checks_bytes, options.target_name);
+}

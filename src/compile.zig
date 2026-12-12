@@ -3386,6 +3386,12 @@ fn discoverStaticFiles(
     const content_outs = try content_assets.collectOutputPaths(gpa);
     defer gpa.free(content_outs);
 
+    const standard_site_owned = [_][]const u8{standard_site.well_known_path};
+    const standard_site_well_known_emittable = if (options.standard_site_verification) |ctx|
+        ctx.surfaces.well_known.emittable
+    else
+        false;
+    const extra_owned_paths: []const []const u8 = if (standard_site_well_known_emittable) &standard_site_owned else &.{};
     try static_files.checkCollisions(
         gpa,
         entries,
@@ -3394,6 +3400,7 @@ fn discoverStaticFiles(
         content_outs,
         search_index.output_path,
         options.sitemap_path,
+        extra_owned_paths,
     );
     return entries;
 }
@@ -5157,6 +5164,7 @@ fn cleanupStaleOutputs(
             // must never delete `index.html` out from under it.
             if (std.mem.eql(u8, rel, artifact_inventory.proof_index_output_path)) continue;
             if (!live_paths.contains(rel)) {
+                if (try current_outputs.conflicts(io, gpa, dist_dir, rel)) continue;
                 output_cleanup.deleteFileConfined(io, dist_dir, rel) catch |err| switch (err) {
                     error.FileNotFound, error.InvalidArtifactPath => {},
                     error.TargetOutputSymlink => return err,
@@ -5170,12 +5178,12 @@ fn cleanupStaleOutputs(
     // in the theme inventory so prior dist does not retain orphans — but never a
     // live page output published under assets/.
     if (theme_root.len > 0) {
-        try theme_mod.scrubOrphanThemeAssets(io, dist_dir, gpa, theme_bundle.assets, &live_paths);
+        try theme_mod.scrubOrphanThemeAssets(io, dist_dir, gpa, theme_bundle.assets, &live_paths, current_outputs);
     }
 
     // Content-local sibling assets: drop removed/renamed files under `*.assets/`.
     // Theme-owned `assets/` is never touched.
-    try content_asset.scrubOrphanContentAssets(io, dist_dir, gpa, content_assets);
+    try content_asset.scrubOrphanContentAssets(io, dist_dir, gpa, content_assets, current_outputs);
 }
 
 const HeadingIndexes = struct {

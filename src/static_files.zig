@@ -159,7 +159,8 @@ fn overlapsAny(key: []const u8, owned_keys: []const []u8) bool {
 
 /// Reject any passthrough path that overlaps another passthrough path or a
 /// compiler-owned output path (pages, theme assets, content-local assets,
-/// search index, sitemap) under portable filesystem folding. Overlap is
+/// search index, sitemap, and active extra-owned producer paths) under
+/// portable filesystem folding. Overlap is
 /// segment-wise: a file path also collides with a path beneath it.
 pub fn checkCollisions(
     gpa: std.mem.Allocator,
@@ -169,6 +170,7 @@ pub fn checkCollisions(
     content_paths: []const []const u8,
     search_path: []const u8,
     sitemap_path: ?[]const u8,
+    extra_owned_paths: []const []const u8,
 ) Error!void {
     const entry_keys = allocEntryKeys(gpa, entries) catch return error.OutOfMemory;
     defer unicode_caseless.freePortablePathKeys(gpa, entry_keys);
@@ -185,13 +187,16 @@ pub fn checkCollisions(
     else
         null;
     defer if (sitemap_key) |key| gpa.free(key);
+    const extra_owned_keys = unicode_caseless.allocPortablePathKeys(gpa, extra_owned_paths) catch return error.OutOfMemory;
+    defer unicode_caseless.freePortablePathKeys(gpa, extra_owned_keys);
 
     for (entry_keys, 0..) |key, i| {
         for (entry_keys[i + 1 ..]) |other| {
             if (unicode_caseless.pathKeysOverlap(key, other)) return error.StaticPathCollision;
         }
         if (overlapsAny(key, page_keys) or overlapsAny(key, theme_keys) or
-            overlapsAny(key, content_keys) or unicode_caseless.pathKeysOverlap(key, search_key)) return error.StaticPathCollision;
+            overlapsAny(key, content_keys) or overlapsAny(key, extra_owned_keys) or
+            unicode_caseless.pathKeysOverlap(key, search_key)) return error.StaticPathCollision;
         if (sitemap_key) |other| if (unicode_caseless.pathKeysOverlap(key, other)) return error.StaticPathCollision;
     }
 }
@@ -504,43 +509,48 @@ test "checkCollisions detects duplicates and owned-output overlap" {
     const contents = [_][]const u8{"guides/intro.assets/d.svg"};
 
     const gpa = testing.allocator;
-    try checkCollisions(gpa, &entries, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml");
+    try checkCollisions(gpa, &entries, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml", &.{});
 
     const dup = [_]Entry{
         .{ .rel_path = @constCast("a.txt") },
         .{ .rel_path = @constCast("a.txt") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const case_dup = [_]Entry{
         .{ .rel_path = @constCast("å.txt") },
         .{ .rel_path = @constCast("Å.txt") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &case_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &case_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const expansion_dup = [_]Entry{
         .{ .rel_path = @constCast("ss.txt") },
         .{ .rel_path = @constCast("ß.txt") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &expansion_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &expansion_dup, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const folded_file_dir = [_]Entry{
         .{ .rel_path = @constCast("Assets") },
         .{ .rel_path = @constCast("assets/site.css") },
     };
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &folded_file_dir, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &folded_file_dir, &.{}, &.{}, &.{}, "_boris/search/search-index.json", null, &.{}));
 
     const hits_page = [_]Entry{.{ .rel_path = @constCast("INDEX.HTML") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_page, &pages, &themes, &contents, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_page, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{}));
 
     const hits_theme = [_]Entry{.{ .rel_path = @constCast("assets/CSS/site.css") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_theme, &pages, &themes, &contents, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_theme, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{}));
 
     const hits_sitemap = [_]Entry{.{ .rel_path = @constCast("SITEMAP.XML") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_sitemap, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml"));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_sitemap, &pages, &themes, &contents, "_boris/search/search-index.json", "sitemap.xml", &.{}));
 
     const file_vs_dir = [_]Entry{.{ .rel_path = @constCast("Assets") }};
-    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &file_vs_dir, &pages, &themes, &contents, "_boris/search/search-index.json", null));
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &file_vs_dir, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{}));
+
+    const standard_site_owned = [_][]const u8{".well-known/site.standard.publication"};
+    const hits_standard_site = [_]Entry{.{ .rel_path = @constCast(".WELL-KNOWN/SITE.STANDARD.PUBLICATION") }};
+    try testing.expectError(error.StaticPathCollision, checkCollisions(gpa, &hits_standard_site, &pages, &themes, &contents, "_boris/search/search-index.json", null, &standard_site_owned));
+    try checkCollisions(gpa, &hits_standard_site, &pages, &themes, &contents, "_boris/search/search-index.json", null, &.{});
 }
 
 test "readPriorCleanupPathsCounted reads committed inventory once for both static and rss paths" {

@@ -146,6 +146,15 @@ host data. The marker, sideband, verification report, and emitted well-known
 file are current evidence/output artifacts for stale-cleanup ownership while
 verification is active.
 
+A declared static/passthrough producer may own
+`.well-known/site.standard.publication` when verification is inactive or when
+the current build is limited; neither mode emits a competing project file.
+When the root emission is active, that simultaneous producer overlap is
+rejected before target mutation as `StaticPathCollision`; Boris never silently overwrites static bytes with
+emitted bytes or labels the emitted digest as a static artifact. The ownership
+marker, verification report, and sideband live below the compiler-reserved
+`_boris/proof/` namespace, which static passthrough paths may never enter.
+
 ### Verification report
 
 `_boris/proof/standard-site.json` (`boris-standard-site-verification`, schema

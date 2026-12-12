@@ -798,3 +798,65 @@ test "standard-site limited cleanup preserves a static handoff" {
     defer gpa.free(owner);
     try std.testing.expectEqualStrings("limited\n", owner);
 }
+
+test "standard-site emitted well-known rejects a simultaneous static producer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standard-site-static-collision", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layout.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\published_at: 2026-08-15T00:00:00Z
+        \\summary: The front page.
+        \\---
+        \\# Home
+        \\
+    );
+    try writeTreeFile(io, work, "static/.well-known/site.standard.publication", "Static\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const layout_path = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work});
+    const page_inputs = [_]standard_site.PageInput{.{
+        .entity_id = "index",
+        .output_path = "index.html",
+        .title = "Home",
+        .status = .published,
+        .published_at = "2026-08-15T00:00:00Z",
+        .summary = "The front page.",
+    }};
+
+    var root_fixture = try VerificationFixture.init(gpa, "", &page_inputs);
+    defer root_fixture.deinit(gpa);
+    const root_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &root_fixture.surfaces,
+        .projection = &root_fixture.projection,
+    };
+    const options: compile.CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .static_dir = static_dir,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &root_ctx,
+    };
+
+    try std.testing.expectError(error.StaticPathCollision, compile.compileHtmlSite(io, gpa, options));
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, dist, .{}));
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/.well-known/site.standard.publication", .{work}));
+    _ = try compile.compileHtmlSite(io, gpa, options);
+    const emitted = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(emitted);
+    try std.testing.expectEqualStrings(root_fixture.projection.publication.at_uri, emitted);
+}

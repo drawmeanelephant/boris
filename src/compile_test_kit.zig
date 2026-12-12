@@ -74,6 +74,13 @@ pub fn writeTreeFile(io: Io, root_rel: []const u8, rel: []const u8, data: []cons
     try cwd.writeFile(io, .{ .sub_path = full, .data = data });
 }
 
+pub fn caseVariantsAlias(io: Io, dir: Io.Dir) !bool {
+    try dir.writeFile(io, .{ .sub_path = ".boris-case-probe", .data = "probe" });
+    defer dir.deleteFile(io, ".boris-case-probe") catch {};
+    dir.access(io, ".BORIS-CASE-PROBE", .{}) catch return false;
+    return true;
+}
+
 pub fn readArtifactInventory(io: Io, gpa: std.mem.Allocator, dist_dir: []const u8) ![]u8 {
     const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dist_dir, artifact_inventory.output_path });
     defer gpa.free(path);
