@@ -1426,6 +1426,7 @@ const SharedCompileState = struct {
     gpa: std.mem.Allocator,
     path_arena: std.heap.ArenaAllocator,
     dep_index: dependency.DependencyIndex,
+    doclink_materials: std.ArrayList([]const u8),
     /// Per-page immutable source bytes (parallel to PageDb). Owned by `gpa`
     /// when `owns_source_bytes` is true, or borrowed from caller-retained
     /// load/promote buffers when false.
@@ -1457,6 +1458,7 @@ const SharedCompileState = struct {
             for (self.source_bytes) |b| self.gpa.free(b);
             self.gpa.free(self.source_bytes);
         }
+        self.doclink_materials.deinit(self.gpa);
         self.dep_index.deinit();
         self.path_arena.deinit();
     }
@@ -1483,6 +1485,10 @@ const SharedCompileState = struct {
 
         var dep_index = dependency.DependencyIndex.init(gpa);
         errdefer dep_index.deinit();
+
+        var doclink_materials: std.ArrayList([]const u8) = .empty;
+        errdefer doclink_materials.deinit(gpa);
+        try doclink_materials.ensureTotalCapacity(gpa, db.len());
 
         var owned_source_bytes: ?[][]const u8 = null;
         var sources_filled: usize = 0;
@@ -1526,10 +1532,12 @@ const SharedCompileState = struct {
         try pipeline.populateDependencyIndexWithOptions(io, gpa, inc_alloc, content_root, dep_nodes, &dep_index, .{
             .quiet = quiet,
             .input_format = input_format,
+            .html_link_materials = &doclink_materials,
             .preloaded_sources = source_bytes,
             .recorder = recorder,
             .sink = sink,
         });
+        std.debug.assert(doclink_materials.items.len == db.len());
         if (recorder) |t| t.stop(.dependency_resolve);
 
         const include_bytes = try gpa.alloc([][]u8, db.len());
@@ -1601,6 +1609,7 @@ const SharedCompileState = struct {
             .gpa = gpa,
             .path_arena = path_arena,
             .dep_index = dep_index,
+            .doclink_materials = doclink_materials,
             .source_bytes = source_bytes,
             .owns_source_bytes = owned_source_bytes != null,
             .include_bytes = include_bytes,
@@ -2297,9 +2306,9 @@ fn writeHeadingHarvestCache(allocator: std.mem.Allocator, writer: anytype, entri
 /// Wiki fragments are emitted but not validated here (index bootstrapping).
 /// When no fragment links exist, returns an empty index (no render work).
 ///
-/// When `content_digests` is non-null (incremental), each page's already-computed
-/// shared content digest doubles as its harvest key (#1216), and matching entries
-/// in `prior_harvest` skip Oliver rendering (#58).
+/// When `harvest_keys` is non-null (incremental), each page's derived
+/// resolution-aware harvest key can match entries in `prior_harvest` and skip
+/// Oliver rendering (#58).
 fn buildSiteHeadingIndex(
     io: Io,
     gpa: std.mem.Allocator,
@@ -2309,7 +2318,7 @@ fn buildSiteHeadingIndex(
     shared: *const SharedCompileState,
     input_format: identity.InputFormat,
     prior_harvest: ?*const ParsedHeadingHarvest,
-    content_digests: ?[]const [32]u8,
+    harvest_keys: ?[]const cache.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     recorder: ?*timings.Recorder,
     sink: ?*diag.Collector,
@@ -2326,7 +2335,7 @@ fn buildSiteHeadingIndex(
         shared.include_paths,
         input_format,
         prior_harvest,
-        content_digests,
+        harvest_keys,
         page_fragment_hits,
         recorder,
         sink,
@@ -3708,7 +3717,7 @@ const VerifiedPageOutput = struct {
 
 const FingerprintPlan = struct {
     fingerprints: [][]const u8,
-    content_digests: [][32]u8,
+    harvest_keys: []cache.HeadingHarvestKey,
     is_dirty: []bool,
     verified_outputs: []VerifiedPageOutput,
     /// Fragment-bearing wiki hits captured during the fingerprint scan,
@@ -3725,7 +3734,7 @@ const FingerprintPlan = struct {
             if (fp.len > 0) gpa.free(fp);
         }
         gpa.free(self.fingerprints);
-        gpa.free(self.content_digests);
+        gpa.free(self.harvest_keys);
         gpa.free(self.is_dirty);
         for (self.verified_outputs) |vo| {
             if (vo.bytes) |b| gpa.free(b);
@@ -3741,6 +3750,7 @@ const FingerprintPlan = struct {
 const PageFingerprint = struct {
     hex: []u8,
     content_digest: [32]u8,
+    harvest_key: cache.HeadingHarvestKey,
     body_offset: usize,
     line_base: u32,
     hashed: u64,
@@ -3898,6 +3908,14 @@ fn fingerprintPage(
         adapterIdentity(options.input_format),
         &content_hashed,
     );
+    // Canonical documentation-link resolution material is variable-length, so
+    // hash it exactly once per page. The fixed-size digest is then reused by
+    // both the outer page fingerprint and the heading-harvest key composition.
+    var doclink_hashed: u64 = 0;
+    const doclink_digest = cache.computeDoclinkResolutionDigestCounted(
+        shared.doclink_materials.items[page_idx],
+        &doclink_hashed,
+    );
     var fp_hashed: u64 = 0;
     const fp_bytes = cache.computePageFingerprintFromDigestsCounted(
         options.target_name,
@@ -3907,19 +3925,22 @@ fn fingerprintPage(
             .relation_material = relation_material,
             .output_profile = if (options.output_profile == .html) "" else options.output_profile.jsonName(),
             .head_material = head_material,
+            .doclink_digest = doclink_digest,
         },
         layout_digest,
         nav_material,
         theme_digest,
         &fp_hashed,
     );
+    const harvest_key = cache.composeHeadingHarvestKey(content_digest, doclink_digest);
     const hex = try fingerprintHex(fp_bytes, gpa);
     return .{
         .hex = hex,
         .content_digest = content_digest,
+        .harvest_key = harvest_key,
         .body_offset = body_offset,
         .line_base = fail_line_base,
-        .hashed = content_hashed + fp_hashed,
+        .hashed = content_hashed + fp_hashed + doclink_hashed,
     };
 }
 
@@ -4083,8 +4104,8 @@ fn computeFingerprintsAndDirty(
         gpa.free(fingerprints);
     }
 
-    const content_digests = try gpa.alloc([32]u8, db.len());
-    errdefer gpa.free(content_digests);
+    const harvest_keys = try gpa.alloc(cache.HeadingHarvestKey, db.len());
+    errdefer gpa.free(harvest_keys);
 
     const is_dirty = try gpa.alloc(bool, db.len());
     @memset(is_dirty, false);
@@ -4179,7 +4200,7 @@ fn computeFingerprintsAndDirty(
             &page_fragment_hits[page_idx],
         );
         fingerprints[page_idx] = fp.hex;
-        content_digests[page_idx] = fp.content_digest;
+        harvest_keys[page_idx] = fp.harvest_key;
         page_body_offsets[page_idx] = fp.body_offset;
         page_line_bases[page_idx] = fp.line_base;
         if (options.timings) |t| {
@@ -4225,7 +4246,7 @@ fn computeFingerprintsAndDirty(
 
     return .{
         .fingerprints = fingerprints,
-        .content_digests = content_digests,
+        .harvest_keys = harvest_keys,
         .is_dirty = is_dirty,
         .verified_outputs = verified_outputs,
         .page_fragment_hits = page_fragment_hits,
@@ -5243,14 +5264,14 @@ fn runHeadingHarvest(
     shared: *const SharedCompileState,
     site: *const FrozenSite,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest),
-    content_digests: ?[]const [32]u8,
+    harvest_keys: ?[]const cache.HeadingHarvestKey,
     page_fragment_hits: ?[]const std.ArrayList(wikilink.IdLoc),
     include_cache: ?*include_mod.IncludeCache,
 ) !HeadingIndexes {
     // Heading id index for wiki `[[entity#heading]]` (Oliver-rendered ids only;
     // only pages that are fragment targets are rendered for the index).
-    // Incremental: reuse shared per-page content digests as harvest keys (#1216)
-    // so unchanged targets skip Oliver rendering without rehashing bytes (#58).
+    // Incremental: reuse resolution-aware harvest keys so unchanged targets
+    // skip Oliver rendering without rehashing bytes (#58).
     const prior_harvest: ?*const ParsedHeadingHarvest = if (parsed_heading_harvest) |*ph| &ph.value else null;
     if (options.timings) |t| t.start(.heading_harvest);
     const heading_built = try buildSiteHeadingIndex(
@@ -5262,7 +5283,7 @@ fn runHeadingHarvest(
         shared,
         options.input_format,
         prior_harvest,
-        content_digests,
+        harvest_keys,
         page_fragment_hits,
         options.timings,
         options.diagnostics,
@@ -5493,7 +5514,7 @@ fn compilePagesInner(
         shared,
         site,
         cache_state.parsed_heading_harvest,
-        if (options.incremental) fp_plan.content_digests else null,
+        if (options.incremental) fp_plan.harvest_keys else null,
         fp_plan.page_fragment_hits,
         &include_cache,
     );
