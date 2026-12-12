@@ -26,6 +26,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
+const hash_util = @import("digest.zig");
 const output_cleanup = @import("output_cleanup.zig");
 const unicode_caseless = @import("unicode_caseless.zig");
 
@@ -259,12 +260,14 @@ pub fn readPriorKindPaths(
 }
 
 pub const PriorCleanupPaths = struct {
+    inventory: ?artifact_inventory.Inventory = null,
     static_paths: [][]const u8 = &.{},
     feed_paths: [][]const u8 = &.{},
 
     pub fn deinit(self: *PriorCleanupPaths, gpa: std.mem.Allocator) void {
         freePriorStaticPaths(gpa, self.static_paths);
         freePriorStaticPaths(gpa, self.feed_paths);
+        if (self.inventory) |*inventory| inventory.deinit();
         self.* = .{};
     }
 };
@@ -280,7 +283,7 @@ pub fn readPriorCleanupPathsCounted(
     target_name: []const u8,
     output_reads_counter: ?*u64,
 ) !PriorCleanupPaths {
-    var file = dist_dir.openFile(io, artifact_inventory.output_path, .{}) catch
+    var file = output_cleanup.openFileConfined(io, dist_dir, artifact_inventory.output_path) catch
         return .{};
     defer file.close(io);
     if (output_reads_counter) |c| c.* += 1;
@@ -291,7 +294,7 @@ pub fn readPriorCleanupPathsCounted(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
-    defer inventory.deinit();
+    errdefer inventory.deinit();
 
     var static_paths: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -320,6 +323,7 @@ pub fn readPriorCleanupPathsCounted(
         }
     }
     return .{
+        .inventory = inventory,
         .static_paths = try static_paths.toOwnedSlice(gpa),
         .feed_paths = try feed_paths.toOwnedSlice(gpa),
     };
@@ -366,11 +370,13 @@ pub fn freePriorStaticPaths(gpa: std.mem.Allocator, paths: [][]const u8) void {
 /// are already gone; ordinary deletion errors are swallowed so a successful
 /// commit is not rolled back by a cleanup hiccup, while an unsafe parent chain
 /// fails loudly instead of making publication evidence silently green.
-pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_paths: [][]const u8, current_outputs: *output_cleanup.CurrentOutputs) !void {
-    if (prior_paths.len == 0) return;
+pub fn scrubStaleStaticFiles(io: Io, gpa: std.mem.Allocator, dist_dir: Io.Dir, prior_cleanup: *const PriorCleanupPaths, current_outputs: *output_cleanup.CurrentOutputs) !void {
+    if (prior_cleanup.static_paths.len == 0) return;
 
-    for (prior_paths) |path| {
+    const inventory = if (prior_cleanup.inventory) |*inventory| inventory else null;
+    for (prior_cleanup.static_paths) |path| {
         if (try current_outputs.conflicts(io, gpa, dist_dir, path)) continue;
+        if (!try output_cleanup.priorArtifactOwnershipProven(io, dist_dir, inventory, .static_file, path)) continue;
         output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
             error.FileNotFound => {},
             error.TargetOutputSymlink => return err,
@@ -620,6 +626,44 @@ test "prior cleanup parsing preserves pre-hardening folded ownership" {
     try testing.expectEqualStrings("a.txt", prior.static_paths[1]);
 }
 
+const TestPriorArtifact = struct {
+    path: []const u8,
+    bytes: []const u8,
+};
+
+fn testPriorCleanup(gpa: std.mem.Allocator, artifacts: []const TestPriorArtifact) !PriorCleanupPaths {
+    const records = try gpa.alloc(artifact_inventory.Record, artifacts.len);
+    errdefer gpa.free(records);
+    const paths = try gpa.alloc([]const u8, artifacts.len);
+    for (paths) |*path| path.* = "";
+    errdefer {
+        for (paths) |path| if (path.len > 0) gpa.free(path);
+        gpa.free(paths);
+    }
+    for (artifacts, 0..) |artifact, index| {
+        records[index] = .{
+            .path = artifact.path,
+            .kind = .static_file,
+            .producer = "static-files",
+            .required = true,
+            .status = .committed,
+            .bytes = artifact.bytes.len,
+            .sha256 = hash_util.hexDigest(hash_util.hashBytes(artifact.bytes)),
+            .format_version = null,
+        };
+        paths[index] = try gpa.dupe(u8, artifact.path);
+    }
+    return .{
+        .inventory = .{
+            .gpa = gpa,
+            .target = "public",
+            .records = records,
+            .owns_strings = false,
+        },
+        .static_paths = paths,
+    };
+}
+
 test "scrub preserves live aliases while cleaning distinct legacy files" {
     const io = testing.io;
     const gpa = testing.allocator;
@@ -634,7 +678,12 @@ test "scrub preserves live aliases while cleaning distinct legacy files" {
     if (!case_variants_alias) {
         try tmp.dir.writeFile(io, .{ .sub_path = "A.txt", .data = "stale" });
     }
-    var prior = [_][]const u8{ "A.txt", "a.txt" };
+    const prior_artifacts = [_]TestPriorArtifact{
+        .{ .path = "A.txt", .bytes = "stale" },
+        .{ .path = "a.txt", .bytes = "current" },
+    };
+    var prior = try testPriorCleanup(gpa, &prior_artifacts);
+    defer prior.deinit(gpa);
     const current = [_][]const u8{"a.txt"};
     var current_outputs = output_cleanup.CurrentOutputs.init(&current);
     defer current_outputs.deinit(gpa);
@@ -662,7 +711,11 @@ test "scrub rejects a symlinked parent and preserves the outside victim" {
         else => return err,
     };
 
-    var prior = [_][]const u8{"dir/legacy.txt"};
+    const prior_artifacts = [_]TestPriorArtifact{
+        .{ .path = "dir/legacy.txt", .bytes = victim_bytes },
+    };
+    var prior = try testPriorCleanup(gpa, &prior_artifacts);
+    defer prior.deinit(gpa);
     var current_outputs = output_cleanup.CurrentOutputs.init(&.{});
     defer current_outputs.deinit(gpa);
     try testing.expectError(

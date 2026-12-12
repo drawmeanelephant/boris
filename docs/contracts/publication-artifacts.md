@@ -102,8 +102,12 @@ order, path separators, and lowercase digest encoding are deterministic.
 Strict parsing applies to current inventory evidence. A narrower migration
 compatibility parser may read a prior committed inventory under the byte-exact
 path rules accepted before portable-key hardening solely to recover prior
-static-file/RSS cleanup ownership; it never validates current evidence and
-never permits newly produced colliding outputs.
+html-page/static-file/RSS/sitemap cleanup ownership; it never validates
+current evidence and never permits newly produced colliding outputs. Even a
+successful migration parse is only ownership evidence, not deletion authority:
+cleanup must still match the record's canonical kind/producer, exact byte count
+and SHA-256 against the confined live candidate, and the current-output
+runtime-conflict decision before deleting or moving anything.
 
 ## Authoritative collection
 

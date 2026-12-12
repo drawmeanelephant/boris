@@ -799,6 +799,77 @@ test "standard-site limited cleanup preserves a static handoff" {
     try std.testing.expectEqualStrings("limited\n", owner);
 }
 
+test "standard-site limited cleanup preserves foreign replacement bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standard-site-foreign-bytes", .{tmp.sub_path});
+
+    try writeTreeFile(io, work, "layout.html", "<html><head>{{head}}</head><body>{{content}}</body></html>");
+    try writeTreeFile(io, work, "content/index.md",
+        \\---
+        \\title: Home
+        \\published_at: 2026-08-15T00:00:00Z
+        \\summary: The front page.
+        \\---
+        \\# Home
+        \\
+    );
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const layout_path = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const page_inputs = [_]standard_site.PageInput{.{
+        .entity_id = "index",
+        .output_path = "index.html",
+        .title = "Home",
+        .status = .published,
+        .published_at = "2026-08-15T00:00:00Z",
+        .summary = "The front page.",
+    }};
+
+    var root_fixture = try VerificationFixture.init(gpa, "", &page_inputs);
+    defer root_fixture.deinit(gpa);
+    const root_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &root_fixture.surfaces,
+        .projection = &root_fixture.projection,
+    };
+    var limited_fixture = try VerificationFixture.init(gpa, "/docs", &page_inputs);
+    defer limited_fixture.deinit(gpa);
+    const limited_ctx: standard_site_emit.VerificationContext = .{
+        .surfaces = &limited_fixture.surfaces,
+        .projection = &limited_fixture.projection,
+    };
+
+    _ = try compile.compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &root_ctx,
+    });
+
+    const foreign_bytes = "Foreign deployment bytes\n";
+    try writeTreeFile(io, work, "dist/.well-known/site.standard.publication", foreign_bytes);
+    _ = try compile.compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+        .standard_site_verification = &limited_ctx,
+    });
+
+    const after = try readTargetPayload(io, gpa, dist, standard_site.well_known_path);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(foreign_bytes, after);
+}
+
 test "standard-site emitted well-known rejects a simultaneous static producer" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

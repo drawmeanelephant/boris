@@ -138,9 +138,15 @@ bytes as a sideband artifact (`_boris/proof/standard-site-well-known.txt`) and
 reports the limitation.
 
 The build also stages a compiler-owned ownership marker
-(`_boris/proof/standard-site.owner`, bytes `emitted\n` or `limited\n`) so a
-later limited build removes only the decoy well-known file it emitted itself;
-a current static/passthrough producer at that path is preserved instead. A
+(`_boris/proof/standard-site.owner`, bytes `emitted\n` or `limited\n`). The
+marker is only a hint: a later limited build removes the prior well-known file
+only when that marker says `emitted`, the confined target file still exactly
+equals the deterministic publication AT-URI bytes produced from the same
+current projection identity, and the shared current-output/runtime-conflict
+decision does not protect it. A current static/passthrough producer at that
+path is preserved instead, as is any file whose bytes were replaced. If the
+publication identity itself changed, the old decoy cannot be proven
+compiler-owned by this chain and is left in place rather than guessed at. A
 corrupt marker fails closed. The marker carries no identity, timestamp, or
 host data. The marker, sideband, verification report, and emitted well-known
 file are current evidence/output artifacts for stale-cleanup ownership while

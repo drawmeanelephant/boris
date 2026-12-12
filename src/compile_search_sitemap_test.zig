@@ -1023,3 +1023,90 @@ test "sitemap ownership backup rejects a symlinked parent and preserves the outs
     defer gpa.free(victim_after);
     try std.testing.expectEqualStrings(victim_bytes, victim_after);
 }
+
+test "corrupt sitemap ownership marker cannot move foreign or current output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    const scenarios = [_][]const u8{ "aitemap.xml", "index.html" };
+    for (scenarios, 0..) |marker_path, scenario_index| {
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/corrupt-sitemap-marker-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layout.html", "{{content}}");
+        try writeTreeFile(io, work, "content/index.md", "Home\n");
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const layout = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+
+        _ = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .incremental = true,
+            .quiet = true,
+            .sitemap_path = "sitemap.xml",
+            .site_url = "https://example.test",
+        });
+
+        const victim_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist, marker_path });
+        if (std.mem.eql(u8, marker_path, "aitemap.xml")) {
+            try cwd.writeFile(io, .{ .sub_path = victim_path, .data = "Foreign deployment XML\n" });
+        }
+        const victim_before = try readFileAlloc(io, cwd, victim_path, gpa);
+        defer gpa.free(victim_before);
+
+        const ownership_path = try std.fmt.allocPrint(a, "{s}/.boris-cache/sitemap-output-path", .{dist});
+        const corrupted = try std.fmt.allocPrint(a, "{s}\n", .{marker_path});
+        try cwd.writeFile(io, .{ .sub_path = ownership_path, .data = corrupted });
+
+        _ = try compileHtmlSite(io, gpa, .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = layout,
+            .incremental = true,
+            .quiet = true,
+            .sitemap_path = "new.xml",
+            .site_url = "https://example.test",
+        });
+
+        const victim_after = try readFileAlloc(io, cwd, victim_path, gpa);
+        defer gpa.free(victim_after);
+        try std.testing.expectEqualStrings(victim_before, victim_after);
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/sitemap.xml", .{dist}), .{});
+        try cwd.access(io, try std.fmt.allocPrint(a, "{s}/new.xml", .{dist}), .{});
+    }
+
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/genuine-sitemap-move-control", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+    try writeTreeFile(io, work, "layout.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const layout = try std.fmt.allocPrint(a, "{s}/layout.html", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "sitemap.xml",
+        .site_url = "https://example.test",
+    });
+    _ = try compileHtmlSite(io, gpa, .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout,
+        .incremental = true,
+        .quiet = true,
+        .sitemap_path = "new.xml",
+        .site_url = "https://example.test",
+    });
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/sitemap.xml", .{dist}), .{}));
+    try cwd.access(io, try std.fmt.allocPrint(a, "{s}/new.xml", .{dist}), .{});
+}

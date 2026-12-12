@@ -12,18 +12,19 @@
 const std = @import("std");
 const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
+const hash_util = @import("digest.zig");
 
 fn validateCleanupPath(path: []const u8) !void {
     if (!artifact_inventory.validateRelativePath(path)) return error.InvalidArtifactPath;
 }
 
-fn openExistingChildDirNoFollow(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
+fn openExistingChildDirNoFollow(io: Io, parent: Io.Dir, name: []const u8, iterate: bool) !Io.Dir {
     const st = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.NotDir => return error.TargetOutputSymlink,
         else => return err,
     };
     if (st.kind != .directory) return error.TargetOutputSymlink;
-    return parent.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    return parent.openDir(io, name, .{ .follow_symlinks = false, .iterate = iterate }) catch |err| switch (err) {
         error.NotDir, error.SymLinkLoop => return error.TargetOutputSymlink,
         else => return err,
     };
@@ -48,12 +49,39 @@ fn openParentNoFollow(io: Io, root: Io.Dir, path: []const u8) !OpenedParent {
 
     var it = std.mem.splitScalar(u8, parent_rel, '/');
     while (it.next()) |component| {
-        const child = try openExistingChildDirNoFollow(io, current, component);
+        const child = try openExistingChildDirNoFollow(io, current, component, false);
         if (owned) current.close(io);
         current = child;
         owned = true;
     }
     return .{ .dir = current, .owned = owned };
+}
+
+/// Open the directory at `path` beneath `root` without following a symlink at
+/// any component, including the leaf. A symlink or non-directory component
+/// surfaces as `error.TargetOutputSymlink`; missing components surface as
+/// `error.FileNotFound`.
+pub fn openDirConfined(io: Io, root: Io.Dir, path: []const u8, iterate: bool) !Io.Dir {
+    try validateCleanupPath(path);
+
+    var component_count: usize = 0;
+    var count_it = std.mem.splitScalar(u8, path, '/');
+    while (count_it.next()) |_| component_count += 1;
+
+    var current = root;
+    var owned = false;
+    errdefer if (owned) current.close(io);
+
+    var it = std.mem.splitScalar(u8, path, '/');
+    var index: usize = 0;
+    while (it.next()) |component| : (index += 1) {
+        const child = try openExistingChildDirNoFollow(io, current, component, iterate and index + 1 == component_count);
+        if (owned) current.close(io);
+        current = child;
+        owned = true;
+    }
+    if (!owned) return error.InvalidArtifactPath;
+    return current;
 }
 
 /// Stat `path` beneath `root` without following a symlink at any existing
@@ -62,6 +90,111 @@ pub fn statFileConfined(io: Io, root: Io.Dir, path: []const u8) !Io.File.Stat {
     var parent = try openParentNoFollow(io, root, path);
     defer parent.close(io);
     return parent.dir.statFile(io, std.fs.path.basenamePosix(path), .{ .follow_symlinks = false });
+}
+
+/// Open the regular file at `path` beneath `root` after opening every parent
+/// component with no-follow semantics. The leaf itself is opened with
+/// no-follow and, where supported, resolve-beneath semantics.
+pub fn openFileConfined(io: Io, root: Io.Dir, path: []const u8) !Io.File {
+    var parent = try openParentNoFollow(io, root, path);
+    defer parent.close(io);
+    return parent.dir.openFile(io, std.fs.path.basenamePosix(path), .{
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    });
+}
+
+/// Read a confined file into memory. Callers choose this only for bounded
+/// metadata paths whose format already enforces its own size limit.
+pub fn readFileAllocConfined(io: Io, root: Io.Dir, path: []const u8, gpa: std.mem.Allocator) ![]u8 {
+    var file = try openFileConfined(io, root, path);
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(gpa, .unlimited);
+}
+
+/// Return true only when the confined target file is a regular file whose
+/// exact size and SHA-256 match the prior canonical artifact record. A missing
+/// file, wrong type, wrong size, or wrong digest is not ownership evidence.
+pub fn fileMatchesDigestConfined(
+    io: Io,
+    root: Io.Dir,
+    path: []const u8,
+    expected_bytes: usize,
+    expected_sha256: [64]u8,
+) !bool {
+    const st = statFileConfined(io, root, path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (st.kind != .file) return false;
+    const actual_bytes = std.math.cast(usize, st.size) orelse return false;
+    if (actual_bytes != expected_bytes) return false;
+
+    var file = openFileConfined(io, root, path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+
+    var reader_buffer: [64 * 1024]u8 = undefined;
+    var input_buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &reader_buffer);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    while (true) {
+        const count = try reader.interface.readSliceShort(&input_buffer);
+        if (count == 0) break;
+        hasher.update(input_buffer[0..count]);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.mem.eql(u8, &hash_util.hexDigest(digest), &expected_sha256);
+}
+
+/// Find a committed record for `path` of exactly `kind` in a parsed canonical
+/// inventory. The parser has already enforced kind/producer agreement.
+pub fn committedArtifactRecord(
+    inventory: *const artifact_inventory.Inventory,
+    kind: artifact_inventory.Kind,
+    path: []const u8,
+) ?artifact_inventory.Record {
+    for (inventory.records) |record| {
+        if (record.kind == kind and record.status == .committed and std.mem.eql(u8, record.path, path)) return record;
+    }
+    return null;
+}
+
+/// Verify that the live target bytes still match a committed inventory record.
+/// This is the shared corroboration step for all prior-run deletion authority.
+pub fn artifactRecordMatchesTargetFile(io: Io, root: Io.Dir, record: artifact_inventory.Record) !bool {
+    if (record.status != .committed) return false;
+    return fileMatchesDigestConfined(io, root, record.path, record.bytes, record.sha256);
+}
+
+/// Verify exact compiler-generated bytes at a confined target path. Used where
+/// a fixed artifact has no independent inventory record but the current run can
+/// still reproduce the only bytes Boris would have emitted for the same identity.
+pub fn fileBytesMatchConfined(io: Io, root: Io.Dir, path: []const u8, expected: []const u8) !bool {
+    return fileMatchesDigestConfined(io, root, path, expected.len, hash_util.hexDigest(hash_util.hashBytes(expected)));
+}
+
+/// Decide whether prior inventory evidence proves that `path` is still the
+/// exact compiler-produced artifact it claims. Ownership evidence problems are
+/// fail-closed non-authority; unsafe parent traversal remains loud because it
+/// means cleanup cannot even inspect the committed target safely.
+pub fn priorArtifactOwnershipProven(
+    io: Io,
+    root: Io.Dir,
+    inventory: ?*const artifact_inventory.Inventory,
+    kind: artifact_inventory.Kind,
+    path: []const u8,
+) !bool {
+    const inv = inventory orelse return false;
+    const record = committedArtifactRecord(inv, kind, path) orelse return false;
+    return artifactRecordMatchesTargetFile(io, root, record) catch |err| switch (err) {
+        error.TargetOutputSymlink => return err,
+        else => return false,
+    };
 }
 
 /// Delete the file at `path` beneath `root` through a parent directory handle

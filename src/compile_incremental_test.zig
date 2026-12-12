@@ -3801,6 +3801,136 @@ test "incremental cleanup rejects inconsistent manifest output authority" {
     }
 }
 
+test "incremental cleanup preserves foreign replacement bytes at a retired page path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/retired-page-foreign-bytes", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "content/retired.md", "Retired\n");
+    try writeTreeFile(io, work, "content/genuine.md", "Genuine\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .incremental = true,
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/retired.md", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/genuine.md", .{work}));
+    const foreign_bytes = "Foreign deployment replacement\n";
+    try writeTreeFile(io, work, "dist/retired.html", foreign_bytes);
+
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const retired_after = try readFileAlloc(io, cwd, try std.fmt.allocPrint(a, "{s}/dist/retired.html", .{work}), gpa);
+    defer gpa.free(retired_after);
+    try std.testing.expectEqualStrings(foreign_bytes, retired_after);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/dist/genuine.html", .{work}), .{}));
+}
+
+test "incremental cleanup preserves foreign replacement bytes at a retired static path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/retired-static-foreign-bytes", .{tmp.sub_path});
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+    try writeTreeFile(io, work, "content/index.md", "Home\n");
+    try writeTreeFile(io, work, "static/retired.txt", "Retired static\n");
+    try writeTreeFile(io, work, "static/genuine.txt", "Genuine static\n");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+    const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+    const options: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+        .static_dir = try std.fmt.allocPrint(a, "{s}/static", .{work}),
+        .incremental = true,
+        .quiet = true,
+    };
+    _ = try compileHtmlSite(io, gpa, options);
+
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/retired.txt", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/static/genuine.txt", .{work}));
+    const foreign_bytes = "Foreign static replacement\n";
+    try writeTreeFile(io, work, "dist/retired.txt", foreign_bytes);
+
+    _ = try compileHtmlSite(io, gpa, options);
+
+    const retired_after = try readFileAlloc(io, cwd, try std.fmt.allocPrint(a, "{s}/dist/retired.txt", .{work}), gpa);
+    defer gpa.free(retired_after);
+    try std.testing.expectEqualStrings(foreign_bytes, retired_after);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(a, "{s}/dist/genuine.txt", .{work}), .{}));
+}
+
+test "cache scrub rejects a symlinked cache root in incremental and full rebuilds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const a = paths.allocator();
+
+    for ([_]bool{ true, false }, 0..) |incremental_mode, scenario_index| {
+        const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/cache-root-symlink-{d}", .{ tmp.sub_path, scenario_index });
+        try cwd.createDirPath(io, work);
+        try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
+        try writeTreeFile(io, work, "content/index.md", "Home\n");
+
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
+        var options: CompileOptions = .{
+            .content_root = content,
+            .dist_dir = dist,
+            .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
+            .incremental = true,
+            .quiet = true,
+        };
+        _ = try compileHtmlSite(io, gpa, options);
+
+        try cwd.deleteTree(io, try std.fmt.allocPrint(a, "{s}/.boris-cache", .{dist}));
+        const victim_hex = try std.fmt.allocPrint(a, "{s}/victim-cache/0123456789abcdef", .{work});
+        const victim_tmp = try std.fmt.allocPrint(a, "{s}/victim-cache/worker.tmp", .{work});
+        try writeTreeFile(io, work, "victim-cache/0123456789abcdef", "hex\n");
+        try writeTreeFile(io, work, "victim-cache/worker.tmp", "tmp\n");
+        try writeTreeFile(io, work, "victim-cache/keep.txt", "keep\n");
+        cwd.symLink(io, "../victim-cache", try std.fmt.allocPrint(a, "{s}/.boris-cache", .{dist}), .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+
+        options.incremental = incremental_mode;
+        try std.testing.expectError(error.TargetOutputSymlink, compileHtmlSite(io, gpa, options));
+        const hex_after = try readFileAlloc(io, cwd, victim_hex, gpa);
+        defer gpa.free(hex_after);
+        try std.testing.expectEqualStrings("hex\n", hex_after);
+        const tmp_after = try readFileAlloc(io, cwd, victim_tmp, gpa);
+        defer gpa.free(tmp_after);
+        try std.testing.expectEqualStrings("tmp\n", tmp_after);
+    }
+}
+
 test "full rebuild scan preserves current output aliased by a case rename" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
