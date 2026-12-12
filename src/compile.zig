@@ -57,6 +57,7 @@ const timings = @import("timings.zig");
 const compile_stage = @import("compile_stage.zig");
 const compile_cache = @import("compile_cache.zig");
 const compile_heading = @import("compile_heading.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const head_metadata = @import("head_metadata.zig");
 const rss = @import("rss.zig");
 const image_dimensions = @import("image_dimensions.zig");
@@ -3478,16 +3479,20 @@ fn prepareThemeMaterial(
 const IncrementalCacheState = struct {
     manifest_bytes: ?[]u8 = null,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest) = null,
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest) = null,
     heading_harvest_bytes: ?[]u8 = null,
     parsed_heading_harvest: ?std.json.Parsed(ParsedHeadingHarvest) = null,
 
     fn deinit(self: *IncrementalCacheState, gpa: std.mem.Allocator) void {
         if (self.parsed_heading_harvest) |ph| ph.deinit();
         if (self.heading_harvest_bytes) |hb| gpa.free(hb);
+        if (self.legacy_v6_manifest) |lm| lm.deinit();
         if (self.parsed_manifest) |pm| pm.deinit();
         if (self.manifest_bytes) |mb| gpa.free(mb);
     }
 };
+
+const legacy_v6_cache_format_version = "boris-cache-v6-content-digest";
 
 fn loadIncrementalCacheState(
     io: Io,
@@ -3505,6 +3510,8 @@ fn loadIncrementalCacheState(
             // Reject pre-P3.3 or foreign manifests so fingerprints cannot be misread.
             if (std.mem.eql(u8, pm.value.format_version, cache.CACHE_FORMAT_VERSION)) {
                 state.parsed_manifest = pm;
+            } else if (std.mem.eql(u8, pm.value.format_version, legacy_v6_cache_format_version)) {
+                state.legacy_v6_manifest = pm;
             } else {
                 pm.deinit();
             }
@@ -5135,6 +5142,52 @@ fn publishStandardSiteReport(
     try standard_site_emit.writeReport(io, dist_dir, report_json);
 }
 
+fn cacheEntryHexFieldWellFormed(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |byte| {
+        if (!((byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn cacheEntryOutputPathIsConsistent(entry: ParsedCacheEntry) bool {
+    if (!identity.validateEntityId(entry.entity_id)) return false;
+    if (entry.output_path.len != entry.entity_id.len + ".html".len) return false;
+    if (!std.mem.startsWith(u8, entry.output_path, entry.entity_id)) return false;
+    return std.mem.endsWith(u8, entry.output_path, ".html");
+}
+
+fn legacyV6RetirementCandidateWellFormed(entry: ParsedCacheEntry) bool {
+    if (!cacheEntryOutputPathIsConsistent(entry)) return false;
+    if (!artifact_inventory.validateRelativePath(entry.output_path)) return false;
+    if (!cacheEntryHexFieldWellFormed(entry.fingerprint)) return false;
+    if (!cacheEntryHexFieldWellFormed(entry.output_digest)) return false;
+    return entry.output_size != 0;
+}
+
+fn legacyV6InventoryRecordCorroboratesEntry(entry: ParsedCacheEntry, record: artifact_inventory.Record) bool {
+    const record_bytes = std.math.cast(u64, record.bytes) orelse return false;
+    if (entry.output_size != record_bytes) return false;
+    return std.mem.eql(u8, entry.output_digest, &record.sha256);
+}
+
+fn mayDeleteLegacyV6RetirementCandidate(
+    io: Io,
+    gpa: std.mem.Allocator,
+    dist_dir: Io.Dir,
+    victim_selection: *output_cleanup.CleanupVictimSelection,
+    entry: ParsedCacheEntry,
+) !bool {
+    if (!legacyV6RetirementCandidateWellFormed(entry)) return false;
+    const inventory = victim_selection.prior_inventory orelse return false;
+    const record = output_cleanup.committedArtifactRecord(inventory, .html_page, entry.output_path) orelse return false;
+    if (!legacyV6InventoryRecordCorroboratesEntry(entry, record)) return false;
+    return victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false,
+    };
+}
+
 fn cleanupStaleOutputs(
     io: Io,
     gpa: std.mem.Allocator,
@@ -5145,7 +5198,10 @@ fn cleanupStaleOutputs(
     content_assets: *const content_asset.SiteAssetInventory,
     theme_root: []const u8,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
+    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
     static_entries: []const static_files.Entry,
+    prior_inventory: ?*const artifact_inventory.Inventory,
+    current_cleanup_paths: []const []const u8,
 ) !void {
     // Live page-output set for this build. Shared by stale cleanup AND the theme
     // scrub below, so a page published under `assets/` is never mistaken for an
@@ -5163,6 +5219,15 @@ fn cleanupStaleOutputs(
             if (!live_paths.contains(entry.output_path)) {
                 dist_dir.deleteFile(io, entry.output_path) catch {};
             }
+        }
+    } else if (legacy_v6_manifest) |lm| {
+        var current_outputs = output_cleanup.CurrentOutputs.init(current_cleanup_paths);
+        defer current_outputs.deinit(gpa);
+        var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
+        for (lm.value.entries) |entry| {
+            if (live_paths.contains(entry.output_path)) continue;
+            if (!try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, &victim_selection, entry)) continue;
+            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch {};
         }
     } else if (!options.incremental) {
         // Full rebuild: remove html outputs under dist that are not in this build.
@@ -5619,6 +5684,7 @@ fn compilePagesInner(
     else
         .{};
     defer prior_cleanup.deinit(gpa);
+    const prior_inventory: ?*const artifact_inventory.Inventory = if (prior_cleanup.inventory) |*inventory| inventory else null;
 
     var committed_via_fresh_dir = false;
     if (fresh_target) {
@@ -5678,7 +5744,7 @@ fn compilePagesInner(
     defer current_cleanup_paths.deinit(gpa);
     try current_cleanup_paths.ensureTotalCapacity(
         gpa,
-        db.len() + theme_bundle.assets.len + current_asset_count + static_entries.len + 2,
+        db.len() + theme_bundle.assets.len + current_asset_count + static_entries.len + artifact_inventory.reserved_paths.len + 3,
     );
     for (db.items()) |p| current_cleanup_paths.appendAssumeCapacity(p.output_path);
     for (theme_bundle.assets) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
@@ -5688,6 +5754,8 @@ fn compilePagesInner(
     for (static_entries) |a| current_cleanup_paths.appendAssumeCapacity(a.rel_path);
     if (options.sitemap_path) |s| current_cleanup_paths.appendAssumeCapacity(s);
     if (options.feed) |feed| current_cleanup_paths.appendAssumeCapacity(feed.path);
+    current_cleanup_paths.appendAssumeCapacity(search_index.output_path);
+    for (artifact_inventory.reserved_paths) |path| current_cleanup_paths.appendAssumeCapacity(path);
 
     for (prior_cleanup.feed_paths) |path| {
         // Do not remove a route that another current producer now owns or a
@@ -5717,7 +5785,7 @@ fn compilePagesInner(
     }
 
     if (!committed_via_fresh_dir) {
-        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, static_entries);
+        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, cache_state.legacy_v6_manifest, static_entries, prior_inventory, current_cleanup_paths.items);
 
         // Drop staging tree (errdefer also cleans on earlier failure).
         if (stage_dir_opt) |d| {
@@ -6024,4 +6092,5 @@ test {
     _ = @import("compile_head_test.zig");
     _ = @import("compile_publication_evidence_test.zig");
     _ = @import("compile_standard_site_test.zig");
+    _ = @import("output_cleanup.zig");
 }

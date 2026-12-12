@@ -1,4 +1,5 @@
 const std = @import("std");
+const hash_util = @import("digest.zig");
 const graph_mod = @import("graph.zig");
 const dependency = @import("dependency.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -67,13 +68,8 @@ fn updateConstantDigest(
 }
 
 /// SHA-256 of published HTML (or any) bytes for content-addressed output freshness.
-pub fn hashBytes(bytes: []const u8) [32]u8 {
-    var hasher = Sha256.init(.{});
-    hasher.update(bytes);
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    return digest;
-}
+pub const hashBytes = hash_util.hashBytes;
+pub const hexDigest = hash_util.hexDigest;
 
 pub const DOCLINK_DIGEST_DOMAIN = "boris-const:doclink-resolution";
 
@@ -125,17 +121,6 @@ pub fn hexHeadingHarvestKey(key: HeadingHarvestKey) [HEADING_HARVEST_KEY_HEX_BYT
     const hex_chars = "0123456789abcdef";
     var out: [HEADING_HARVEST_KEY_HEX_BYTES]u8 = undefined;
     for (key, 0..) |b, i| {
-        out[i * 2] = hex_chars[b >> 4];
-        out[i * 2 + 1] = hex_chars[b & 0x0f];
-    }
-    return out;
-}
-
-/// Lowercase hex encoding of a 32-byte digest (stable, deterministic).
-pub fn hexDigest(digest: [32]u8) [64]u8 {
-    const hex_chars = "0123456789abcdef";
-    var out: [64]u8 = undefined;
-    for (digest, 0..) |b, i| {
         out[i * 2] = hex_chars[b >> 4];
         out[i * 2 + 1] = hex_chars[b & 0x0f];
     }

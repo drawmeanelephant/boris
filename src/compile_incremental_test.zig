@@ -2214,6 +2214,338 @@ test "incremental: prior v4 cache format forces exactly one cold rebuild then re
     try std.testing.expectEqual(@as(usize, 0), warm.pages_written);
 }
 
+test "incremental v6 migration retires inventory-proven page without render reuse" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-retirement-migration", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, gone_output, .{ .follow_symlinks = false }));
+
+    const migrated = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(migrated);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, cache.CACHE_FORMAT_VERSION) != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrated, "gone.html") == null);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const artifacts = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts, "gone.html") == null);
+
+    try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, gone_output, .{ .follow_symlinks = false }));
+}
+
+test "incremental v6 migration preserves unproven and inconsistent candidates" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-unproven-retirement", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const sentinel_output = try std.fmt.allocPrint(gpa, "{s}/owner.txt", .{dist});
+    defer gpa.free(sentinel_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const foreign = "foreign replacement bytes\n";
+    try cwd.writeFile(io, .{ .sub_path = gone_output, .data = foreign });
+    try cwd.writeFile(io, .{ .sub_path = sentinel_output, .data = "deployment owned\n" });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    _ = try compileHtmlSite(io, gpa, opts);
+    const after = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(foreign, after);
+    const sentinel = try readFileAlloc(io, cwd, sentinel_output, gpa);
+    defer gpa.free(sentinel);
+    try std.testing.expectEqualStrings("deployment owned\n", sentinel);
+}
+
+test "incremental v6 migration preserves current static output at a retired page path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-static-handoff", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+    const static_root = try std.fmt.allocPrint(gpa, "{s}/static", .{work});
+    defer gpa.free(static_root);
+    try cwd.createDirPath(io, static_root);
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const static_dir = try std.fmt.allocPrint(gpa, "{s}/static", .{work});
+    defer gpa.free(static_dir);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const static_gone = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{static_dir});
+    defer gpa.free(static_gone);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .static_dir = static_dir,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const prior_bytes = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(prior_bytes);
+    try cwd.writeFile(io, .{ .sub_path = static_gone, .data = prior_bytes });
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    try cwd.deleteFile(io, gone_source);
+
+    _ = try compileHtmlSite(io, gpa, opts);
+    const after = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(prior_bytes, after);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const artifacts = try readFileAlloc(io, cwd, artifacts_path, gpa);
+    defer gpa.free(artifacts);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts, "\"kind\": \"static-file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, artifacts, "gone.html") != null);
+}
+
+test "incremental v6 migration malformed candidates fail closed without breaking compilation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-malformed-retirement", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/badhex.md", "BadHex\n");
+    try writeTreeFile(io, work, "content/badpath.md", "BadPath\n");
+    try writeTreeFile(io, work, "content/badsize.md", "BadSize\n");
+    try writeTreeFile(io, work, "content/wrongdigest.md", "WrongDigest\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 5), (try compileHtmlSite(io, gpa, opts)).pages_written);
+
+    // Record the genuine retired bytes for later comparison, then rewrite the
+    // manifest as v6 with one malformed or inconsistent field per candidate.
+    var genuine: [4][]u8 = undefined;
+    const names = [_][]const u8{ "badhex", "badpath", "badsize", "wrongdigest" };
+    for (names, 0..) |name, i| {
+        const out_path = try std.fmt.allocPrint(gpa, "{s}/{s}.html", .{ dist, name });
+        defer gpa.free(out_path);
+        genuine[i] = try readFileAlloc(io, cwd, out_path, gpa);
+    }
+    defer for (genuine) |bytes| gpa.free(bytes);
+
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    var parsed = try std.json.parseFromSlice(compile_cache.ParsedCacheManifest, gpa, man_current, .{});
+    defer parsed.deinit();
+    for (parsed.value.entries) |*entry| {
+        if (std.mem.eql(u8, entry.entity_id, "badhex")) {
+            entry.output_digest = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        } else if (std.mem.eql(u8, entry.entity_id, "badpath")) {
+            entry.output_path = "badpath2.html";
+        } else if (std.mem.eql(u8, entry.entity_id, "badsize")) {
+            entry.output_size += 1;
+        } else if (std.mem.eql(u8, entry.entity_id, "wrongdigest")) {
+            entry.output_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+        }
+    }
+    parsed.value.format_version = "boris-cache-v6-content-digest";
+    const man_v6 = try std.json.Stringify.valueAlloc(gpa, parsed.value, .{});
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+
+    // Place genuine `badpath` bytes at the bit-flipped path too: even when the
+    // flipped nomination lands on real bytes, entity/path inconsistency must
+    // keep cleanup from treating it as a proven victim.
+    const flipped_output = try std.fmt.allocPrint(gpa, "{s}/badpath2.html", .{dist});
+    defer gpa.free(flipped_output);
+    try cwd.writeFile(io, .{ .sub_path = flipped_output, .data = genuine[1] });
+
+    for (names) |name| {
+        const source_path = try std.fmt.allocPrint(gpa, "{s}/{s}.md", .{ content, name });
+        defer gpa.free(source_path);
+        try cwd.deleteFile(io, source_path);
+    }
+
+    // Compilation itself must stay green: unproven legacy candidates are
+    // preserved fail-closed, never treated as fatal.
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    for (names, 0..) |name, i| {
+        const out_path = try std.fmt.allocPrint(gpa, "{s}/{s}.html", .{ dist, name });
+        defer gpa.free(out_path);
+        const after = try readFileAlloc(io, cwd, out_path, gpa);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(genuine[i], after);
+    }
+    const flipped_after = try readFileAlloc(io, cwd, flipped_output, gpa);
+    defer gpa.free(flipped_after);
+    try std.testing.expectEqualStrings(genuine[1], flipped_after);
+}
+
+test "incremental v6 migration without prior inventory preserves retired page fail-closed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/boris-v6-no-inventory-retirement", .{tmp.sub_path});
+    defer gpa.free(work);
+    try cwd.createDirPath(io, work);
+
+    try writeTreeFile(io, work, "layouts/main.html", "{{content}}\n");
+    try writeTreeFile(io, work, "content/keep.md", "Keep\n");
+    try writeTreeFile(io, work, "content/gone.md", "Retired\n");
+
+    const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
+    defer gpa.free(layout_path);
+    const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
+    defer gpa.free(content);
+    const dist = try std.fmt.allocPrint(gpa, "{s}/dist", .{work});
+    defer gpa.free(dist);
+    const manifest_path = try std.fmt.allocPrint(gpa, "{s}/.boris-cache/manifest.json", .{dist});
+    defer gpa.free(manifest_path);
+    const artifacts_path = try std.fmt.allocPrint(gpa, "{s}/_boris/proof/artifacts.json", .{dist});
+    defer gpa.free(artifacts_path);
+    const gone_output = try std.fmt.allocPrint(gpa, "{s}/gone.html", .{dist});
+    defer gpa.free(gone_output);
+    const gone_source = try std.fmt.allocPrint(gpa, "{s}/gone.md", .{content});
+    defer gpa.free(gone_source);
+    const opts: CompileOptions = .{
+        .content_root = content,
+        .dist_dir = dist,
+        .layout_path = layout_path,
+        .incremental = true,
+        .quiet = true,
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    const genuine = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(genuine);
+    const man_current = try readFileAlloc(io, cwd, manifest_path, gpa);
+    defer gpa.free(man_current);
+    const man_v6 = try std.mem.replaceOwned(u8, gpa, man_current, cache.CACHE_FORMAT_VERSION, "boris-cache-v6-content-digest");
+    defer gpa.free(man_v6);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = man_v6 });
+    // Remove the corroborating inventory: ownership can no longer be proven,
+    // so the candidate must survive even though its live bytes are genuine.
+    try cwd.deleteFile(io, artifacts_path);
+    try cwd.deleteFile(io, gone_source);
+
+    const migration = try compileHtmlSite(io, gpa, opts);
+    try std.testing.expectEqual(@as(usize, 1), migration.pages_written);
+    const after = try readFileAlloc(io, cwd, gone_output, gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(genuine, after);
+}
+
 test "incremental: constant layout and theme digests preserve per-layout invalidation" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

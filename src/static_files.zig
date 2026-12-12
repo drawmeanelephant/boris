@@ -26,6 +26,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const artifact_inventory = @import("artifact_inventory.zig");
+const output_cleanup = @import("output_cleanup.zig");
 const unicode_caseless = @import("unicode_caseless.zig");
 
 pub const Error = error{
@@ -253,12 +254,14 @@ pub fn readPriorKindPaths(
 }
 
 pub const PriorCleanupPaths = struct {
+    inventory: ?artifact_inventory.Inventory = null,
     static_paths: [][]const u8 = &.{},
     feed_paths: [][]const u8 = &.{},
 
     pub fn deinit(self: *PriorCleanupPaths, gpa: std.mem.Allocator) void {
         freePriorStaticPaths(gpa, self.static_paths);
         freePriorStaticPaths(gpa, self.feed_paths);
+        if (self.inventory) |*inventory| inventory.deinit();
         self.* = .{};
     }
 };
@@ -274,7 +277,7 @@ pub fn readPriorCleanupPathsCounted(
     target_name: []const u8,
     output_reads_counter: ?*u64,
 ) !PriorCleanupPaths {
-    var file = dist_dir.openFile(io, artifact_inventory.output_path, .{}) catch
+    var file = output_cleanup.openFileConfined(io, dist_dir, artifact_inventory.output_path) catch
         return .{};
     defer file.close(io);
     if (output_reads_counter) |c| c.* += 1;
@@ -285,7 +288,7 @@ pub fn readPriorCleanupPathsCounted(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
-    defer inventory.deinit();
+    errdefer inventory.deinit();
 
     var static_paths: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -315,6 +318,7 @@ pub fn readPriorCleanupPathsCounted(
         }
     }
     return .{
+        .inventory = inventory,
         .static_paths = try static_paths.toOwnedSlice(gpa),
         .feed_paths = try feed_paths.toOwnedSlice(gpa),
     };

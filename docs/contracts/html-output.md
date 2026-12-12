@@ -451,6 +451,31 @@ re-render. Older manifests with a different `format_version` (including
 `boris-cache-v1-multitarget` through `boris-cache-v6-content-digest`) force a
 single cold rebuild.
 
+A `boris-cache-v6-content-digest` manifest is never eligible for v7 render or
+cache reuse, but a well-formed entry may still nominate a **retirement
+candidate only** during the v6→v7 upgrade. The nomination is not deletion
+authority. Before deleting such a candidate, cleanup must require all of the
+following:
+
+- a validated entity id whose canonical output path is exactly
+  `{entity_id}.html`, plus well-formed v6 fingerprint, byte-count, and digest
+  fields;
+- a `committed` prior artifact-inventory record for the same target-relative
+  path with canonical kind `html-page` and producer `html-render`;
+- agreement between the v6 entry's byte count/digest and that inventory
+  record, then exact agreement between the live file's byte count and SHA-256
+  and the inventory record;
+- no structural or runtime-filesystem conflict with any current output; and
+- confined, no-follow inspection and deletion beneath the target root.
+
+Missing, malformed, inconsistent, digest-mismatched, aliasing, or otherwise
+unproven legacy candidates are preserved fail-closed and do not fail the
+publication merely because ownership cannot be proven. Unrecorded files in the
+target are not scan-selected merely because the cache format changed. Ordinary
+v7 entries remain governed by the current-format cleanup rules; this narrow
+migration rule only prevents the format transition itself from stranding a
+genuinely retired, still inventory-proven page.
+
 Manifest entry shape (deterministic field order; entries follow PageDb order):
 
 ```json
