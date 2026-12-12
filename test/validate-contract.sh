@@ -211,6 +211,32 @@ printf '%s\n' '---' 'title: Missing include' '---' \
 run_invalid_fixture missing-include "${INCLUDE_CONTENT}" EINCLUDEMISSING
 run_invalid_fixture missing-wiki-fragment \
   "docs/contracts/fixtures/wiki-heading-missing/content" EREFERENCEMISSING
+
+# A missing fragment authored inside an include keeps that fragment file as
+# its locus in validate, for both direct and nested transclusion.
+INCLUDE_FRAGMENT_CONTENT="${TMP}/include-fragment-content"
+mkdir -p "${INCLUDE_FRAGMENT_CONTENT}/includes"
+printf '{{include includes/x.md}}\n' >"${INCLUDE_FRAGMENT_CONTENT}/a.md"
+printf '[[a#gone]]\n' >"${INCLUDE_FRAGMENT_CONTENT}/includes/x.md"
+run_invalid_fixture include-wiki-fragment "${INCLUDE_FRAGMENT_CONTENT}" EREFERENCEMISSING
+grep -q 'includes/x.md:1:1' "${TMP}/logs/include-wiki-fragment.stderr"
+if grep -q 'a.md:1:1' "${TMP}/logs/include-wiki-fragment.stderr"; then
+  printf 'validate reported the includer instead of the include fragment\n' >&2
+  exit 1
+fi
+
+NESTED_INCLUDE_FRAGMENT_CONTENT="${TMP}/nested-include-fragment-content"
+mkdir -p "${NESTED_INCLUDE_FRAGMENT_CONTENT}/includes"
+printf '{{include includes/outer.md}}\n' >"${NESTED_INCLUDE_FRAGMENT_CONTENT}/a.md"
+printf '{{include includes/x.md}}\n' >"${NESTED_INCLUDE_FRAGMENT_CONTENT}/includes/outer.md"
+printf '[[a#gone]]\n' >"${NESTED_INCLUDE_FRAGMENT_CONTENT}/includes/x.md"
+run_invalid_fixture nested-include-wiki-fragment "${NESTED_INCLUDE_FRAGMENT_CONTENT}" EREFERENCEMISSING
+grep -q 'includes/x.md:1:1' "${TMP}/logs/nested-include-wiki-fragment.stderr"
+if grep -q 'a.md:1:1' "${TMP}/logs/nested-include-wiki-fragment.stderr"; then
+  printf 'validate reported the includer instead of the nested include fragment\n' >&2
+  exit 1
+fi
+
 run_invalid_fixture bad-component \
   "test/fixtures/component-fail/content" ECOMPONENT
 
