@@ -44,7 +44,7 @@ In a publication profile, the same selection is a `layout_rules` entry
 | `{{asset-url}}` | yes | yes | `assets/css/gallery.css` |
 | `{{page-status}}` | yes | yes | `<body data-status>`; `draft` shows a Draft badge |
 | `{{breadcrumb}}` | yes | no | The index is the root, so a one-item trail adds nothing |
-| `{{children}}` | yes | yes | The grid: each child is a numbered mat tile |
+| `{{children}}` | yes | yes | Numbered links on the front, mat tiles inside albums |
 | `{{metadata}}` | yes | yes | Wall label below the content |
 | `{{tags}}` | yes | yes | Subject chips above the title |
 | `{{parent}}` | yes | no | A back link in the wall label. Trunks emit nothing |
@@ -84,7 +84,7 @@ them.
 
 - To lay out several figures as a grid, wrap them in
   `<div class="gallery-grid">` … `</div>` with blank lines around each
-  figure. The grid fills columns of at least 18rem and stacks on narrow screens.
+  figure. The grid fits columns of at least 18rem and stacks on narrow screens.
 - `srcset`, `sizes`, and `<picture>` are up to you. Raw `<img>` is not
   rewritten or checked by Boris, so write those URLs page-relative by hand.
 

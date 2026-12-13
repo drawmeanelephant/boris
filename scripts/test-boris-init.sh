@@ -240,6 +240,9 @@ for t in "${ARCHETYPES[@]}"; do
         >"$OUT/arch-$t-build.stdout" 2>"$OUT/arch-$t-build.stderr" \
         || fail "archetype $t does not build through its own profile: $(head -3 "$OUT/arch-$t-build.stderr")"
     [[ -f "$OUT/arch-$t/dist/index.html" ]] || fail "archetype $t profile build wrote no index.html"
+    "$ROOT/zig-out/bin/boris" proof verify --html-dir "$OUT/arch-$t/dist" --max-warnings 0 \
+        >"$OUT/arch-$t-proof.stdout" 2>"$OUT/arch-$t-proof.stderr" \
+        || fail "archetype $t failed publication checks: $(head -4 "$OUT/arch-$t-proof.stderr")"
     # A starter's theme is the catalog theme's whole file set, byte for byte:
     # a missing sibling (ACCESSIBILITY.md, an asset) is a dead README link.
     for th in "$OUT/arch-$t/themes/"*/; do
@@ -254,6 +257,28 @@ for f in content/index.md content/guides/getting-started.md content/guides/publi
     cmp -s "$OUT/site/$f" "$OUT/arch-docs/$f" || fail "default init and --type docs differ at $f"
 done
 pass "the default init is --type docs"
+
+note "the samples render through their native inputs"
+guide="$OUT/arch-docs/dist/guides/getting-started.html"
+grep -q 'class="table-viewport"' "$guide" || fail "guide lost its keyboard-scrollable table"
+grep -q '<details class="details"' "$guide" || fail "guide lost its Details example"
+grep -qF '[[index]]' "$guide" || fail "guide example rewrote a literal wiki link"
+garden="$OUT/arch-garden"
+cmp -s "$garden/content/index.assets/sill.svg" "$garden/dist/index.assets/sill.svg" \
+    || fail "garden illustration did not publish byte-identically"
+for page in composition windowsill; do
+    grep -q '<h2 id="in-the-margin">' "$garden/dist/notes/$page.html" \
+        || fail "shared garden fragment missing from $page"
+    grep -q '<a href="trades.html">the exchange</a>' "$garden/dist/notes/$page.html" \
+        || fail "included garden link did not resolve in $page"
+done
+grep -q 'data-relation-kind="depends_on".*href="composition.html"' "$garden/dist/notes/cuttings.html" \
+    || fail "garden dependency backlink missing"
+grep -q '<blockquote>' "$OUT/arch-textile/dist/dispatches/why-textile.html" \
+    || fail "Textile quotation did not render"
+grep -q '<code>bq.</code>' "$OUT/arch-textile/dist/dispatches/why-textile.html" \
+    || fail "Textile inline code did not render"
+pass "docs, shared garden fragments and links, and native Textile"
 
 note "archetype surfaces are honest"
 grep -q '"input_format": "cook"' "$OUT/arch-cookbook/boris.json" \
@@ -276,6 +301,8 @@ grep -q '"target": 4' "$OUT/recipe-scale.json" || fail "recipe-scale did not sca
 # The profile's id:index rule selects a .cook page like any other input.
 K="$OUT/arch-cookbook/dist"
 grep -q 'data-layout="home"' "$K/index.html" || fail "cookbook index does not use the cards home layout"
+grep -q '<a href="../sauces/pepper-oil.html">.*</a> — 1 tbsp' "$K/mains/carbonara.html" \
+    || fail "Cooklang sub-recipe did not render as a measured ingredient"
 deck="$(sed -n '/<section class="home-deck"/,/<\/section>/p' "$K/index.html")"
 grep -q '<nav class="page-children"' <<<"$deck" || fail "cookbook home deck has no {{children}} list"
 for recipe in mains/carbonara mains/pancakes sauces/pepper-oil; do

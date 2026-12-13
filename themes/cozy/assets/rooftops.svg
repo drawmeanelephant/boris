@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 180">
+  <title>After closing time</title>
+  <desc>A crescent moon, a cat on the roof and the last few lit windows in a row of houses.</desc>
+  <path fill="#ffe4a3" d="M310 14a24 24 0 1 0 23 33 26 26 0 0 1-23-33"/>
+  <path stroke="#fff4ce" stroke-width="2" d="M81 67h6m-3-3v6m67-44h4m-2-2v4m66 24h8m-4-4v8m144-29h6m-3-3v6m72 28h7m-3-4v8M39 34h2m126 54h2m101-69h2m-2 54h2m116-18h2m83-37h2"/>
+  <path fill="#527485" d="M0 180v-12h35v-19h24v-20h18v-15h9v15h19v-27h48v26h94V87h43v29h42V85h34V65h47v47h64V85h23v95z"/>
+  <path stroke="#172a41" fill="none" stroke-width="2" d="M0 119q95 55 187-33 117 75 290-3M61 140v40m129-97v95m284-99v95"/>
+  <path fill="#14283c" d="M48 180v-21l47-25 38 18V97l64-41 56 41v41l54-36 39 24V94l63-53 69 53v86z"/>
+  <path fill="#b45c45" d="M137 180v-74l60-40 52 40v74z"/>
+  <path fill="#df9865" d="M137 107h60v73h-60zm113 73v-35l57-35 48 35v35z"/>
+  <path fill="#734551" d="M355 180v-79l54-50 59 52v77z"/>
+  <path fill="#1a2d43" d="M222 87V48h15v51zm-3-38v-6h21v6zm-72 113v-41h16v41zm26 0v-41h16v41zm44 0v-41h16v41zm166-78V42h-13v53zm46 96v-51h19v51zm-52 0v-52h20v52zm-78 0v-36h17v36z"/>
+  <path fill="#ffdf89" d="M149 124h12v20h-12zm26 0h12v20h-12zm44 0h12v20h-12zm83 23h11v20h-11zm79-16h13v25h-13zm17-42h22v20h-22z"/>
+  <path fill="#112335" d="M0 180v-12l69-22 56 22v12zm447 0v-56l53-26v82zM158 81q-5-17 8-22l-1-13 6 5h5l5-6-1 15 5 10z"/>
+  <path stroke="#112335" stroke-width="4" fill="none" stroke-linecap="round" d="M164 75q-21 18-26-4t-14-9"/>
+</svg>

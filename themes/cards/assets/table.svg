@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 290">
+  <title>Sunday still life</title>
+  <desc>A blue striped bowl with two eggs, a pepper mill and a bottle of oil on a checked cloth.</desc>
+  <defs>
+    <pattern id="check" width="44" height="44" patternUnits="userSpaceOnUse" patternTransform="skewX(-26)">
+      <rect width="44" height="44" fill="#fff2d4"/>
+      <path fill="#d35132" opacity=".55" d="M0 0h22v44H0z"/>
+      <path fill="#d35132" opacity=".55" d="M0 0h44v22H0z"/>
+    </pattern>
+  </defs>
+  <path fill="url(#check)" d="m16 235 107-84 304 40-87 85z"/>
+  <ellipse fill="#8e442f" opacity=".7" cx="237" cy="223" rx="158" ry="22"/>
+  <g stroke="#293c31" stroke-width="4" stroke-linejoin="round">
+    <path fill="#a1a142" d="M274 28h33v54q0 13 23 25 15 9 15 28v77q-47 15-109 1v-79q0-18 16-27 22-14 22-25z"/>
+    <path fill="#36563e" d="M275 28h12v64l-24 22v100l-25-3v-83q0-9 20-22l17-14z"/>
+    <path fill="#cd783b" d="M271 17h39v23h-39z"/>
+    <path fill="#fff0ce" d="M257 141q41 5 78-2v53q-44 9-78 3z"/>
+    <path fill="#ca6035" d="M77 205q-3-25 10-34l10-41q-27-28-1-48c27-18 60 10 37 43l-6 5 11 40q15 9 9 35z"/>
+    <path fill="#ecad58" d="M86 126h51v11H86zm-8 47h66v12H78zm23-102h19v8h-19z"/>
+    <ellipse fill="#547c8a" cx="203" cy="185" rx="108" ry="31"/>
+    <path fill="#fff1ca" d="M127 184c-4-36 27-77 49-68 24 10 47 80 0 88-21 3-46-4-49-20z"/>
+    <path fill="#efb76c" d="M195 186c-8-25 38-70 58-60 27 13 26 80-18 82-17 0-33-8-40-22z"/>
+    <path fill="#fff2ce" d="M95 185q99 46 216 0-21 62-80 63h-58q-63-7-78-63z"/>
+    <path fill="none" stroke="#305875" stroke-width="8" d="M106 201q86 40 193 0m-177 21q86 29 160 0"/>
+    <path fill="#66874a" d="M291 185q-16-27 23-30-3 30-23 30zm0-1q9-24-18-26-2 26 18 26z"/>
+    <path fill="none" stroke="#ffefb0" d="M302 57v28q0 13 17 22"/>
+  </g>
+  <path fill="#342b25" d="M362 221a5 5 0 1 0 1 0m15-12a5 5 0 1 0 1 0m-42 21a5 5 0 1 0 1 0m12-21a4 4 0 1 0 1 0m20 26a4 4 0 1 0 1 0"/>
+</svg>
