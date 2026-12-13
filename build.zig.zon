@@ -4,14 +4,11 @@
     .fingerprint = 0x6cd378330da76efc, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        // Oliver #210: punctuation inside braced Cooklang token names
-        // (oliver#209), on top of #205 token-marker termination and nested
-        // delimiter degradation (boris#1123). The shared pin also carries the
-        // HTML 4.01 Strict profile and the Markdown extensions. See
-        // docs/contracts/oliver-renderer.md for the pin and boundary.
+        // Oliver #225 exposes active inline destinations. #227 maps
+        // logical lines back to source bytes. See docs/contracts/oliver-renderer.md.
         .oliver = .{
-            .url = "https://github.com/drawmeanelephant/oliver/archive/0db3d44.tar.gz",
-            .hash = "oliver-1.3.0-LOsZkJgxLwDZ4_BpcnCsj04vJ6Xy_AUg9VqG3pv7F2Qt",
+            .url = "https://github.com/drawmeanelephant/oliver/archive/15b4fec.tar.gz",
+            .hash = "oliver-1.3.0-LOsZkKddLwBydnSD__lPQW-tPc5GLlaeU9bZoxZsLbAn",
         },
         .secp256k1 = .{
             .url = "git+https://github.com/bitcoin-core/secp256k1#6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d",

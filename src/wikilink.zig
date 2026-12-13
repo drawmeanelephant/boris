@@ -12,6 +12,7 @@
 const std = @import("std");
 const graph_mod = @import("graph.zig");
 const identity = @import("identity.zig");
+const doclink = @import("doclink.zig");
 const diag = @import("diag.zig");
 const include_mod = @import("include.zig");
 
@@ -145,18 +146,13 @@ fn lineEndIndex(body: []const u8, i: usize) usize {
     return j;
 }
 
-/// Wiki-link target bytes: the ASCII entity-id alphabet plus any non-ASCII
-/// byte. Entity ids are normative UTF-8 (identity contract, ≤255 bytes) and
-/// the export surfaces already ship them, so the authoring grammar must be
-/// able to express `[[guides/café]]` (#883). The collected id is still
-/// validated by `identity.validateEntityId`, which rejects malformed UTF-8,
-/// whitespace, and URL-significant bytes.
+/// Only wiki delimiters stop the token. The shared identity validator
+/// checks the complete path, including punctuation and UTF-8.
 fn isEntityIdChar(c: u8) bool {
-    return (c >= 'A' and c <= 'Z') or
-        (c >= 'a' and c <= 'z') or
-        (c >= '0' and c <= '9') or
-        c == '/' or c == '_' or c == '-' or c == '.' or
-        c >= 0x80;
+    return switch (c) {
+        '[', ']', '#', '|', '\r', '\n' => false,
+        else => true,
+    };
 }
 
 fn setFail(fail_out: ?*FailInfo, body: []const u8, offset: usize, detail_s: []const u8, locus_s: []const u8) void {
@@ -641,6 +637,7 @@ fn rewriteWithNodeMap(
         try out.append(allocator, '[');
         try appendEscapedMdLabel(&out, allocator, hit.label orelse (node.title orelse node.id));
         try out.appendSlice(allocator, "](");
+        const href_start = out.items.len;
         if (opts.base_url) |base| {
             try out.appendSlice(allocator, base);
             try out.append(allocator, '/');
@@ -654,6 +651,13 @@ fn rewriteWithNodeMap(
         if (hit.fragment) |frag| {
             try out.append(allocator, '#');
             try appendEncodedFragment(&out, allocator, frag);
+        }
+        const href = out.items[href_start..];
+        if (!doclink.bareDestinationSafe(href)) {
+            const quoted = try doclink.formatMarkdownDestination(allocator, href, false) orelse return error.PathError;
+            defer allocator.free(quoted);
+            out.shrinkRetainingCapacity(href_start);
+            try out.appendSlice(allocator, quoted);
         }
         try out.append(allocator, ')');
 
@@ -1080,6 +1084,14 @@ test "rewriteWikiLinks resolves UTF-8 entity ids (#883)" {
     defer gpa.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "[Café](guides/café.html)") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "[[") == null);
+}
+
+test "wiki punctuation does not consume delimiters or bypass identity validation" {
+    var list: std.ArrayList(WikiHit) = .empty;
+    defer list.deinit(std.testing.allocator);
+    for ([_][]const u8{ "[[../x(y]]", "[[x(y?query]]", "[[x(y#|empty]]", "[[x(y|]]", "[[x(y]z]]" }) |body| {
+        try std.testing.expectError(error.ReferenceSyntax, scanWikiLinks(body, std.testing.allocator, &list, null, ""));
+    }
 }
 
 test "scanWikiLinks empty fragment is syntax" {

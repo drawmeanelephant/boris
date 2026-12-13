@@ -1965,7 +1965,7 @@ test "Feature 9 IR: wiki fragment still emits page reference edge only" {
         \\
         \\# Home
         \\
-        \\See [[guides/t#sec]] and [[guides/t]].
+        \\See [[x(y#sec|section]] and [[x(y]].
         \\
         ,
     });
@@ -1973,6 +1973,7 @@ test "Feature 9 IR: wiki fragment still emits page reference edge only" {
         .sub_path = "guides/t.md",
         .data =
         \\---
+        \\id: x(y
         \\title: T
         \\parent: index
         \\---
@@ -1993,7 +1994,7 @@ test "Feature 9 IR: wiki fragment still emits page reference edge only" {
     try std.testing.expect(result.ok);
     try std.testing.expect(result.published_graph_ir);
 
-    // Exactly one reference edge page:index → page:guides/t (fragment ignored for identity).
+    // Exactly one reference edge page:index → page:x(y (fragment ignored for identity).
     var ref_count: usize = 0;
     for (result.edges.items) |e| {
         if (!std.mem.eql(u8, e.kind, "reference")) continue;
@@ -2001,7 +2002,7 @@ test "Feature 9 IR: wiki fragment still emits page reference edge only" {
         try std.testing.expect(e.from.type == .page);
         try std.testing.expectEqualStrings("index", e.from.value);
         try std.testing.expect(e.to.type == .page);
-        try std.testing.expectEqualStrings("guides/t", e.to.value);
+        try std.testing.expectEqualStrings("x(y", e.to.value);
     }
     try std.testing.expectEqual(@as(usize, 1), ref_count);
 }

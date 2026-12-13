@@ -154,6 +154,7 @@ pub fn computeHeadingHarvestIdsDigest(
 /// Compute a deterministic fingerprint for an HTML page from:
 /// - a fixed renderer/cache format version constant
 /// - target configuration identity (name and layout path)
+/// - pinned renderer revision
 /// - normalized page identity (entity_id)
 /// - source bytes
 /// - resolved include dependency bytes, in stable dependency order
@@ -249,6 +250,7 @@ pub const PageExtraMaterials = struct {
 
 /// Compute the deterministic shared digest over a page's heading- and
 /// body-producing inputs:
+/// - pinned renderer revision
 /// - normalized page identity (`entity_id`)
 /// - full source bytes (`source_bytes`)
 /// - resolved transitive include dependency bytes, in stable sorted order
@@ -276,6 +278,10 @@ pub fn computePageContentDigestCounted(
 ) [32]u8 {
     var hasher = Sha256.init(.{});
     var total: u64 = 0;
+
+    const renderer = @import("render.zig").oliver_pin;
+    hasher.update(renderer);
+    total += renderer.len;
 
     updateLen(&hasher, entity_id.len);
     hasher.update(entity_id);
@@ -821,6 +827,7 @@ test "shared content digest tracks heading inputs and stays invariant across lay
         &content_bytes,
     );
     const expected_bytes: u64 =
+        @import("render.zig").oliver_pin.len +
         (8 + "guides/target".len) +
         (8 + "source body".len) +
         (8 + (8 + "inc-a".len) + (8 + "inc-b".len)) +

@@ -1763,7 +1763,7 @@ test "incremental Markdown links keep heading harvest valid for structurally uns
     try cwd.createDirPath(io, work);
 
     try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
-    try writeTreeFile(io, work, "content/t.md", "---\nid: t\n---\n# [l](target.md)\n");
+    try writeTreeFile(io, work, "content/t.md", "---\nid: t\n---\n# [l](target.md)\n\nIf a < b, [see](target.md).\n\n    [example](target.md)\n");
     try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
     try writeTreeFile(io, work, "content/ref.md", "---\nid: ref\n---\n[[t#l]]\n");
 
@@ -1799,7 +1799,7 @@ test "incremental Markdown links keep heading harvest valid for structurally uns
 
     const incremental_html = try readTargetPayload(io, gpa, dist, "t.html");
     defer gpa.free(incremental_html);
-    try std.testing.expectEqualStrings("<h1 id=\"l\"><a href=\"foo(.html\">l</a></h1>\n", incremental_html);
+    try std.testing.expectEqualStrings("<h1 id=\"l\"><a href=\"foo(.html\">l</a></h1>\n<p>If a &lt; b, <a href=\"foo(.html\">see</a>.</p>\n<pre><code>[example](target.md)\n</code></pre>\n", incremental_html);
     const harvest_after = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
     defer gpa.free(harvest_after);
     // The rendered heading id stays `l`, but the resolution-dependent harvest
@@ -1944,6 +1944,18 @@ fn expectDoclinkEndToEnd(
     const html = try readTargetPayload(io, gpa, dist, "a.html");
     defer gpa.free(html);
     try std.testing.expectEqualStrings(expected_html, html);
+}
+
+test "documentation links follow Oliver in indented code and after comparisons" {
+    try expectDoclinkEndToEnd(
+        "comparisons",
+        "    [example](target.md)\n\nIf a < b, see [Guide](target.md).\n\nUse `x < y` and [Guide](target.md).\n",
+        null,
+        "",
+        "<pre><code>[example](target.md)\n</code></pre>\n" ++
+            "<p>If a &lt; b, see <a href=\"safe.html\">Guide</a>.</p>\n" ++
+            "<p>Use <code>x &lt; y</code> and <a href=\"safe.html\">Guide</a>.</p>\n",
+    );
 }
 
 test "documentation links respect Oliver block boundaries in multiline titles" {
@@ -4965,6 +4977,10 @@ test "incremental search cache mixes reused and fresh documents in canonical pat
 }
 
 test "incremental cleanup preserves static handoff and removes retired pages" {
+    for ([_]bool{ false, true }) |incremental| try expectPageRetirement(incremental);
+}
+
+fn expectPageRetirement(incremental: bool) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = Io.Dir.cwd();
@@ -4980,33 +4996,38 @@ test "incremental cleanup preserves static handoff and removes retired pages" {
     try writeTreeFile(io, work, "content/index.md", "Home\n");
     try writeTreeFile(io, work, "content/a.md", "First\n");
     try writeTreeFile(io, work, "content/retired.md", "Retired\n");
+    try writeTreeFile(io, work, "content/replaced.md", "Original\n");
     const static_root = try std.fmt.allocPrint(a, "{s}/static", .{work});
     try cwd.createDirPath(io, static_root);
 
-    const options: CompileOptions = .{
+    var options: CompileOptions = .{
         .content_root = try std.fmt.allocPrint(a, "{s}/content", .{work}),
         .dist_dir = try std.fmt.allocPrint(a, "{s}/dist", .{work}),
         .layout_path = try std.fmt.allocPrint(a, "{s}/layouts/main.html", .{work}),
         .static_dir = static_root,
-        .incremental = true,
+        .incremental = incremental,
         .quiet = true,
     };
     const first = try compileHtmlSite(io, gpa, options);
-    try std.testing.expectEqual(@as(usize, 3), first.pages_written);
+    try std.testing.expectEqual(@as(usize, 4), first.pages_written);
 
     try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/a.md", .{work}));
     try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/retired.md", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/replaced.md", .{work}));
+    try writeTreeFile(io, work, "dist/replaced.html", "Replacement\n");
+    try writeTreeFile(io, work, "dist/unrelated.html", "Unrelated\n");
+    options.incremental = true;
     const static_bytes = "Static\n";
     try writeTreeFile(io, work, "static/a.html", static_bytes);
-    _ = try compileHtmlSite(io, gpa, options);
-
-    const committed = try readTargetPayload(io, gpa, options.dist_dir, "a.html");
-    defer gpa.free(committed);
-    try std.testing.expectEqualStrings(static_bytes, committed);
-
     var dist_dir = try cwd.openDir(io, options.dist_dir, .{});
     defer dist_dir.close(io);
-    try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "retired.html", .{}));
+    for (0..2) |_| {
+        _ = try compileHtmlSite(io, gpa, options);
+        try std.testing.expectError(error.FileNotFound, dist_dir.statFile(io, "retired.html", .{}));
+        try std.testing.expectEqualStrings("Replacement\n", try readTargetPayload(io, a, options.dist_dir, "replaced.html"));
+        try std.testing.expectEqualStrings("Unrelated\n", try readTargetPayload(io, a, options.dist_dir, "unrelated.html"));
+        try std.testing.expectEqualStrings(static_bytes, try readTargetPayload(io, a, options.dist_dir, "a.html"));
+    }
 
     const inventory_bytes = try kit.readArtifactInventory(io, gpa, options.dist_dir);
     defer gpa.free(inventory_bytes);
@@ -5034,6 +5055,7 @@ test "incremental cleanup rejects a symlinked retired parent and preserves the o
     try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
     try writeTreeFile(io, work, "content/index.md", "Home\n");
     try writeTreeFile(io, work, "content/dir/page.md", "Retired\n");
+    try writeTreeFile(io, work, "content/dir/replaced.md", "Retired\n");
     const content = try std.fmt.allocPrint(a, "{s}/content", .{work});
     const dist = try std.fmt.allocPrint(a, "{s}/dist", .{work});
     const options: CompileOptions = .{
@@ -5046,8 +5068,12 @@ test "incremental cleanup rejects a symlinked retired parent and preserves the o
     _ = try compileHtmlSite(io, gpa, options);
 
     try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/dir/page.md", .{work}));
+    try cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/content/dir/replaced.md", .{work}));
+    const manifest = try readTargetPayload(io, a, dist, ".boris-cache/manifest.json");
+    const inventory = try kit.readArtifactInventory(io, a, dist);
     const retired_parent = try std.fmt.allocPrint(a, "{s}/dist/dir", .{work});
-    try cwd.deleteTree(io, retired_parent);
+    const saved = try std.fmt.allocPrint(a, "{s}/saved", .{work});
+    try cwd.rename(retired_parent, cwd, saved, io);
     const victim_bytes = "Victim\n";
     try writeTreeFile(io, work, "victim-dir/page.html", victim_bytes);
     cwd.symLink(io, "../victim-dir", retired_parent, .{}) catch |err| switch (err) {
@@ -5059,6 +5085,17 @@ test "incremental cleanup rejects a symlinked retired parent and preserves the o
     const victim_after = try readFileAlloc(io, cwd, try std.fmt.allocPrint(a, "{s}/victim-dir/page.html", .{work}), gpa);
     defer gpa.free(victim_after);
     try std.testing.expectEqualStrings(victim_bytes, victim_after);
+    try std.testing.expectEqualStrings(manifest, try readTargetPayload(io, a, dist, ".boris-cache/manifest.json"));
+    try std.testing.expectEqualStrings(inventory, try kit.readArtifactInventory(io, a, dist));
+
+    try cwd.deleteFile(io, retired_parent);
+    try cwd.rename(saved, cwd, retired_parent, io);
+    try writeTreeFile(io, work, "dist/dir/replaced.html", "Foreign\n");
+    for (0..2) |_| {
+        _ = try compileHtmlSite(io, gpa, options);
+        try std.testing.expectError(error.FileNotFound, readTargetPayload(io, a, dist, "dir/page.html"));
+        try std.testing.expectEqualStrings("Foreign\n", try readTargetPayload(io, a, dist, "dir/replaced.html"));
+    }
 }
 
 test "incremental cleanup preserves current output aliased by a case rename" {

@@ -3484,6 +3484,7 @@ fn prepareThemeMaterial(
 }
 
 const IncrementalCacheState = struct {
+    manifest_missing: bool = false,
     manifest_bytes: ?[]u8 = null,
     parsed_manifest: ?std.json.Parsed(ParsedCacheManifest) = null,
     legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest) = null,
@@ -3523,7 +3524,9 @@ fn loadIncrementalCacheState(
                 pm.deinit();
             }
         } else |_| {}
-    } else |_| {}
+    } else |err| {
+        state.manifest_missing = err == error.FileNotFound;
+    }
     if (output_cleanup.readFileAllocConfined(io, dist_dir, ".boris-cache/heading-harvest.json", gpa)) |bytes| {
         if (output_reads_counter) |c| c.* += 1;
         state.heading_harvest_bytes = bytes;
@@ -5234,22 +5237,47 @@ fn mayDeleteLegacyV6RetirementCandidate(
     return victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path);
 }
 
-fn preflightLegacyV6RetirementCandidates(
+/// Select retired pages while the committed ownership proof is still intact.
+/// An unsafe parent must fail here, before the new inventory replaces it.
+/// Paths borrow the prior inventory/manifest through post-commit cleanup.
+fn planPageRetirements(
     io: Io,
     gpa: std.mem.Allocator,
     dist_dir: Io.Dir,
     prior_inventory: ?*const artifact_inventory.Inventory,
     current_cleanup_paths: []const []const u8,
-    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
+    cache_state: *const IncrementalCacheState,
+    retired: *std.ArrayList([]const u8),
 ) !void {
-    const lm = legacy_v6_manifest orelse return;
+    const inventory = prior_inventory orelse return;
     var current_outputs = output_cleanup.CurrentOutputs.init(current_cleanup_paths);
     defer current_outputs.deinit(gpa);
-    var victim_selection = output_cleanup.CleanupVictimSelection.init(prior_inventory, &current_outputs);
-    defer victim_selection.deinit(gpa);
+    var selection = output_cleanup.CleanupVictimSelection.init(inventory, &current_outputs);
+    defer selection.deinit(gpa);
 
-    for (lm.value.entries) |entry| {
-        _ = try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, &victim_selection, entry);
+    if (cache_state.legacy_v6_manifest) |lm| {
+        for (lm.value.entries) |entry| {
+            if (try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, &selection, entry)) {
+                try retired.append(gpa, entry.output_path);
+            }
+        }
+        return;
+    }
+
+    // Full builds can leave no manifest, or a v7 manifest from an older
+    // incremental build. Only the inventory describes the last publication.
+    // Never interpret an unreadable, malformed or unknown cache as absent.
+    if (!cache_state.manifest_missing and cache_state.parsed_manifest == null) return;
+    var live: std.StringHashMapUnmanaged(void) = .empty;
+    defer live.deinit(gpa);
+    for (current_cleanup_paths) |path| try live.put(gpa, path, {});
+    for (inventory.records) |record| {
+        if (record.kind != .html_page or record.status != .committed or live.contains(record.path)) continue;
+        if (!std.mem.endsWith(u8, record.path, ".html") or
+            !identity.validateEntityId(record.path[0 .. record.path.len - ".html".len])) continue;
+        if (try selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, record.path)) {
+            try retired.append(gpa, record.path);
+        }
     }
 }
 
@@ -5262,8 +5290,7 @@ fn cleanupStaleOutputs(
     theme_bundle: *const theme_mod.ThemeBundle,
     content_assets: *const content_asset.SiteAssetInventory,
     theme_root: []const u8,
-    parsed_manifest: ?std.json.Parsed(ParsedCacheManifest),
-    legacy_v6_manifest: ?std.json.Parsed(ParsedCacheManifest),
+    retired_pages: []const []const u8,
     static_entries: []const static_files.Entry,
     victim_selection: *output_cleanup.CleanupVictimSelection,
 ) !void {
@@ -5278,29 +5305,16 @@ fn cleanupStaleOutputs(
     if (options.sitemap_path) |path| try live_paths.put(gpa, path, {});
     if (options.feed) |feed| try live_paths.put(gpa, feed.path, {});
 
-    if (parsed_manifest) |pm| {
-        for (pm.value.entries) |entry| {
-            if (!cacheEntryOutputPathIsConsistent(entry)) continue;
-            if (live_paths.contains(entry.output_path)) continue;
-            if (!try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, entry.output_path)) continue;
-
-            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
+    if (options.incremental) {
+        for (retired_pages) |path| {
+            // Recheck live bytes and runtime aliases against the committed tree.
+            if (!try victim_selection.mayDeletePriorArtifact(io, gpa, dist_dir, .html_page, path)) continue;
+            output_cleanup.deleteFileConfined(io, dist_dir, path) catch |err| switch (err) {
                 error.FileNotFound => {},
-                error.TargetOutputSymlink => return err,
-                else => {},
+                else => return err,
             };
         }
-    } else if (legacy_v6_manifest) |lm| {
-        for (lm.value.entries) |entry| {
-            if (live_paths.contains(entry.output_path)) continue;
-            if (!try mayDeleteLegacyV6RetirementCandidate(io, gpa, dist_dir, victim_selection, entry)) continue;
-            output_cleanup.deleteFileConfined(io, dist_dir, entry.output_path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                error.TargetOutputSymlink => return err,
-                else => {},
-            };
-        }
-    } else if (!options.incremental) {
+    } else {
         // Full rebuild: remove html outputs under dist that are not in this build.
         // Skip live theme-owned assets (e.g. assets/embed.html): copyAssetsToOutput
         // publishes them into dist/, and they are not page outputs. Orphan theme
@@ -5818,14 +5832,17 @@ fn compilePagesInner(
     try current_cleanup_paths.appendSlice(gpa, &artifact_inventory.reserved_paths);
 
     const dist_dir = dist_dir_opt.?;
+    var retired_pages: std.ArrayList([]const u8) = .empty;
+    defer retired_pages.deinit(gpa);
     if (!committed_via_fresh_dir) {
-        try preflightLegacyV6RetirementCandidates(
+        if (options.incremental) try planPageRetirements(
             io,
             gpa,
             dist_dir,
             prior_inventory,
             current_cleanup_paths.items,
-            cache_state.legacy_v6_manifest,
+            &cache_state,
+            &retired_pages,
         );
         try commitStagedTree(
             io,
@@ -5871,7 +5888,7 @@ fn compilePagesInner(
     }
 
     if (!committed_via_fresh_dir) {
-        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, cache_state.parsed_manifest, cache_state.legacy_v6_manifest, static_entries, &victim_selection);
+        try cleanupStaleOutputs(io, gpa, dist_dir, db, options, &theme_bundle, &content_assets, theme_root, retired_pages.items, static_entries, &victim_selection);
 
         // Drop staging tree (errdefer also cleans on earlier failure).
         if (stage_dir_opt) |d| {

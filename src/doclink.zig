@@ -32,7 +32,6 @@ pub const Options = struct {
 const Destination = struct {
     start: usize,
     end: usize,
-    link_end: usize,
     angle: bool,
 };
 
@@ -43,129 +42,6 @@ fn isEscaped(body: []const u8, index: usize) bool {
     return (slashes & 1) == 1;
 }
 
-fn lineEnd(body: []const u8, start: usize) usize {
-    var i = start;
-    while (i < body.len and body[i] != '\n') : (i += 1) {}
-    return i;
-}
-
-fn atLineStart(body: []const u8, index: usize) bool {
-    return index == 0 or body[index - 1] == '\n';
-}
-
-fn fenceAt(body: []const u8, index: usize) ?struct { ch: u8, run: usize } {
-    if (!atLineStart(body, index)) return null;
-    var i = index;
-    var spaces: usize = 0;
-    while (i < body.len and spaces < 4 and body[i] == ' ') : (i += 1) spaces += 1;
-    if (i >= body.len or (body[i] != '`' and body[i] != '~')) return null;
-    const ch = body[i];
-    const start = i;
-    while (i < body.len and body[i] == ch) : (i += 1) {}
-    const run = i - start;
-    if (run < 3) return null;
-    return .{ .ch = ch, .run = run };
-}
-
-fn isBlockHtmlTag(name: []const u8) bool {
-    const tags = [_][]const u8{
-        "address", "article",  "aside",      "base",    "blockquote", "body",   "caption", "center",
-        "col",     "colgroup", "dd",         "details", "dialog",     "dir",    "div",     "dl",
-        "dt",      "fieldset", "figcaption", "figure",  "footer",     "form",   "h1",      "h2",
-        "h3",      "h4",       "h5",         "h6",      "head",       "header", "hr",      "html",
-        "iframe",  "legend",   "li",         "link",    "main",       "menu",   "nav",     "ol",
-        "p",       "pre",      "script",     "section", "summary",    "table",  "tbody",   "td",
-        "tfoot",   "th",       "thead",      "title",   "tr",         "track",  "ul",
-    };
-    for (tags) |tag| if (std.ascii.eqlIgnoreCase(tag, name)) return true;
-    return false;
-}
-
-/// True when a line-start `<` opens a registered Boris component tag
-/// (`<Aside …>`, `</Aside>`, `<Details …>`, `</Details>`, exact case). Those
-/// are component syntax, not raw HTML, so they must not open the
-/// CommonMark HTML-block skip that would hide documentation links inside
-/// compact (blank-line-free) components (#861).
-fn componentTagAt(body: []const u8, index: usize) bool {
-    if (!atLineStart(body, index)) return false;
-    var i = index;
-    var spaces: usize = 0;
-    while (i < body.len and spaces < 4 and body[i] == ' ') : (i += 1) spaces += 1;
-    if (i >= body.len or body[i] != '<') return false;
-    i += 1;
-    if (i < body.len and body[i] == '/') i += 1;
-    var name: []const u8 = "";
-    if (std.mem.startsWith(u8, body[i..], "Aside")) {
-        name = "Aside";
-    } else if (std.mem.startsWith(u8, body[i..], "Details")) {
-        name = "Details";
-    } else {
-        return false;
-    }
-    const after = i + name.len;
-    if (after >= body.len) return true;
-    const c = body[after];
-    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '/' or c == '>';
-}
-
-fn blockHtmlAt(body: []const u8, index: usize) bool {
-    if (!atLineStart(body, index)) return false;
-    var i = index;
-    var spaces: usize = 0;
-    while (i < body.len and spaces < 4 and body[i] == ' ') : (i += 1) spaces += 1;
-    if (i >= body.len or body[i] != '<') return false;
-    if (std.mem.startsWith(u8, body[i..], "<!--") or
-        std.mem.startsWith(u8, body[i..], "<?") or
-        std.mem.startsWith(u8, body[i..], "<![CDATA[")) return true;
-    i += 1;
-    if (i < body.len and body[i] == '/') i += 1;
-    const start = i;
-    while (i < body.len and std.ascii.isAlphabetic(body[i])) : (i += 1) {}
-    return i > start and isBlockHtmlTag(body[start..i]);
-}
-
-const max_bracket_depth: usize = 1024;
-
-const BracketOpener = struct {
-    position: usize,
-    image: bool,
-};
-
-fn pushBracketOpener(
-    openers: *[max_bracket_depth]BracketOpener,
-    start: *usize,
-    count: *usize,
-    opener: BracketOpener,
-) void {
-    if (count.* < max_bracket_depth) {
-        openers[(start.* + count.*) % max_bracket_depth] = opener;
-        count.* += 1;
-    } else {
-        openers[start.*] = opener;
-        start.* = (start.* + 1) % max_bracket_depth;
-    }
-}
-
-fn popBracketOpener(
-    openers: *const [max_bracket_depth]BracketOpener,
-    start: usize,
-    count: *usize,
-) BracketOpener {
-    count.* -= 1;
-    return openers[(start + count.*) % max_bracket_depth];
-}
-
-fn blankLineAt(body: []const u8, index: usize) bool {
-    if (!atLineStart(body, index)) return false;
-    var i = index;
-    while (i < body.len and (body[i] == ' ' or body[i] == '\t')) : (i += 1) {}
-    return i >= body.len or body[i] == '\n' or body[i] == '\r';
-}
-
-/// Inline-link recognition is used for activation even when Boris declines
-/// the rewrite. Rewriting itself remains conservative for multiline labels
-/// and labels containing Boris wiki-link tokens (which become links before
-/// Oliver runs). Oliver confirms reference-form activation separately.
 fn labelContainsWikiTokenOutsideInlineCode(label: []const u8) bool {
     var i: usize = 0;
     while (i < label.len) {
@@ -193,90 +69,6 @@ fn rewriteCandidateEligible(body: []const u8, opener: usize, closer: usize) bool
 
 const max_destination_depth: usize = 32;
 const max_link_scan_bytes: usize = 2048;
-
-/// Oliver/CommonMark inline-link component separator: spaces and tabs plus at
-/// most one physical line ending (`\r\n` counts as one).
-fn skipLinkSeparator(body: []const u8, index: usize) ?usize {
-    var i = index;
-    var seen_eol = false;
-    while (i < body.len) : (i += 1) {
-        const b = body[i];
-        if (b == ' ' or b == '\t') continue;
-        if (b == '\n' or b == '\r') {
-            if (seen_eol) return null;
-            seen_eol = true;
-            if (b == '\r' and i + 1 < body.len and body[i + 1] == '\n') i += 1;
-            continue;
-        }
-        break;
-    }
-    return i;
-}
-
-fn findTitleEnd(body: []const u8, start: usize, closing: u8) ?usize {
-    var i = start + 1;
-    while (i < body.len) : (i += 1) {
-        if (i - start > max_link_scan_bytes) return null;
-        if (body[i] == closing and !isEscaped(body, i)) return i + 1;
-    }
-    return null;
-}
-
-fn parseDestination(body: []const u8, open_paren: usize) ?Destination {
-    var i = skipLinkSeparator(body, open_paren + 1) orelse return null;
-    if (i >= body.len) return null;
-
-    const angle = body[i] == '<';
-    const dest_start: usize = if (angle) i + 1 else i;
-    if (angle) {
-        i += 1;
-        while (i < body.len) : (i += 1) {
-            if (i - dest_start > max_link_scan_bytes) return null;
-            if (body[i] == '\n' or body[i] == '\r') return null;
-            if (body[i] == '<' and !isEscaped(body, i)) return null;
-            if (body[i] == '>' and !isEscaped(body, i)) break;
-        }
-        if (i >= body.len or body[i] != '>') return null;
-    } else {
-        var parens: usize = 0;
-        while (i < body.len) : (i += 1) {
-            if (i - dest_start > max_link_scan_bytes) return null;
-            const b = body[i];
-            if (b == ' ' or b < 0x20 or b == 0x7f) break;
-            if (b == '\\' and i + 1 < body.len and std.ascii.isPunctuation(body[i + 1])) {
-                i += 1;
-                continue;
-            }
-            switch (b) {
-                '(' => {
-                    parens += 1;
-                    if (parens > max_destination_depth) return null;
-                },
-                ')' => {
-                    if (parens == 0) break;
-                    parens -= 1;
-                },
-                else => {},
-            }
-        }
-        if (parens != 0) return null;
-    }
-    const dest_end = i;
-
-    i = skipLinkSeparator(body, if (angle) i + 1 else i) orelse return null;
-    if (i >= body.len) return null;
-    if (body[i] == ')') return .{ .start = dest_start, .end = dest_end, .link_end = i + 1, .angle = angle };
-
-    if (body[i] == '"' or body[i] == '\'' or body[i] == '(') {
-        const closing = if (body[i] == '(') ')' else body[i];
-        const title_end = findTitleEnd(body, i, closing) orelse return null;
-        i = skipLinkSeparator(body, title_end) orelse return null;
-        if (i < body.len and body[i] == ')') {
-            return .{ .start = dest_start, .end = dest_end, .link_end = i + 1, .angle = angle };
-        }
-    }
-    return null;
-}
 
 fn schemePrefix(path: []const u8) bool {
     if (path.len == 0 or !std.ascii.isAlphabetic(path[0])) return false;
@@ -470,7 +262,7 @@ fn formatNodeHref(
 /// bare-destination scan: no ASCII whitespace/control bytes, no initial `<`,
 /// and no unbalanced or zero-depth parentheses. Escaped ASCII punctuation is
 /// not structural.
-fn bareDestinationSafe(bytes: []const u8) bool {
+pub fn bareDestinationSafe(bytes: []const u8) bool {
     if (bytes.len == 0 or bytes.len > max_link_scan_bytes or bytes[0] == '<') return false;
     var depth: usize = 0;
     var i: usize = 0;
@@ -507,7 +299,7 @@ fn appendAngleDestinationEscaped(out: *std.ArrayList(u8), allocator: std.mem.All
 /// authored source, so only their content is escaped here. When even the
 /// angle content exceeds Oliver's scan bound, null leaves the authored link
 /// unchanged rather than replacing one Markdown structure with literal text.
-fn formatMarkdownDestination(allocator: std.mem.Allocator, href: []const u8, angle: bool) !?[]u8 {
+pub fn formatMarkdownDestination(allocator: std.mem.Allocator, href: []const u8, angle: bool) !?[]u8 {
     if (!angle and bareDestinationSafe(href)) return try allocator.dupe(u8, href);
 
     var out: std.ArrayList(u8) = .empty;
@@ -551,7 +343,7 @@ fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, byte
 /// would look like raw HTML to a whole-body parse and could also let a
 /// definition affect a link in a different segment.
 fn linkSpans(allocator: std.mem.Allocator, body: []const u8) !render.LinkSpans {
-    var spans: render.LinkSpans = .{};
+    var spans: render.LinkSpans = .empty;
     errdefer spans.deinit(allocator);
     if (std.mem.indexOf(u8, body, "<Aside") == null and std.mem.indexOf(u8, body, "<Details") == null) {
         try render.appendMarkdownLinkSpans(allocator, body, body, &.{}, &spans);
@@ -576,167 +368,25 @@ fn linkSpans(allocator: std.mem.Allocator, body: []const u8) !render.LinkSpans {
 
 fn scanDestinations(expanded: include_mod.ExpandedBody, visitor: anytype) !void {
     const body = expanded.bytes;
-    if (std.mem.indexOf(u8, body, "](") == null) return;
-    var spans: ?render.LinkSpans = null;
-    defer if (spans) |*index| index.deinit(visitor.allocator);
-    // An include can complete a delimiter even inside a list or quote.
-    // Use Oliver's code extents rather than parsing container prefixes here.
-    const check_code = expanded.insertions.len != 0 and
-        (std.mem.indexOfScalar(u8, body, '`') != null or std.mem.indexOf(u8, body, "~~~") != null);
-    if (check_code) spans = try linkSpans(visitor.allocator, body);
-    var i: usize = 0;
-    var fence_ch: u8 = 0;
-    var fence_run: usize = 0;
-    var code_run: usize = 0;
-    var html_block = false;
-    var openers: [max_bracket_depth]BracketOpener = undefined;
-    var opener_start: usize = 0;
-    var opener_count: usize = 0;
-    var newest_link_opener: ?usize = null;
-
-    while (i < body.len) {
-        if (check_code) {
-            if (spans.?.code.get(i)) |end| {
-                i = end;
-                continue;
-            }
-        }
-        if (atLineStart(body, i)) {
-            if (blankLineAt(body, i)) opener_count = 0;
-            if (html_block) {
-                if (lineEnd(body, i) == i) {
-                    html_block = false;
-                } else {
-                    i = lineEnd(body, i);
-                    if (i < body.len) i += 1;
-                    continue;
-                }
-            }
-            if (fenceAt(body, i)) |f| {
-                opener_count = 0;
-                if (fence_ch == 0) {
-                    fence_ch = f.ch;
-                    fence_run = f.run;
-                } else if (f.ch == fence_ch and f.run >= fence_run) {
-                    fence_ch = 0;
-                    fence_run = 0;
-                }
-                i = lineEnd(body, i);
-                if (i < body.len) i += 1;
-                continue;
-            }
-            if (fence_ch == 0 and blockHtmlAt(body, i) and !componentTagAt(body, i)) {
-                opener_count = 0;
-                html_block = true;
-                i = lineEnd(body, i);
-                if (i < body.len) i += 1;
-                continue;
-            }
-        }
-        if (fence_ch != 0) {
-            i += 1;
-            continue;
-        }
-        if (html_block) {
-            i += 1;
-            continue;
-        }
-        if (body[i] == '<') {
-            if (std.mem.startsWith(u8, body[i..], "<!--")) {
-                const end = std.mem.indexOf(u8, body[i + 4 ..], "-->");
-                if (end != null) {
-                    i = i + 4 + end.? + 3;
-                } else {
-                    i = body.len;
-                }
-            } else {
-                while (i < body.len and body[i] != '>') : (i += 1) {}
-                if (i < body.len) i += 1;
-            }
-            continue;
-        }
-        // With expanded code ranges, an unmatched tick is literal. Looking
-        // ahead for another run could pair it across a paragraph boundary.
-        if (!check_code and body[i] == '`') {
-            var run: usize = 0;
-            while (i + run < body.len and body[i + run] == '`') : (run += 1) {}
-            if (code_run == 0) {
-                // Only enter code when a matching closer exists ahead; an
-                // unmatched run is literal text and must not suppress link
-                // rewriting for the rest of the page (#862, mirrors the
-                // include/aside scanners).
-                if (include_mod.inlineCodeSpanEnd(body, i) != null) code_run = run;
-            } else if (code_run == run) {
-                code_run = 0;
-            }
-            i += run;
-            continue;
-        }
-        if (code_run != 0) {
-            i += 1;
-            continue;
-        }
-        if (body[i] == '!' and !isEscaped(body, i) and
-            i + 1 < body.len and body[i + 1] == '[' and !isEscaped(body, i + 1))
-        {
-            pushBracketOpener(&openers, &opener_start, &opener_count, .{ .position = i, .image = true });
-            i += 2;
-            continue;
-        }
-        if (body[i] == '[' and !isEscaped(body, i)) {
-            pushBracketOpener(&openers, &opener_start, &opener_count, .{ .position = i, .image = false });
-            i += 1;
-            continue;
-        }
-        if (body[i] == ']' and !isEscaped(body, i) and opener_count > 0) {
-            const opener = popBracketOpener(&openers, opener_start, &opener_count);
-
-            // Oliver/CommonMark activation: once an inner link forms, every
-            // earlier non-image `[` opener is inactive. An inactive opener's
-            // closer is literal, so the outer shape can never be rewritten as
-            // though it were the active link.
-            if (!opener.image and newest_link_opener != null and newest_link_opener.? > opener.position) {
-                i += 1;
-                continue;
-            }
-
-            if (i + 1 < body.len and body[i + 1] == '(') {
-                if (parseDestination(body, i + 1)) |dest| {
-                    // A nested reference can deactivate this opener, or a
-                    // preceding label can consume it as part of a reference.
-                    // Check the outer span even when image alt text hides
-                    // the inner link. A rejected suffix can contain real links.
-                    const ambiguous_label = !opener.image and
-                        ((opener.position > 0 and body[opener.position - 1] == ']') or
-                            std.mem.indexOfScalar(u8, body[opener.position + 1 .. i], '[') != null);
-                    if (ambiguous_label or std.mem.indexOfAny(u8, body[i..dest.link_end], "\r\n") != null) {
-                        if (spans == null) spans = try linkSpans(visitor.allocator, body);
-                        if (!spans.?.links.contains(.{ .start = opener.position, .end = dest.link_end })) {
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    if (!opener.image) {
-                        newest_link_opener = if (newest_link_opener) |prior| @max(prior, opener.position) else opener.position;
-                        // Labels and titles may contain includes, but a fragment
-                        // cannot supply the link syntax or any destination bytes.
-                        const dest_end = if (dest.angle) dest.end + 1 else dest.end;
-                        if (expanded.fromRoot(opener.position, opener.position + 1) and
-                            expanded.fromRoot(i, dest_end) and
-                            expanded.fromRoot(dest.link_end - 1, dest.link_end) and
-                            rewriteCandidateEligible(body, opener.position, i))
-                        {
-                            try visitor.onDestination(dest);
-                        }
-                    }
-                    i = dest.link_end;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        i += 1;
+    if (std.mem.indexOf(u8, body, "](") == null or std.mem.indexOf(u8, body, ".md") == null) return;
+    var spans = try linkSpans(visitor.allocator, body);
+    defer spans.deinit(visitor.allocator);
+    // Footnote subtrees and relocated definitions need not arrive in source
+    // order. Both consumers must see the same order, including repeated links.
+    std.mem.sort(render.InlineLink, spans.items, {}, render.InlineLink.before);
+    for (spans.items) |link| {
+        const start = link.destination_start;
+        const end = link.destination_end;
+        const angle = body[start - 1] == '<';
+        // Oliver owns activation and destination boundaries. Only recover
+        // the label delimiter to check Boris label and include provenance.
+        const closer = std.mem.lastIndexOf(u8, body[link.start..start], "](") orelse continue;
+        const label_end = link.start + closer;
+        if (!expanded.fromRoot(link.start, link.start + 1) or
+            !expanded.fromRoot(label_end, if (angle) end + 1 else end) or
+            !expanded.fromRoot(link.end - 1, link.end) or
+            !rewriteCandidateEligible(body, link.start, label_end)) continue;
+        try visitor.onDestination(.{ .start = start, .end = end, .angle = angle });
     }
 }
 
@@ -1122,6 +772,10 @@ test "documentation link resolution material stays empty without candidates" {
     var material: std.ArrayList(u8) = .empty;
     defer material.deinit(gpa);
 
+    try collectReferencesAndMaterialWithSourceMap(gpa, "    [code](target.md) and [absent](missing.md)\n", "t.md", &map, &references, &material);
+    try std.testing.expectEqual(0, references.items.len);
+    try std.testing.expectEqual(0, material.items.len);
+
     try collectReferencesAndMaterialWithSourceMap(gpa, "No inline Markdown documentation links, only [[safe]].\n", "t.md", &map, &references, &material);
     try std.testing.expectEqual(@as(usize, 0), references.items.len);
     try std.testing.expectEqual(@as(usize, 0), material.items.len);
@@ -1223,7 +877,7 @@ test "documentation links scan later links after bounded opener eviction" {
     defer body.deinit(gpa);
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(gpa);
-    for (0..max_bracket_depth) |_| {
+    for (0..1024) |_| {
         try body.appendSlice(gpa, "[a");
         try expected.appendSlice(gpa, "[a");
     }
@@ -1451,7 +1105,7 @@ test "collectReferencesWithSourceMap matches rewriteWithSourceMap across link fo
     }
 }
 
-test "collectReferencesWithSourceMap does not allocate a body-sized buffer" {
+test "collectReferencesWithSourceMap adds no body-sized buffer beyond one Oliver scan" {
     const TrackingAllocator = struct {
         child: std.mem.Allocator,
         total_allocated: usize = 0,
@@ -1463,8 +1117,8 @@ test "collectReferencesWithSourceMap does not allocate a body-sized buffer" {
                 .ptr = self,
                 .vtable = &.{
                     .alloc = alloc,
-                    .resize = resize,
-                    .remap = remap,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
                     .free = free,
                 },
             };
@@ -1476,28 +1130,6 @@ test "collectReferencesWithSourceMap does not allocate a body-sized buffer" {
             if (result != null) {
                 self.total_allocated += len;
                 if (len > self.max_single_alloc) self.max_single_alloc = len;
-                self.alloc_count += 1;
-            }
-            return result;
-        }
-
-        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const ok = self.child.rawResize(memory, alignment, new_len, ret_addr);
-            if (ok and new_len > memory.len) {
-                const delta = new_len - memory.len;
-                self.total_allocated += delta;
-                if (new_len > self.max_single_alloc) self.max_single_alloc = new_len;
-            }
-            return ok;
-        }
-
-        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
-            if (result != null) {
-                self.total_allocated += new_len;
-                if (new_len > self.max_single_alloc) self.max_single_alloc = new_len;
                 self.alloc_count += 1;
             }
             return result;
@@ -1531,8 +1163,11 @@ test "collectReferencesWithSourceMap does not allocate a body-sized buffer" {
     try std.testing.expectEqual(@as(usize, 2), refs.items.len);
     try std.testing.expectEqualStrings("guide", refs.items[0]);
     try std.testing.expectEqualStrings("nested/install", refs.items[1]);
-    try std.testing.expect(tracker.max_single_alloc < 1024);
-    try std.testing.expect(tracker.total_allocated < 1024);
+    var parse_tracker: TrackingAllocator = .{ .child = gpa };
+    var spans = try linkSpans(parse_tracker.allocator(), large_body.items);
+    defer spans.deinit(parse_tracker.allocator());
+    try std.testing.expect(tracker.max_single_alloc <= parse_tracker.max_single_alloc);
+    try std.testing.expect(tracker.total_allocated < parse_tracker.total_allocated + 1024);
 
     // A large body with no matching links performs zero allocations.
     var no_link_tracker: TrackingAllocator = .{ .child = gpa };

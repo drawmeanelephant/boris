@@ -78,44 +78,24 @@ link open and turn destination bytes into rendered text. Query and fragment
 logical bytes are preserved exactly; any added backslash is representation
 escaping consumed by Markdown, not a semantic rewrite of the suffix.
 
-Recognition follows Oliver's inline-link activation boundary for escaped
-openers and nested inline links. An escaped opening bracket
-(`\[label](target.md)`) is literal text, not a link candidate. When otherwise
-valid inline links nest, the inner link is the active one and an outer non-image
-opener is inactive, so Boris must not rewrite the outer destination as though
-it were the active link.
+Oliver decides which inline links are active. Boris reads the authored
+destination range from each active link node, including links in footnote
+subtrees. A comparison such as `a < b` cannot hide a later link. Indented
+and fenced code, inline code, images, reference definitions and inactive
+outer links supply no editable destination, render dependency or resolution
+material. For example, in `[outer [inner] label](target.md)` with a valid
+`[inner]` definition, `(target.md)` stays literal, including in headings.
+An undefined inner label leaves a genuine outer link eligible.
 
-When the `](...)` portion spans a line ending, Boris consumes the candidate
-only if Oliver reports a link or image with exactly the same source span in
-the Markdown being scanned. This keeps same-paragraph multiline titles and
-separators eligible without treating a heading, blank line, blockquote, or
-list that interrupts a paragraph as title text. A rejected candidate adds no
-render dependency or resolution material. Scanning continues so a real link
-in the next block can still resolve. Images still consume their own titles
-without rewriting their destinations.
-
-The same exact-span check applies when a link label contains another opening
-bracket or immediately follows a closing bracket. A nested full, collapsed,
-or shortcut reference link can deactivate the outer opener. For example,
-in `[outer [inner] label](target.md)` with a valid `[inner]` definition,
-`(target.md)` stays literal, including in heading text and derived ids.
-An undefined label leaves a genuine outer link eligible. Oliver decides
-which definitions apply, including across block interruptions and lazy
-continuations. A definition or nested label supplied by an include can
-change whether a root-authored link is active.
-
-Both checks share a lazy index of Oliver source spans in the rendering
-dialect. When an expansion can affect backtick spans or fences, the same
-pass identifies code ranges, including fences in containers such as
-blockquotes. With those ranges available, stray backticks cannot suppress
-links in a later paragraph. Each Markdown segment is parsed at most once
-per scan. Boris uses the same component tokenizer and footnote relocation
-as HTML rendering. A footnote moved across an Aside or Details uses the
-reference definitions of its receiving segment. Spans map back to the
-expanded body before checking root provenance or collecting dependencies.
-The check cannot confirm links that appear only after later preprocessing
-or links without a distinct Oliver node (for example inside flattened image
-descriptions). It does not extend support to multiline labels.
+Bodies without `](` or without `.md` skip the parse. Otherwise each Markdown
+segment is parsed at most once per scan in the rendering dialect. Boris uses
+the same component tokenizer and footnote relocation as HTML rendering. A
+footnote moved across an Aside or Details uses the reference definitions of
+its receiving segment. Whole links and destinations map back to contiguous
+ranges of the expanded body. Both consumers visit links in original source
+order before checking root provenance. This excludes links that appear only
+after later preprocessing and links without a distinct Oliver node (for
+example inside flattened image descriptions).
 
 Rewriting may be more conservative than recognition — multiline labels and
 labels containing Boris wiki-link tokens outside matching inline-code spans
