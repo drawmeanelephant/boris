@@ -146,15 +146,20 @@ pub fn renderProfile(md: []const u8, arena: *std.heap.ArenaAllocator, profile: O
     return .{ .bytes = list.items };
 }
 
-pub const LinkSpans = struct {
-    links: std.AutoHashMapUnmanaged(struct { start: usize, end: usize }, void) = .empty,
-    code: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+pub const oliver_pin = "oliver@15b4fec";
 
-    pub fn deinit(self: *LinkSpans, allocator: std.mem.Allocator) void {
-        self.links.deinit(allocator);
-        self.code.deinit(allocator);
+pub const InlineLink = struct {
+    start: usize,
+    end: usize,
+    destination_start: usize,
+    destination_end: usize,
+
+    pub fn before(_: void, a: InlineLink, b: InlineLink) bool {
+        return a.start < b.start;
     }
 };
+
+pub const LinkSpans = std.ArrayList(InlineLink);
 
 pub const SourceRun = struct {
     start: usize = 0,
@@ -178,32 +183,25 @@ fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, b
     var it = try oliver.document.Document.Iterator.init(allocator, root);
     defer it.deinit();
     while (try it.next()) |node| {
-        const link = node.tag == .link or node.tag == .image;
-        if (!link and node.tag != .code_span and node.tag != .code_block) continue;
+        if (node.tag != .link) continue;
+        const dest = node.data.link.inline_destination orelse continue;
+        if (dest.start == dest.end) continue;
         const next = std.sort.partitionPoint(SourceRun, runs, node.span.start, struct {
             fn before(pos: u32, run: SourceRun) bool {
                 return run.start <= pos;
             }
         }.before);
         if (next == 0) continue;
-        // A link needs one contiguous source span. Code protects every
-        // retained slice, but not the footnote moved out from between them.
-        for (runs[next - 1 ..]) |run| {
-            if (run.start >= node.span.end) break;
-            const run_end = run.start + run.bytes.len;
-            if (link and node.span.end > run_end) break;
-            const lo = @max(node.span.start, run.start);
-            const hi = @min(node.span.end, run_end);
-            if (lo >= hi) continue;
-            const offset = @intFromPtr(run.bytes.ptr) - @intFromPtr(body.ptr);
-            const start = offset + (lo - run.start);
-            const end = offset + (hi - run.start);
-            if (link) {
-                try spans.links.put(allocator, .{ .start = start, .end = end }, {});
-            } else {
-                try spans.code.put(allocator, start, end);
-            }
-        }
+        // Only a contiguous original link can be safely edited after relocation.
+        const run = runs[next - 1];
+        if (node.span.end > run.start + run.bytes.len) continue;
+        const offset = @intFromPtr(run.bytes.ptr) - @intFromPtr(body.ptr);
+        try spans.append(allocator, .{
+            .start = offset + (node.span.start - run.start),
+            .end = offset + (node.span.end - run.start),
+            .destination_start = offset + (dest.start - run.start),
+            .destination_end = offset + (dest.end - run.start),
+        });
     }
 }
 

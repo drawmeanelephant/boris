@@ -46,8 +46,8 @@ never strips HTML) into the deterministic semantic plain-text projection — see
 |-------|-------|
 | Repository | <https://github.com/drawmeanelephant/oliver> |
 | Branch | `main` |
-| Commit | `0db3d44` |
-| Package hash | `oliver-1.3.0-LOsZkJgxLwDZ4_BpcnCsj04vJ6Xy_AUg9VqG3pv7F2Qt` |
+| Commit | `15b4fec` |
+| Package hash | `oliver-1.3.0-LOsZkKddLwBydnSD__lPQW-tPc5GLlaeU9bZoxZsLbAn` |
 | Zig | 0.17.0 |
 
 The pin lives in `build.zig.zon` (`.dependencies.oliver.url` + `.hash`). Zig
@@ -59,7 +59,13 @@ time and cached by Zig).
 ### Why this revision
 
 Oliver upstream is CommonMark 0.31.2 (652/652 conformance) plus GFM tables.
-The pinned revision is the Oliver #210 change: punctuation inside braced
+The pin exposes authored inline destination ranges (#225), fixes emphasis
+and code block separators (#226), and parses multiline payloads and Unicode
+labels from logical lines (#227). Boris uses these ranges for both rewriting
+and dependency discovery. The renderer revision participates in the shared
+page and heading digest so upgrades invalidate both caches together.
+
+This revision retains the Oliver #210 change, punctuation inside braced
 Cooklang token names (oliver#209), on top of #205 token-marker name
 termination and nested-delimiter degradation (boris#1123), the #131 merge's
 HTML 4.01 Strict fragment profile, and the expanded typed error set. It

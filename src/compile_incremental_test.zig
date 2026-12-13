@@ -1763,7 +1763,7 @@ test "incremental Markdown links keep heading harvest valid for structurally uns
     try cwd.createDirPath(io, work);
 
     try writeTreeFile(io, work, "layouts/main.html", "{{content}}");
-    try writeTreeFile(io, work, "content/t.md", "---\nid: t\n---\n# [l](target.md)\n");
+    try writeTreeFile(io, work, "content/t.md", "---\nid: t\n---\n# [l](target.md)\n\nIf a < b, [see](target.md).\n\n    [example](target.md)\n");
     try writeTreeFile(io, work, "content/target.md", "---\nid: safe\n---\ntarget\n");
     try writeTreeFile(io, work, "content/ref.md", "---\nid: ref\n---\n[[t#l]]\n");
 
@@ -1799,7 +1799,7 @@ test "incremental Markdown links keep heading harvest valid for structurally uns
 
     const incremental_html = try readTargetPayload(io, gpa, dist, "t.html");
     defer gpa.free(incremental_html);
-    try std.testing.expectEqualStrings("<h1 id=\"l\"><a href=\"foo(.html\">l</a></h1>\n", incremental_html);
+    try std.testing.expectEqualStrings("<h1 id=\"l\"><a href=\"foo(.html\">l</a></h1>\n<p>If a &lt; b, <a href=\"foo(.html\">see</a>.</p>\n<pre><code>[example](target.md)\n</code></pre>\n", incremental_html);
     const harvest_after = try readTargetPayload(io, gpa, dist, ".boris-cache/heading-harvest.json");
     defer gpa.free(harvest_after);
     // The rendered heading id stays `l`, but the resolution-dependent harvest
@@ -1944,6 +1944,18 @@ fn expectDoclinkEndToEnd(
     const html = try readTargetPayload(io, gpa, dist, "a.html");
     defer gpa.free(html);
     try std.testing.expectEqualStrings(expected_html, html);
+}
+
+test "documentation links follow Oliver in indented code and after comparisons" {
+    try expectDoclinkEndToEnd(
+        "comparisons",
+        "    [example](target.md)\n\nIf a < b, see [Guide](target.md).\n\nUse `x < y` and [Guide](target.md).\n",
+        null,
+        "",
+        "<pre><code>[example](target.md)\n</code></pre>\n" ++
+            "<p>If a &lt; b, see <a href=\"safe.html\">Guide</a>.</p>\n" ++
+            "<p>Use <code>x &lt; y</code> and <a href=\"safe.html\">Guide</a>.</p>\n",
+    );
 }
 
 test "documentation links respect Oliver block boundaries in multiline titles" {

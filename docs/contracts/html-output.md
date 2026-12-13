@@ -404,7 +404,9 @@ and direct-child changes correct across incremental builds; a title or parent
 change on any page dirties every page using graph chrome. The status field is
 load-bearing: flipping a page between `draft` and published-equivalent states
 changes what `{{nav}}`/`{{children}}` render and must dirty chrome pages.
-Layouts without graph chrome keep the prior page-local fingerprint inputs
+The shared page and heading digest includes the Oliver revision. Changing it
+forces one cold render and heading harvest without changing either file format.
+Layouts without graph chrome also include page-local fingerprint inputs
 (source, includes, selected layout path + digest, entity id, target identity,
 the optional documentation-link resolution digest, and optional theme digest).
 Selected layout bytes and per-layout theme material (footer plus referenced
