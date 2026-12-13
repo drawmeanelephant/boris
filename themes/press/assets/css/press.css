@@ -1337,6 +1337,10 @@ body:has(.page-tags) .page-metadata:has(> div:only-child) {
     color: #000;
   }
 
+  .txp-body .txp-header :is(.txp-overline, .txp-tagline, .breadcrumb ol, .breadcrumb a, .breadcrumb li + li::before) {
+    color: #000;
+  }
+
   .txp-contents,
   .txp-sidebar,
   .txp-footer {
