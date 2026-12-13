@@ -689,8 +689,20 @@ A regular-file candidate's runtime inode is compared with the runtime identities
 ### Prior-run ownership evidence
 
 Cache and prior-run metadata are hints, not independent deletion authority.
-Incremental page-manifest entries, prior static-file and RSS inventory paths,
-and the sitemap ownership marker may select a candidate only when the prior
+On an incremental build with a v7 manifest or no manifest, the prior
+inventory nominates committed HTML pages with canonical `{entity_id}.html`
+paths for retirement. A full build may have left no render cache or one from
+an earlier generation. Boris never scans unrelated HTML for this transition.
+An unreadable, malformed or unknown manifest cannot trigger this fallback.
+The stricter v6 migration rules above still apply.
+
+Boris checks eligible retired pages through confined paths before committing
+the new cache and inventory. An unsafe parent fails the build while both
+prior records are still available for a corrected retry. After commit Boris
+rechecks live bytes and runtime conflicts before unlinking.
+
+Prior page, static-file and RSS paths and the sitemap ownership marker
+may select a candidate only when the prior
 committed artifact inventory parses through a confined target path and contains
 a `committed` record for the same target-relative path with the canonical kind
 and producer (`html-page`/`html-render`, `static-file`/`static-files`,
