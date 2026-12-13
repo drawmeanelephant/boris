@@ -567,10 +567,9 @@ pub fn expandIncludesWithReader(
     owner_path: []const u8,
     fail_out: ?*FailInfo,
 ) IncludeError![]u8 {
-    var budget: ExpansionBudget = .{};
     var cache = IncludeCache.init(gpa);
     defer cache.deinit();
-    return expandIncludesWithBudget(io, content_dir, reader, gpa, arena, body, owner_path, fail_out, &budget, &cache);
+    return expandIncludesWithCache(io, content_dir, reader, gpa, arena, body, owner_path, fail_out, &cache);
 }
 
 /// Expansion with a build-scoped cache (#760): identical semantics to
@@ -590,7 +589,45 @@ pub fn expandIncludesWithCache(
     cache: *IncludeCache,
 ) IncludeError![]u8 {
     var budget: ExpansionBudget = .{};
-    return expandIncludesWithBudget(io, content_dir, reader, gpa, arena, body, owner_path, fail_out, &budget, cache);
+    return expandIncludesWithBudget(io, content_dir, reader, gpa, arena, body, owner_path, fail_out, &budget, cache, null);
+}
+
+/// Half-open offsets in the expanded body. One range per root directive
+/// covers its entire subtree, including cache hits and empty replacements.
+pub const Insertion = struct { start: usize, end: usize };
+
+pub const ExpandedBody = struct {
+    bytes: []const u8,
+    insertions: []const Insertion = &.{},
+
+    pub fn fromRoot(self: ExpandedBody, start: usize, end: usize) bool {
+        const next = std.sort.partitionPoint(Insertion, self.insertions, start, struct {
+            fn before(pos: usize, insertion: Insertion) bool {
+                return insertion.end <= pos;
+            }
+        }.before);
+        return next == self.insertions.len or self.insertions[next].start >= end;
+    }
+};
+
+pub fn expandWithInsertions(
+    io: Io,
+    content_dir: Io.Dir,
+    reader: ?IncludeReader,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    body: []const u8,
+    owner_path: []const u8,
+    fail_out: ?*FailInfo,
+    shared_cache: ?*IncludeCache,
+) IncludeError!ExpandedBody {
+    if (std.mem.indexOf(u8, body, "{{include") == null) return .{ .bytes = body };
+    var local = IncludeCache.init(gpa);
+    defer local.deinit();
+    var budget: ExpansionBudget = .{};
+    var insertions: std.ArrayList(Insertion) = .empty;
+    const bytes = try expandIncludesWithBudget(io, content_dir, reader, gpa, arena, body, owner_path, fail_out, &budget, shared_cache orelse &local, &insertions);
+    return .{ .bytes = bytes, .insertions = insertions.items };
 }
 
 const ExpansionBudget = struct {
@@ -621,12 +658,13 @@ fn expandIncludesWithBudget(
     fail_out: ?*FailInfo,
     budget: *ExpansionBudget,
     cache: *IncludeCache,
+    insertions: ?*std.ArrayList(Insertion),
 ) IncludeError![]u8 {
     var stack: std.ArrayList([]const u8) = .empty;
     defer stack.deinit(gpa);
     try stack.append(gpa, owner_path);
     // Root expansion: locus empty so diagnostics use owner_path from the caller.
-    return expandRecursive(io, content_dir, reader, gpa, arena, body, "", &stack, cache, budget, 0, fail_out);
+    return expandRecursive(io, content_dir, reader, gpa, arena, body, "", &stack, cache, budget, 0, fail_out, insertions);
 }
 
 fn expandRecursive(
@@ -642,6 +680,7 @@ fn expandRecursive(
     budget: *ExpansionBudget,
     depth: usize,
     fail_out: ?*FailInfo,
+    insertions: ?*std.ArrayList(Insertion),
 ) IncludeError![]u8 {
     if (depth > max_include_depth) {
         if (fail_out) |f| f.set(1, 1, "", locus_path);
@@ -746,7 +785,7 @@ fn expandRecursive(
 
                 try stack.append(gpa, path);
                 var nested_fail: FailInfo = .{};
-                const value = expandRecursive(io, content_dir, reader, gpa, arena, nested_body, path, stack, cache, budget, depth + 1, &nested_fail) catch |err| {
+                const value = expandRecursive(io, content_dir, reader, gpa, arena, nested_body, path, stack, cache, budget, depth + 1, &nested_fail, null) catch |err| {
                     _ = stack.pop();
                     // nested_fail owns its strings; copy before nested buffers go out of scope.
                     if (fail_out) |f| f.* = nested_fail;
@@ -761,6 +800,7 @@ fn expandRecursive(
                 setFail(fail_out, body, start, path, locus_path);
                 return err;
             };
+            if (insertions) |ranges| try ranges.append(arena, .{ .start = out.items.len, .end = out.items.len + expanded.len });
             try out.appendSlice(arena, expanded);
 
             copy_from = j;
@@ -1161,6 +1201,7 @@ test "expandIncludes bounds exponential fan-out" {
             &fail,
             &budget,
             &cache,
+            null,
         ),
     );
     try std.testing.expect(errorCode(error.ExpansionBudgetExceeded) == .EINCLUDECYCLE);

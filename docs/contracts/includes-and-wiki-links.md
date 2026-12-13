@@ -70,6 +70,8 @@ pages if they contain `.md` / `.mdx`.
 ## Resolve order (HTML)
 
 1. Fence- and inline-code-aware **include expansion** (depth limit 32 + cycle stack).
+   [Documentation links](documentation-links.md) use the expanded code boundaries
+   but rewrite only destinations authored by the root page.
 2. Build per-page **heading id index** from Oliver-rendered body HTML (see
    [heading-ids.md](heading-ids.md)); used only to validate wiki fragments.
 3. Fence- and inline-code-aware **wiki rewrite** against frozen graph nodes (+ optional fragment).

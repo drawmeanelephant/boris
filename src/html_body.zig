@@ -237,7 +237,7 @@ pub fn bodyForInput(
 
 /// Render one already-read page source through Boris's ordered HTML body path.
 ///
-/// Ordering is contractual: parse/adapt, include expansion, wiki rewrite,
+/// Ordering is contractual: parse/adapt, include expansion, doc-link and wiki rewrite,
 /// content-local image rewrite, Aside tokenization, then Oliver/Aside body
 /// streaming. Diagnostics retain the same source-locus behavior as the old
 /// compile-local implementation.
@@ -563,7 +563,7 @@ pub fn renderSourcePlainText(
 }
 
 /// Preprocessing shared by the HTML and plain-text body paths: parse/adapt,
-/// documentation-link rewrite, include expansion, wiki rewrite, content-local
+/// include expansion, documentation-link rewrite, wiki rewrite, content-local
 /// image rewrite, and Aside tokenization — in that fixed order. The returned
 /// segments are slices into `doc_arena`.
 const PreparedBody = struct {
@@ -588,23 +588,6 @@ fn prepareBody(
     }
     const body = (try bodyForInput(arena, options.input_format, source, parsed.doc.body, parsed.doc.body_offset, source_path, false, options.diagnostics)).markdown;
 
-    // Graph-backed Markdown documentation links → canonical page URLs
-    // (pre-render). This runs before include expansion so source-relative links
-    // retain the owning page's source context; included fragments are a
-    // deliberate first-slice limitation.
-    const with_doc_links = (if (options.shared_doclink_map) |shared_map|
-        doclink.rewriteWithSourceMap(arena, body, .{
-            .nodes = options.nodes,
-            .source_path = source_path,
-            .output_path = output_path,
-        }, shared_map)
-    else
-        doclink.rewrite(arena, body, .{
-            .nodes = options.nodes,
-            .source_path = source_path,
-            .output_path = output_path,
-        })) catch return error.ReferenceFailed;
-
     // Scanners below measure offsets in the body slice, but the diagnostics
     // contract specifies the full-source line. Shift by the frontmatter.
     const fail_line_base = include_mod.frontmatterLineBase(source, parsed.doc.body_offset);
@@ -615,41 +598,24 @@ fn prepareBody(
         .ptr = @ptrCast(p),
         .readFn = readIncludeFromProvider,
     } else null;
-    const expanded = (if (options.include_cache) |cache|
-        include_mod.expandIncludesWithCache(
-            io,
-            content_dir,
-            include_reader,
-            gpa,
-            arena,
-            with_doc_links,
-            source_path,
-            &include_fail,
-            cache,
-        )
-    else
-        include_mod.expandIncludesWithReader(
-            io,
-            content_dir,
-            include_reader,
-            gpa,
-            arena,
-            with_doc_links,
-            source_path,
-            &include_fail,
-        )) catch |err| {
+    const expanded = include_mod.expandWithInsertions(io, content_dir, include_reader, gpa, arena, body, source_path, &include_fail, options.include_cache) catch |err| {
         include_mod.printDiagnostic(gpa, err, source_path, include_fail, options.diagnostics);
         return error.IncludeFailed;
     };
+    const with_doc_links = doclink.rewriteExpanded(arena, expanded, .{
+        .nodes = options.nodes,
+        .source_path = source_path,
+        .output_path = output_path,
+    }, options.shared_doclink_map) catch return error.ReferenceFailed;
 
     var wiki_fail: wikilink.FailInfo = .{ .line_base = fail_line_base };
     const with_wiki = (if (options.shared_node_map) |shared_map|
-        wikilink.rewriteWikiLinksWithMapOpts(arena, expanded, shared_map, output_path, &wiki_fail, .{
+        wikilink.rewriteWikiLinksWithMapOpts(arena, with_doc_links, shared_map, output_path, &wiki_fail, .{
             .heading_index = options.heading_index,
             .validate_fragments = options.heading_index != null,
         })
     else
-        wikilink.rewriteWikiLinksOpts(arena, expanded, options.nodes, output_path, &wiki_fail, .{
+        wikilink.rewriteWikiLinksOpts(arena, with_doc_links, options.nodes, output_path, &wiki_fail, .{
             .heading_index = options.heading_index,
             .validate_fragments = options.heading_index != null,
         })) catch |err| {
@@ -863,6 +829,29 @@ test "shared body pipeline preserves include wiki Aside render order" {
     const aside_at = std.mem.indexOf(u8, html, "<aside").?;
     const after = std.mem.indexOf(u8, html, "After").?;
     try std.testing.expect(before < included and included < wiki and wiki < aside_at and aside_at < after);
+}
+
+test "expanded fragment links never borrow the root page's source directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "includes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "includes/outer.md", .data = "{{include includes/inner.md}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "includes/inner.md", .data = "[fragment](target.md) [absolute](/target.md)" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "includes/path.md", .data = "get.md" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const nodes = [_]graph_mod.Node{
+        .{ .id = "local", .source_path = "guides/target.md" },
+        .{ .id = "root", .source_path = "target.md" },
+        .{ .id = "other", .source_path = "includes/target.md" },
+    };
+    const html = try renderSource(io, gpa, tmp.dir, &arena, "[a](target.md){{include includes/outer.md}}[b](/target.md) [mixed](tar{{include includes/path.md}})\n", "guides/page.md", "page.html", .{ .nodes = &nodes });
+    try std.testing.expectEqualStrings(
+        "<p><a href=\"local.html\">a</a><a href=\"target.md\">fragment</a> <a href=\"/target.md\">absolute</a><a href=\"root.html\">b</a> <a href=\"target.md\">mixed</a></p>\n",
+        html,
+    );
 }
 
 test "documentation-link punctuation ids remain structured links through Oliver" {

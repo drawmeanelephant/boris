@@ -411,36 +411,50 @@ const DependencyResolver = struct {
     }
 
     fn scanPage(self: *DependencyResolver, page: PageEntry, body: []const u8, line_base: u32) !void {
-        return self.scanPageWithHtmlLinks(page, body, false, line_base);
-    }
-
-    fn scanPageWithHtmlLinks(self: *DependencyResolver, page: PageEntry, body: []const u8, include_html_links: bool, line_base: u32) !void {
         const from: Endpoint = .{ .type = .page, .value = page.id };
         try self.scanWiki(body, page.source_path, from, line_base);
-        if (include_html_links) {
+        var stack: std.ArrayList([]const u8) = .empty;
+        defer stack.deinit(self.gpa);
+        try stack.append(self.gpa, page.source_path);
+        try self.scanIncludes(body, page.source_path, from, &stack, 0, line_base);
+    }
+
+    fn scanPageWithHtmlLinks(self: *DependencyResolver, page: PageEntry, body: []const u8, cache: *include_mod.IncludeCache, line_base: u32) !void {
+        try self.scanPage(page, body, line_base);
+        if (self.diagnostics.items.len != 0) return;
+
+        var material_buf: std.ArrayList(u8) = .empty;
+        defer material_buf.deinit(self.gpa);
+        // The root must supply the contiguous ]( even when its label
+        // contains an include. Don't expand fragment-only links for planning.
+        if (std.mem.indexOf(u8, body, "](") != null) {
+            var scratch = std.heap.ArenaAllocator.init(self.gpa);
+            defer scratch.deinit();
+            const dir = self.sources.dir;
+            var fail: include_mod.FailInfo = .{ .line_base = line_base };
+            const expanded = include_mod.expandWithInsertions(dir.io, dir.dir, null, self.gpa, scratch.allocator(), body, page.source_path, &fail, cache) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try self.diagnostics.append(self.gpa, try include_mod.makeDiagnostic(self.retain, err, page.source_path, fail));
+                return;
+            };
             var references: std.ArrayList([]const u8) = .empty;
             defer references.deinit(self.gpa);
-            var material_buf: std.ArrayList(u8) = .empty;
-            defer material_buf.deinit(self.gpa);
-            try doclink.collectReferencesAndMaterialWithSourceMap(
+            try doclink.collectExpandedReferences(
                 self.gpa,
-                body,
+                expanded,
                 page.source_path,
                 try self.doclinkMap(),
                 &references,
                 if (self.html_link_materials == null) null else &material_buf,
             );
+            const from: Endpoint = .{ .type = .page, .value = page.id };
             for (references.items) |id| {
                 try self.appendEdge(from, .{ .type = .page, .value = id }, "html-link");
             }
-            if (self.html_link_materials) |materials| {
-                try materials.append(self.gpa, try self.retain.dupe(u8, material_buf.items));
-            }
         }
-        var stack: std.ArrayList([]const u8) = .empty;
-        defer stack.deinit(self.gpa);
-        try stack.append(self.gpa, page.source_path);
-        try self.scanIncludes(body, page.source_path, from, &stack, 0, line_base);
+        if (self.html_link_materials) |materials| {
+            try materials.append(self.gpa, try self.retain.dupe(u8, material_buf.items));
+        }
     }
 };
 
@@ -597,6 +611,8 @@ pub fn populateDependencyIndexWithOptions(
         .input_format = options.input_format,
         .owns_dir = false,
     };
+    var include_cache = include_mod.IncludeCache.init(gpa);
+    defer include_cache.deinit();
     var resolver: DependencyResolver = .{
         .gpa = gpa,
         .retain = retain,
@@ -627,14 +643,14 @@ pub fn populateDependencyIndexWithOptions(
             const adapted = try textile.toMarkdown(source[page.body_offset..], gpa);
             if (!adapted.isOk()) return error.InvalidTextile;
             defer gpa.free(adapted.markdown);
-            try resolver.scanPageWithHtmlLinks(page, adapted.markdown, true, 0);
+            try resolver.scanPageWithHtmlLinks(page, adapted.markdown, &include_cache, 0);
         } else if (options.input_format == .cook) {
             const adapted = try cooklang_seam.toMarkdown(source[page.body_offset..], gpa);
             defer adapted.deinit(gpa);
             if (!adapted.isOk()) return error.InvalidCooklang;
-            try resolver.scanPageWithHtmlLinks(page, adapted.markdown, true, 0);
+            try resolver.scanPageWithHtmlLinks(page, adapted.markdown, &include_cache, 0);
         } else {
-            try resolver.scanPageWithHtmlLinks(page, source[page.body_offset..], true, include_mod.frontmatterLineBase(source, page.body_offset));
+            try resolver.scanPageWithHtmlLinks(page, source[page.body_offset..], &include_cache, include_mod.frontmatterLineBase(source, page.body_offset));
         }
         if (page.parent) |parent| {
             try resolver.appendEdge(
@@ -1854,22 +1870,32 @@ test "incremental dependency index records ordinary Markdown links separately" {
     try cwd.createDirPath(io, content);
     var dir = try cwd.openDir(io, content, .{});
     defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = "index.md", .data = "[Guide](guide.md)\n" });
+    try dir.createDirPath(io, "includes");
+    try dir.writeFile(io, .{ .sub_path = "includes/start.md", .data = "[fragment](other.md)\n\n~~~\n" });
+    try dir.writeFile(io, .{ .sub_path = "index.md", .data = "{{include includes/start.md}}[literal](other.md)\n~~~\n[Guide](guide.md)\n" });
     try dir.writeFile(io, .{ .sub_path = "guide.md", .data = "# Guide\n" });
+    try dir.writeFile(io, .{ .sub_path = "other.md", .data = "# Other\n" });
 
     var index = dependency.DependencyIndex.init(gpa);
     defer index.deinit();
     const nodes = [_]graph_mod.Node{
         .{ .id = "guide", .source_path = "guide.md" },
         .{ .id = "index", .source_path = "index.md" },
+        .{ .id = "other", .source_path = "other.md" },
     };
     var retain_arena = std.heap.ArenaAllocator.init(gpa);
     defer retain_arena.deinit();
-    try populateDependencyIndex(io, gpa, retain_arena.allocator(), content, &nodes, true, &index, null);
+    var materials: std.ArrayList([]const u8) = .empty;
+    defer materials.deinit(gpa);
+    try populateDependencyIndexWithOptions(io, gpa, retain_arena.allocator(), content, &nodes, &index, .{ .html_link_materials = &materials });
+    try std.testing.expect(std.mem.indexOf(u8, materials.items[1], "guide.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, materials.items[1], "other.md") == null);
     const deps = index.forward.get("index") orelse return error.TestUnexpectedResult;
     var found = false;
     for (deps.items) |dep| {
-        if (dep.kind == .html_link and std.mem.eql(u8, dep.path, "guide")) found = true;
+        if (dep.kind != .html_link) continue;
+        try std.testing.expectEqualStrings("guide", dep.path);
+        found = true;
     }
     try std.testing.expect(found);
 }
