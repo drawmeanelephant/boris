@@ -48,6 +48,7 @@ body {
 .site-search__label { display: block; margin-bottom: 0.35rem; font-size: 0.78rem; font-weight: 750; letter-spacing: 0.02em; }
 .site-search__controls { display: flex; gap: 0.35rem; }
 .site-search input { min-width: 0; width: 100%; box-sizing: border-box; padding: 0.45rem 0.55rem; border: 1px solid var(--line); border-radius: 0.4rem; color: inherit; background: Canvas; font: inherit; }
+.site-search input::placeholder { color: var(--muted); opacity: 1; }
 .site-search button { flex: 0 0 auto; padding: 0.45rem 0.6rem; border: 1px solid var(--line); border-radius: 0.4rem; color: inherit; background: color-mix(in srgb, var(--accent) 15%, Canvas); font: inherit; cursor: pointer; }
 .site-search button:hover, .site-search button:focus-visible { background: color-mix(in srgb, var(--accent) 25%, Canvas); }
 .site-search__status { margin: 0.55rem 0 0; font-size: 0.78rem; opacity: 0.72; }
@@ -180,6 +181,10 @@ main .page-metadata dd { margin: 0; padding: 0; border: 0; }
   main { grid-area: main; }
   .site-footer { grid-area: footer; }
   .site-nav { position: static; max-height: none; }
+}
+
+@media screen and (width < 74rem) {
+  .page-toc { max-height: min(12rem, 25vh); overflow: auto; }
 }
 
 @media screen and (min-width: 74rem) {
