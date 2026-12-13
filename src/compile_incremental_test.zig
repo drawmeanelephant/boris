@@ -2007,6 +2007,16 @@ test "documentation links respect Oliver block boundaries in multiline titles" {
     );
 }
 
+test "documentation links after include-created code ignore a stray backtick in a prior block" {
+    try expectDoclinkEndToEnd(
+        "stray-before-include-code",
+        "stray `\n\n{{include includes/tick.md}}literal{{include includes/tick.md}} [real](target.md)\n",
+        "content/includes/tick.md",
+        "`",
+        "<p>stray `</p>\n<p><code>literal</code> <a href=\"safe.html\">real</a></p>\n",
+    );
+}
+
 test "documentation links stay literal in include-created code spans" {
     try expectDoclinkEndToEnd(
         "code-span",

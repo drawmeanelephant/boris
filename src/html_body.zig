@@ -241,204 +241,6 @@ pub fn bodyForInput(
 /// content-local image rewrite, Aside tokenization, then Oliver/Aside body
 /// streaming. Diagnostics retain the same source-locus behavior as the old
 /// compile-local implementation.
-// ---------------------------------------------------------------------------
-// Footnote reconciliation across component boundaries (#860)
-// ---------------------------------------------------------------------------
-
-/// One footnote definition in a markdown segment: its label and the
-/// [start, end) source range of the definition lines (the `[^label]:` line
-/// plus indented continuation lines up to a blank line).
-const FootnoteDef = struct { label: []const u8, start: usize, end: usize };
-
-const SegmentFootnotes = struct {
-    refs: std.StringHashMapUnmanaged(void) = .empty,
-    defs: std.ArrayList(FootnoteDef) = .empty,
-};
-
-const FootnoteFence = struct { ch: u8, run: usize };
-
-fn footnoteFenceOpener(line: []const u8) ?FootnoteFence {
-    var i: usize = 0;
-    while (i < line.len and line[i] == ' ' and i < 3) : (i += 1) {}
-    if (i >= line.len) return null;
-    const ch = line[i];
-    if (ch != '`' and ch != '~') return null;
-    var run: usize = 0;
-    while (i + run < line.len and line[i + run] == ch) : (run += 1) {}
-    if (run < 3) return null;
-    return .{ .ch = ch, .run = run };
-}
-
-/// Collect `[^label]` references on one line, skipping inline code spans
-/// (backtick-run matched; code spans do not cross lines).
-fn scanFootnoteRefsOnLine(arena: std.mem.Allocator, line: []const u8, refs: *std.StringHashMapUnmanaged(void)) !void {
-    var i: usize = 0;
-    while (i < line.len) {
-        if (line[i] == '`') {
-            var run: usize = 0;
-            while (i + run < line.len and line[i + run] == '`') : (run += 1) {}
-            var j = i + run;
-            var closed = false;
-            while (j < line.len) {
-                if (line[j] == '`') {
-                    var run2: usize = 0;
-                    while (j + run2 < line.len and line[j + run2] == '`') : (run2 += 1) {}
-                    if (run2 == run) {
-                        i = j + run2;
-                        closed = true;
-                        break;
-                    }
-                    j += run2;
-                } else {
-                    j += 1;
-                }
-            }
-            if (!closed) i += run;
-            continue;
-        }
-        if (line[i] == '[' and i + 2 < line.len and line[i + 1] == '^') {
-            var j = i + 2;
-            while (j < line.len and line[j] != ']' and line[j] != '[' and line[j] != ' ' and line[j] != '\t') : (j += 1) {}
-            if (j < line.len and line[j] == ']' and j > i + 2) {
-                try refs.put(arena, line[i + 2 .. j], {});
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Scan one markdown segment for footnote references and definition lines.
-/// Fenced blocks are skipped; a definition is a `[^label]:` line at up to
-/// three spaces of indentation.
-fn scanSegmentFootnotes(arena: std.mem.Allocator, md: []const u8, out: *SegmentFootnotes) !void {
-    var fence: ?FootnoteFence = null;
-    var pos: usize = 0;
-    while (pos < md.len) {
-        const nl = std.mem.indexOfScalarPos(u8, md, pos, '\n') orelse md.len;
-        const line = md[pos..nl];
-        const line_end = if (nl < md.len) nl + 1 else nl;
-        if (fence) |f| {
-            if (footnoteFenceOpener(line)) |op| {
-                if (op.ch == f.ch and op.run >= f.run) fence = null;
-            }
-        } else if (footnoteFenceOpener(line)) |op| {
-            fence = op;
-        } else {
-            var indent: usize = 0;
-            while (indent < line.len and line[indent] == ' ' and indent < 3) : (indent += 1) {}
-            var def_label_end: ?usize = null;
-            if (std.mem.startsWith(u8, line[indent..], "[^")) {
-                const base = indent + 2;
-                var j = base;
-                while (j < line.len and line[j] != ']' and line[j] != '[' and line[j] != ' ' and line[j] != '\t') : (j += 1) {}
-                if (j < line.len and line[j] == ']' and j + 1 < line.len and line[j + 1] == ':' and j > base) {
-                    def_label_end = j;
-                }
-            }
-            if (def_label_end) |dle| {
-                const label = line[indent + 2 .. dle];
-                var end = line_end;
-                // Indented continuation lines belong to the definition.
-                var cpos = end;
-                while (cpos < md.len) {
-                    const cnl = std.mem.indexOfScalarPos(u8, md, cpos, '\n') orelse md.len;
-                    const cline = md[cpos..cnl];
-                    if (cline.len == 0 or (cline[0] != ' ' and cline[0] != '\t') or footnoteFenceOpener(cline) != null) break;
-                    end = if (cnl < md.len) cnl + 1 else cnl;
-                    cpos = if (cnl < md.len) cnl + 1 else cnl;
-                }
-                try out.defs.append(arena, .{ .label = label, .start = pos, .end = end });
-                // References inside the definition body count, but the def
-                // label itself is not a reference.
-                try scanFootnoteRefsOnLine(arena, line[dle + 1 ..], &out.refs);
-                pos = cpos;
-                continue;
-            }
-            try scanFootnoteRefsOnLine(arena, line, &out.refs);
-        }
-        pos = line_end;
-    }
-}
-
-const FootnoteMove = struct { to_seg: usize, text: []const u8 };
-const FootnoteRemoval = struct { seg: usize, start: usize, end: usize };
-
-/// Move footnote definitions that a component split from their references
-/// (#860): a definition whose own segment never references its label is
-/// relocated — source text moved, never duplicated — to the first segment
-/// that references it, so that segment's parse renders the reference and the
-/// footnotes section. Definitions nothing references stay where the author
-/// put them. Returns the input segments unchanged when nothing moves.
-fn reconcileFootnotes(arena: std.mem.Allocator, segments: []const aside.Segment) ![]const aside.Segment {
-    const scans = try arena.alloc(SegmentFootnotes, segments.len);
-    for (scans) |*sc| sc.* = .{};
-    for (segments, 0..) |seg, i| {
-        if (seg == .markdown) try scanSegmentFootnotes(arena, seg.markdown, &scans[i]);
-    }
-
-    var moves: std.ArrayList(FootnoteMove) = .empty;
-    var removals: std.ArrayList(FootnoteRemoval) = .empty;
-    for (segments, 0..) |seg, i| {
-        if (seg != .markdown) continue;
-        for (scans[i].defs.items) |def| {
-            if (scans[i].refs.contains(def.label)) continue;
-            var target: ?usize = null;
-            for (scans, 0..) |*other, j| {
-                if (j == i) continue;
-                if (other.refs.contains(def.label)) {
-                    target = j;
-                    break;
-                }
-            }
-            const t = target orelse continue;
-            try moves.append(arena, .{ .to_seg = t, .text = segments[i].markdown[def.start..def.end] });
-            try removals.append(arena, .{ .seg = i, .start = def.start, .end = def.end });
-        }
-    }
-    if (moves.items.len == 0) return segments;
-
-    const rebuilt = try arena.dupe(aside.Segment, segments);
-    const rebuilt_md = try arena.alloc([]const u8, segments.len);
-    for (rebuilt_md, 0..) |*slot, i| {
-        slot.* = if (segments[i] == .markdown) segments[i].markdown else "";
-    }
-
-    // Removals per segment, applied descending so ranges stay valid.
-    for (rebuilt_md, 0..) |*slot, i| {
-        var seg_removals: std.ArrayList(FootnoteRemoval) = .empty;
-        defer seg_removals.deinit(arena);
-        for (removals.items) |r| {
-            if (r.seg == i) try seg_removals.append(arena, r);
-        }
-        if (seg_removals.items.len == 0) continue;
-        std.mem.sort(FootnoteRemoval, seg_removals.items, {}, struct {
-            fn less(_: void, a: FootnoteRemoval, b: FootnoteRemoval) bool {
-                return a.start > b.start;
-            }
-        }.less);
-        var md = slot.*;
-        for (seg_removals.items) |r| {
-            const joined = try std.fmt.allocPrint(arena, "{s}{s}", .{ md[0..r.start], md[r.end..] });
-            md = joined;
-        }
-        slot.* = md;
-    }
-
-    // Appends: a moved definition lands at the end of its referencing
-    // segment, blank-line separated so it cannot lazily continue prose.
-    for (moves.items) |move| {
-        const base = std.mem.trim(u8, rebuilt_md[move.to_seg], "\n");
-        rebuilt_md[move.to_seg] = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ base, move.text });
-    }
-
-    for (rebuilt, 0..) |*seg, i| {
-        if (seg.* == .markdown) seg.* = .{ .markdown = rebuilt_md[i] };
-    }
-    return rebuilt;
-}
-
 pub fn renderSource(
     io: Io,
     gpa: std.mem.Allocator,
@@ -456,7 +258,7 @@ pub fn renderSource(
     // reference and its definition splits them across Oliver parses, which
     // drops the definition and leaves the reference literal. Move split
     // definitions to a referencing segment before rendering.
-    const segs = try reconcileFootnotes(arena, prepared.tok.segments);
+    const segs = (try aside.reconcileFootnotes(arena, prepared.tok.segments)).segments;
 
     var html_buf: std.ArrayList(u8) = .empty;
     for (segs) |seg| {
@@ -752,6 +554,39 @@ test "footnote definition split by an Aside reconciles (#860)" {
     // the segment parse, unchanged behavior).
     const html3 = try renderSource(io, gpa, content_dir, &whiteboard, "Plain.\n\n<Aside kind=\"tip\">\ntip\n</Aside>\n\n[^1]: orphan body\n", "index.md", "index.html", .{});
     try std.testing.expect(std.mem.indexOf(u8, html3, "footnote-ref") == null);
+}
+
+test "documentation links in moved footnotes use their rendering segment's references" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const component = "\n\n<Aside kind=\"tip\">\nnote\n</Aside>\n\n";
+    const definition = "[inner]: https://inner.test\n\n";
+    const note = "[^f]: [outer [inner]](target.md)\n\n";
+    const active = "<a href=\"safe.html\">outer [inner]</a>";
+    const inactive = "[outer <a href=\"https://inner.test\">inner</a>](target.md)";
+    const map = try doclink.buildSourceNodeMap(arena.allocator(), &nodes);
+    const cases = [_]struct { source: []const u8, expected: []const u8, refs: usize }{
+        .{ .source = "See[^f]" ++ component ++ note ++ definition, .expected = active, .refs = 1 },
+        .{ .source = note ++ component ++ definition ++ "See[^f]\n", .expected = inactive, .refs = 0 },
+        .{
+            .source = "See[^f] and [^g]\n\n" ++ component ++ note ++ "[^g]: second\n\n[after [other]](target.md)\n\n" ++ definition,
+            .expected = "<a href=\"safe.html\">after [other]</a>",
+            .refs = 2,
+        },
+    };
+    for (cases) |case| {
+        const html = try renderSource(std.testing.io, gpa, tmp.dir, &arena, case.source, "a.md", "a.html", .{ .nodes = &nodes });
+        try std.testing.expect(std.mem.indexOf(u8, html, case.expected) != null);
+        var refs: std.ArrayList([]const u8) = .empty;
+        var material: std.ArrayList(u8) = .empty;
+        try doclink.collectReferencesAndMaterialWithSourceMap(arena.allocator(), case.source, "a.md", &map, &refs, &material);
+        try std.testing.expectEqual(case.refs, refs.items.len);
+        try std.testing.expectEqual(case.refs == 0, material.items.len == 0);
+    }
 }
 
 test "component diagnostics use ECOMPONENT and full-source locator" {

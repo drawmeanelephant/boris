@@ -554,20 +554,22 @@ fn linkSpans(allocator: std.mem.Allocator, body: []const u8) !render.LinkSpans {
     var spans: render.LinkSpans = .{};
     errdefer spans.deinit(allocator);
     if (std.mem.indexOf(u8, body, "<Aside") == null and std.mem.indexOf(u8, body, "<Details") == null) {
-        try render.appendMarkdownLinkSpans(allocator, body, 0, &spans);
+        try render.appendMarkdownLinkSpans(allocator, body, body, &.{}, &spans);
         return spans;
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const tokens = try aside.tokenizeBody(body, arena.allocator());
-    for (tokens.segments) |segment| {
+    const reconciled = try aside.reconcileFootnotes(arena.allocator(), tokens.segments);
+    for (reconciled.segments, 0..) |segment, i| {
         const md = switch (segment) {
             .markdown => |md| md,
             .aside => |component| component.body,
             .details => |component| component.body,
         };
         if (md.len == 0) continue;
-        try render.appendMarkdownLinkSpans(allocator, md, @intFromPtr(md.ptr) - @intFromPtr(body.ptr), &spans);
+        const origins = if (reconciled.origins.len == 0) &.{} else reconciled.origins[i];
+        try render.appendMarkdownLinkSpans(allocator, md, body, origins, &spans);
     }
     return spans;
 }
@@ -653,7 +655,9 @@ fn scanDestinations(expanded: include_mod.ExpandedBody, visitor: anytype) !void 
             }
             continue;
         }
-        if (body[i] == '`') {
+        // With expanded code ranges, an unmatched tick is literal. Looking
+        // ahead for another run could pair it across a paragraph boundary.
+        if (!check_code and body[i] == '`') {
             var run: usize = 0;
             while (i + run < body.len and body[i + run] == '`') : (run += 1) {}
             if (code_run == 0) {

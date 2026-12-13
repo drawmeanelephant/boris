@@ -1,3 +1,3 @@
 ### Fixed
 
-- Preserve literal [Markdown documentation-link destinations](/docs/contracts/documentation-links.md) and heading anchors when a nested reference link deactivates the outer link.
+- Preserve literal [documentation-link destinations](/docs/contracts/documentation-links.md) and heading anchors when a nested reference deactivates the outer link. Resolve active links in moved footnotes and after include-created code preceded by a stray backtick.

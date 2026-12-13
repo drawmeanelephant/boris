@@ -107,11 +107,14 @@ change whether a root-authored link is active.
 Both checks share a lazy index of Oliver source spans in the rendering
 dialect. When an expansion can affect backtick spans or fences, the same
 pass identifies code ranges, including fences in containers such as
-blockquotes. Each Markdown segment is parsed at most once per scan. Boris
-uses its existing component tokenizer to respect the separate reference
-scopes of surrounding prose, Asides and Details. The check cannot confirm
-links that appear only after later preprocessing or links
-without a distinct Oliver node (for example inside flattened image
+blockquotes. With those ranges available, stray backticks cannot suppress
+links in a later paragraph. Each Markdown segment is parsed at most once
+per scan. Boris uses the same component tokenizer and footnote relocation
+as HTML rendering. A footnote moved across an Aside or Details uses the
+reference definitions of its receiving segment. Spans map back to the
+expanded body before checking root provenance or collecting dependencies.
+The check cannot confirm links that appear only after later preprocessing
+or links without a distinct Oliver node (for example inside flattened image
 descriptions). It does not extend support to multiline labels.
 
 Rewriting may be more conservative than recognition — multiline labels and

@@ -156,26 +156,46 @@ pub const LinkSpans = struct {
     }
 };
 
+pub const SourceRun = struct {
+    start: usize = 0,
+    bytes: []const u8,
+};
+
 /// Record one independently rendered Markdown segment in body coordinates.
 /// Footnotes are separate subtrees in the same source coordinate space.
-pub fn appendMarkdownLinkSpans(allocator: std.mem.Allocator, md: []const u8, offset: usize, spans: *LinkSpans) !void {
+pub fn appendMarkdownLinkSpans(allocator: std.mem.Allocator, md: []const u8, body: []const u8, origins: []const SourceRun, spans: *LinkSpans) !void {
     var result = try oliver.parse(allocator, md, .markdown, .{ .markdown = markdown_options });
     defer result.deinit();
 
-    try collectLinkSpans(allocator, result.document.root, offset, spans);
+    const runs = if (origins.len == 0) &[_]SourceRun{.{ .bytes = md }} else origins;
+    try collectLinkSpans(allocator, result.document.root, body, runs, spans);
     for (result.document.footnotes.items) |def| {
-        try collectLinkSpans(allocator, def.node, offset, spans);
+        try collectLinkSpans(allocator, def.node, body, runs, spans);
     }
 }
 
-fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, offset: usize, spans: *LinkSpans) !void {
+fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, body: []const u8, runs: []const SourceRun, spans: *LinkSpans) !void {
     var it = try oliver.document.Document.Iterator.init(allocator, root);
     defer it.deinit();
     while (try it.next()) |node| {
-        if (node.tag == .link or node.tag == .image) {
-            try spans.links.put(allocator, .{ .start = offset + node.span.start, .end = offset + node.span.end }, {});
-        } else if (node.tag == .code_span or node.tag == .code_block) {
-            try spans.code.put(allocator, offset + node.span.start, offset + node.span.end);
+        const link = node.tag == .link or node.tag == .image;
+        if (!link and node.tag != .code_span and node.tag != .code_block) continue;
+        const next = std.sort.partitionPoint(SourceRun, runs, node.span.start, struct {
+            fn before(pos: u32, run: SourceRun) bool {
+                return run.start <= pos;
+            }
+        }.before);
+        if (next == 0) continue;
+        const run = runs[next - 1];
+        // A span crossing a splice has no contiguous source destination.
+        if (node.span.end > run.start + run.bytes.len) continue;
+        const offset = @intFromPtr(run.bytes.ptr) - @intFromPtr(body.ptr);
+        const start = offset + (node.span.start - run.start);
+        const end = offset + (node.span.end - run.start);
+        if (link) {
+            try spans.links.put(allocator, .{ .start = start, .end = end }, {});
+        } else {
+            try spans.code.put(allocator, start, end);
         }
     }
 }
