@@ -20,11 +20,10 @@ page depend on color, hover, a pointer, or a runtime script.
 - Tables scroll horizontally when needed instead of shrinking into an
   unreadable grid. Code blocks are scrollable and preserve their language
   class from Oliver.
-- The desktop two/three-column compositions collapse into a single reading
-  order at 860px. Navigation, metadata, children, and the TOC are never
-  hidden; they become normal stacked regions. A children block whose
-  `{{children}}` slot is empty (a leaf page) is hidden entirely, so its
-  label is not announced over nothing.
+- The main layout uses a single reading column. Contents opens the site
+  navigation in the masthead. A longer outline follows the article. The
+  named layouts keep their responsive columns. Empty children blocks are
+  hidden so a leaf has no orphan heading.
 - `prefers-color-scheme: dark` changes the paper, ink, rule, and code tokens,
   while `prefers-reduced-motion: reduce` disables smooth scrolling and
   transitions.

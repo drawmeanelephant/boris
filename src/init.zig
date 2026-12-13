@@ -82,135 +82,145 @@ pub const archetype_names: []const u8 = blk: {
 
 const index_md =
     \\---
-    \\title: My Boris Site
-    \\tags: [home]
+    \\title: Field guide
+    \\tags: [handbook]
     \\---
     \\
-    \\# Welcome
+    \\# Your first build
     \\
-    \\This is a fresh [Boris](https://github.com/drawmeanelephant/boris)
-    \\documentation site. It already has a page graph: this trunk page,
-    \\two guides beneath it, wiki links between them, and one semantic
-    \\relation.
+    \\Make a change here and see it in the browser. Then follow a link to
+    \\the next page and see how the two fit together.
     \\
-    \\Start here:
+    \\## Open the preview
     \\
-    \\- [[guides/getting-started]] — add your own pages and watch the graph grow.
-    \\- [[guides/publishing]] — turn the site into a verified publication.
+    \\From the directory containing `boris.json`, run:
     \\
-    \\## Anatomy of this starter
-    \\
-    \\The tree `boris init` created:
-    \\
-    \\```text
-    \\content/
-    \\  index.md                    trunk page (this one)
-    \\  guides/getting-started.md   satellite, parent: index
-    \\  guides/publishing.md        satellite, parent: index
-    \\themes/boris/                 the catalog boris theme (graph slots, search UI)
-    \\boris.json                    publication profile (GitHub Pages)
-    \\standard-site.json            Atmosphere profile (edit the fake DID/URL)
+    \\```sh
+    \\boris watch --profile boris.json --serve
     \\```
     \\
-    \\The theme renders the graph, not just the prose: tags in the page
-    \\header, this page's satellites under "In this section", and the
-    \\relation at the foot of [[guides/publishing]] ("Related") and of
-    \\[[guides/getting-started]] ("Linked from").
+    \\Open the loopback address Boris prints. Leave the terminal running,
+    \\edit the first sentence of `content/index.md`, and save. The page
+    \\reloads after a successful build.
     \\
-    \\Search is wired up: the compiler publishes
-    \\`dist/_boris/search/search-index.json` and this theme ships the
-    \\no-dependency browser client that queries it. Press `/` on any page.
+    \\<Aside kind="tip" id="find-a-page">
+    \\
+    \\Press `/` and search for **frontmatter**. Follow the result to the
+    \\exact section, or press Escape to clear the search.
+    \\
+    \\</Aside>
+    \\
+    \\## Find your way around
+    \\
+    \\| File | What you can change |
+    \\| --- | --- |
+    \\| `content/index.md` | The page you’re reading |
+    \\| `content/guides/` | The two guides in the menu |
+    \\| `themes/boris/` | The layout, styles and footer |
+    \\| `boris.json` | The input folder and public target |
+    \\
+    \\Try [[guides/getting-started]] to add a page. When the links look
+    \\right, use [[guides/publishing]] to check the files in `dist/`.
     \\
 ;
 
 const getting_started_md =
     \\---
-    \\title: Getting Started
+    \\title: Add a page
     \\parent: index
     \\tags: [guides]
     \\---
     \\
-    \\# Getting Started
+    \\# Add a page
     \\
-    \\A page is one Markdown file with YAML frontmatter. The frontmatter
-    \\`id` is derived from the path unless you write one; `title`, `tags`,
-    \\and `parent` shape the graph.
+    \\A file gets an address from its path. Give it a parent to put it
+    \\in the menu under another page.
     \\
-    \\## Add a page
+    \\## Write a satellite
     \\
-    \\Create `content/guides/example.md`:
+    \\Save this as `content/guides/packing.md` alongside the two guides:
     \\
     \\```markdown
     \\---
-    \\title: Example
+    \\title: Packing list
     \\parent: index
-    \\tags: [guides]
+    \\tags: [guides, trips]
     \\---
     \\
-    \\# Example
+    \\# Packing list
     \\
-    \\Hello from [[index]].
+    \\- Pencil and pocket notebook
+    \\- Spare socks
+    \\
+    \\Back to [[index]].
     \\```
     \\
-    \\Rebuild with `boris --input content --html-dir dist --theme themes/boris`
-    \\and the page appears in the nav forest, the breadcrumb chain, and the
-    \\frozen graph.
+    \\With the [[index|preview]] running, look for **Packing list** in the
+    \\menu. Follow the last link on the new page to return home.
     \\
-    \\## Frontmatter at a glance
+    \\## Read the frontmatter
     \\
-    \\- `title` — page title (`{{title}}`, search, and metadata).
-    \\- `parent` — entity id of the structural parent (this page lives under
-    \\  `index`).
-    \\- `tags` — free-form list rendered into page metadata.
-    \\- `relations` — semantic edges such as `[relates_to=target]`; see
-    \\  [semantic relations](https://github.com/drawmeanelephant/boris/blob/main/docs/contracts/semantic-relations.md).
+    \\| Field | What it does |
+    \\| --- | --- |
+    \\| `title` | Names the page in navigation and search |
+    \\| `parent` | Places this satellite under the trunk `index` |
+    \\| `tags` | Lists topics in the page metadata |
+    \\| `relations` | Connects pages across branches |
     \\
-    \\A wiki link `[[getting-started]]` is a real graph edge: a link to a
-    \\missing page fails the build instead of rendering as dead prose.
+    \\<Details summary="How do I link to the new page?">
+    \\
+    \\Its id is `guides/packing`. Write `[[guides/packing|What to bring]]`
+    \\in another page. The text after the bar is the label. A mistyped id
+    \\stops the build, so check the filename if the link fails.
+    \\
+    \\</Details>
+    \\
+    \\See [[guides/publishing]] for the checks to run before sharing.
     \\
 ;
 
 const publishing_md =
     \\---
-    \\title: Publishing
+    \\title: Check a publication
     \\parent: index
     \\tags: [guides]
     \\relations: [relates_to=guides/getting-started]
     \\---
     \\
-    \\# Publishing
+    \\# Check a publication
     \\
-    \\Boris treats the deployment URL as publication truth, not an incidental
-    \\detail. The starter profile declares one public HTML target:
+    \\The profile builds one public HTML target in `dist/`. Start in the
+    \\project root and inspect the plan before writing any files.
     \\
-    \\```json
-    \\{
-    \\  "format": "boris-publication-profile",
-    \\  "schema_version": 1,
-    \\  "input": "content",
-    \\  "targets": [
-    \\    { "name": "public", "output": "dist", "public": true, "theme": "themes/boris" }
-    \\  ]
-    \\}
+    \\```sh
+    \\boris plan --profile boris.json
+    \\boris validate --profile boris.json
+    \\boris build --profile boris.json
+    \\boris proof verify --max-warnings 0
     \\```
     \\
-    \\Inspect the normalized plan before publishing:
+    \\Look for three passing checks. The report in
+    \\`dist/_boris/proof/checks.json` covers file integrity, rendered HTML
+    \\and the search index. It describes the local build.
     \\
-    \\```text
-    \\boris plan --profile boris.json
+    \\## GitHub Pages
+    \\
+    \\Follow the [Pages guide](https://github.com/drawmeanelephant/boris/blob/main/docs/github-pages.md)
+    \\to set up the workflow. It checks the site address against the Pages
+    \\configuration and uploads the verified files.
+    \\
+    \\## Standard.site
+    \\
+    \\The second profile, `standard-site.json`, comes with a placeholder
+    \\DID and site address. Replace both with your own values and inspect
+    \\the planned records offline:
+    \\
+    \\```sh
     \\boris standard-site plan --profile standard-site.json
     \\```
     \\
-    \\The official GitHub Pages workflow (see the repository's
-    \\`docs/github-pages.md`) builds a verified target: it resolves the Pages
-    \\location from `actions/configure-pages`, fails on any URL projection
-    \\that disagrees with it, uploads only inventory-verified files, and
-    \\retains a separate evidence artifact. Atmosphere publication uses
-    \\`standard-site.json`: replace the obviously-fake DID and URL
-    \\before `standard-site publish`. This starter page is related to
-    \\[[guides/getting-started]] so the semantic graph has an edge to inspect:
-    \\the theme lists it below this page under "Related", and Getting
-    \\Started lists this page under "Linked from".
+    \\Want to make one more change? [[guides/getting-started]] walks
+    \\through adding a satellite.
     \\
 ;
 
@@ -219,7 +229,7 @@ const starter_profile =
     \\  "format": "boris-publication-profile",
     \\  "schema_version": 1,
     \\  "input": "content",
-    \\  "site": { "title": "My Boris Site" },
+    \\  "site": { "title": "Field guide" },
     \\  "targets": [
     \\    { "name": "public", "output": "dist", "public": true, "theme": "themes/boris" }
     \\  ]
@@ -235,14 +245,14 @@ const standard_site_profile =
     \\  "format": "boris-publication-profile",
     \\  "schema_version": 1,
     \\  "input": "content",
-    \\  "site": { "title": "My Boris Site" },
+    \\  "site": { "title": "Field guide" },
     \\  "publication": {
     \\    "target": "standard-site",
     \\    "base_url": "https://replace-me.example.com/",
     \\    "origin": "https://replace-me.example.com/",
     \\    "base_path": "",
     \\    "did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
-    \\    "name": "My Boris Site",
+    \\    "name": "Field guide",
     \\    "show_in_discover": false,
     \\    "prune": false
     \\  },
@@ -257,133 +267,156 @@ const standard_site_profile =
 
 const garden_index_md =
     \\---
-    \\title: Seedling Garden
-    \\tags: [garden]
+    \\title: Sill notes
+    \\tags: [windowsill, spring]
     \\---
     \\
-    \\# Seedling Garden
+    \\# The kitchen nursery
     \\
-    \\A digital garden is a pile of notes that link to each other. This
-    \\starter is flat on purpose: every note declares `parent: index`, and
-    \\the meaning lives in wiki links and semantic relations instead of
-    \\folders.
+    \\![A pea tendril reaching past a terracotta pot, with a pair of cuttings in a blue glass jar](index.assets/sill.svg)
     \\
-    \\Wander:
+    \\My garden is a plank above the sink. In March I measured it with a
+    \\piece of string. There’s room for six pots if I do the washing up
+    \\with my elbows in.
     \\
-    \\- [[notes/digital-garden]] — what this shape is for.
-    \\- [[notes/wiki-links]] — how a wiki link becomes a validated edge.
-    \\- [[notes/composition]] — compose one page from `{{include}}` fragments.
-    \\- [[notes/semantic-relations]] — typed edges such as `relates_to`.
+    \\## Two ways in
+    \\
+    \\Follow a stem from [[notes/cuttings|a jar of mint]] to
+    \\[[notes/composition|its first pot]], or start with the
+    \\[[notes/windowsill|map of the light]] and find out
+    \\[[notes/trades|who took the spare plants]].
     \\
     \\<Aside kind="tip" id="garden-0">
     \\
-    \\Every `[[link]]` is checked at build time: a link to a missing page
-    \\fails the build instead of rotting into dead prose.
+    \\Write the date on the jar in chinagraph pencil. I keep promising
+    \\myself I’ll remember which cutting went in first.
     \\
     \\</Aside>
     \\
 ;
 
-const garden_digital_garden_md =
+const garden_windowsill_md =
     \\---
-    \\title: Digital Gardens
+    \\title: A map of the light
     \\parent: index
-    \\tags: [garden, notes]
-    \\relations: [relates_to=notes/wiki-links]
+    \\tags: [light, observation]
+    \\relations: [relates_to=notes/cuttings]
     \\---
     \\
-    \\# Digital Gardens
+    \\# A map of the light
     \\
-    \\Gardens trade chronology for connection. Notes such as
-    \\[[notes/wiki-links]] and [[notes/composition]] accrete edges over
-    \\time; `boris check` reports the graph's health and
-    \\`boris impact notes/wiki-links` shows what breaks when a note moves.
+    \\I traced the edge of the sun on the sill with masking tape. By noon
+    \\the strips looked like a little railway junction.
     \\
-    \\The graph is flat-ish by choice — every note is a satellite of
-    \\[[index]] — because the structure that matters is the link web, not
-    \\the tree. [[notes/semantic-relations]] adds the typed edges.
+    \\## March, clear morning
+    \\
+    \\| Hour | Where the sun lands |
+    \\| --- | --- |
+    \\| 8 am | The dish rack and the leftmost pot |
+    \\| 10 am | The whole plank except the jar |
+    \\| Noon | A triangle on the wall |
+    \\
+    \\That strip of shade is where I keep [[notes/cuttings]]. The pea
+    \\gets the brightest end until it goes to [[notes/trades|Jo’s balcony]].
+    \\
+    \\{{include includes/house-style.md}}
     \\
 ;
 
-const garden_wiki_links_md =
+const garden_cuttings_md =
     \\---
-    \\title: Wiki Links
+    \\title: Mint in a jar
     \\parent: index
-    \\tags: [garden, notes]
+    \\tags: [mint, water]
+    \\relations: [relates_to=notes/windowsill]
     \\---
     \\
-    \\# Wiki Links
+    \\# Mint in a jar
     \\
-    \\Write `[[entity-id]]` and Boris rewrites it to the target's output
-    \\path, with an optional `[[entity-id|display label]]` or
-    \\`[[entity-id#heading-id]]` fragment. Every link is a real edge in the
-    \\frozen graph — see [[notes/semantic-relations]] for the typed cousins.
+    \\The last sprig from Sunday’s market survived the walk home in a
+    \\coat pocket. I pinched off the lowest leaves and put the bare joint
+    \\under water in a mustard jar.
     \\
-    \\Try it: this note links back to [[notes/digital-garden]] and forward
-    \\to [[notes/composition]].
+    \\## Nine days later
+    \\
+    \\One white thread. By Friday there were five, and the longest had
+    \\turned a corner along the bottom of the glass.
+    \\
+    \\I kept the jar in [[notes/windowsill|the shady corner]]. Now it’s
+    \\time for [[notes/composition]].
+    \\
+    \\{{include includes/link-roll.md}}
     \\
 ;
 
-const garden_semantic_relations_md =
+const garden_trades_md =
     \\---
-    \\title: Semantic Relations
+    \\title: The plant exchange
     \\parent: index
-    \\tags: [garden, notes]
-    \\relations: [implements=notes/wiki-links, relates_to=notes/digital-garden]
+    \\tags: [neighbours, mint]
+    \\relations: [depends_on=notes/cuttings, relates_to=notes/windowsill]
     \\---
     \\
-    \\# Semantic Relations
+    \\# The plant exchange
     \\
-    \\Frontmatter `relations` declares typed, directional edges —
-    \\`relates_to`, `implements`, `depends_on`, `supersedes` — validated
-    \\against the frozen graph and rendered by the theme's `{{relations}}`
-    \\and `{{backlinks}}` slots. This page claims it *implements*
-    \\[[notes/wiki-links]]; the ledger theme prints both directions.
+    \\Jo arrived with an empty biscuit tin and left with a pea plant
+    \\sticking out of it. Her balcony gets the hour of afternoon light
+    \\that [[notes/windowsill|my kitchen misses]].
+    \\
+    \\## The ledger
+    \\
+    \\- **Out** — one pea, two pots of [[notes/cuttings|market mint]].
+    \\- **In** — a fistful of nasturtium seeds in a folded bus ticket.
+    \\- **Owed** — a handful of grit for [[notes/composition|the next batch]].
+    \\
+    \\<Details summary="What was on the ticket?">
+    \\
+    \\“Orange ones, I think.” I’ve left a space in the ledger for the
+    \\actual colour.
+    \\
+    \\</Details>
     \\
 ;
 
 const garden_composition_md =
     \\---
-    \\title: Composition with Includes
+    \\title: The first pot
     \\parent: index
-    \\tags: [garden, notes]
-    \\relations: [depends_on=notes/wiki-links]
+    \\tags: [soil, mint]
+    \\relations: [depends_on=notes/cuttings]
     \\---
     \\
-    \\# Composition with Includes
+    \\# The first pot
     \\
-    \\A page can be assembled from fragments: the `{{include}}` directive
-    \\below splices `content/includes/house-style.md` into this page at
-    \\build time. Fragments under `content/includes/` are never discovered
-    \\as pages, so they never surface in `boris check` as
-    \\`unreferenced_page` findings — they exist only inside the pages that
-    \\include them.
+    \\The roots of [[notes/cuttings|the mint]] clung to the glass. I poured
+    \\the water and the whole little tangle into my palm together.
+    \\
+    \\## The mix
+    \\
+    \\Two scoops of compost, one of grit. I made a hole with the handle of
+    \\a teaspoon, lowered the roots in and tapped the pot twice on the sill.
+    \\The second tap is for luck.
     \\
     \\{{include includes/house-style.md}}
-    \\
-    \\The next section is a fragment too, and its links still count:
-    \\wiki links authored inside an include are graph edges of the page
-    \\that includes them.
     \\
     \\{{include includes/link-roll.md}}
     \\
 ;
 
 const garden_house_style_md =
-    \\## House Style
+    \\## In the margin
     \\
-    \\Shared prose lives in `content/includes/` and is spliced in verbatim:
-    \\same Markdown, same heading ids, same validation. A fragment has no
-    \\page of its own — it exists only inside pages that include it, like
-    \\[[notes/composition]].
+    \\I mark each pot with a pencil line on the side facing the glass.
+    \\That way I can tell how far it’s turned since the last entry. I borrowed the idea from
+    \\[[notes/trades|the exchange]].
     \\
 ;
 
 const garden_link_roll_md =
-    \\## Link Roll
+    \\## Follow the trail
     \\
-    \\- [[notes/digital-garden]] — the garden idea itself.
-    \\- [[index]] — back to the front door.
+    \\- [[notes/trades]] — where the spare plants went.
+    \\- [[index]] — back to the kitchen.
     \\
 ;
 
@@ -393,7 +426,7 @@ const garden_profile =
     \\  "schema_version": 1,
     \\  "input": "content",
     \\  "input_format": "markdown",
-    \\  "site": { "title": "Seedling Garden" },
+    \\  "site": { "title": "Sill notes" },
     \\  "targets": [
     \\    { "name": "public", "output": "dist", "public": true, "theme": "themes/ledger" }
     \\  ]
@@ -405,97 +438,107 @@ const garden_profile =
 
 const cookbook_index_cook =
     \\---
-    \\title: Recipe Box
+    \\title: The Sunday table
     \\---
     \\
-    \\-- Every page in this starter is a `.cook` Cooklang source. The
-    \\-- publication profile boris.json declares "input_format": "cook", so
-    \\-- a plain `boris --profile boris.json` build (or --cooklang on the
-    \\-- CLI) runs the native adapter; there is no per-site switch in the
-    \\-- compiler. Lines like this one are comments and never render.
-    \\--
-    \\-- The profile's layout_rules render this page through the cards
-    \\-- theme's home.html: every recipe declares parent: index, so the
-    \\-- "In this collection" deck under the menu lists each one as a card.
+    \\-- The index is a menu in Cooklang. References make the shopping list
+    \\-- link to each recipe. The home layout files every child in the deck.
+    \\-- For four at dinner try:
+    \\-- boris recipe-scale --cooklang --id mains/carbonara --servings 4
     \\
-    \\Tonight's menu: @./mains/carbonara{1} finished with
-    \\@./sauces/pepper-oil{1%tbsp}.
+    \\Start late with @./mains/pancakes{1%batch} and the last of the jam.
     \\
-    \\Tomorrow's breakfast: @./mains/pancakes{1}.
+    \\Make @./sauces/pepper-oil{1%jar} while the pan cools.
+    \\Save a spoonful for the evening.
     \\
-    \\> Scale any recipe without rewriting its source: boris recipe-scale --cooklang --id mains/carbonara --servings 4
+    \\At dusk, set the table for two. Bring the @./mains/carbonara{2%portions}
+    \\straight from the stove.
     \\
 ;
 
 const cookbook_carbonara_cook =
     \\---
-    \\title: Spaghetti Carbonara
+    \\title: Spaghetti carbonara
     \\parent: index
-    \\tags: [pasta, quick]
+    \\tags: [pasta, supper]
     \\relations: [depends_on=sauces/pepper-oil]
     \\servings: 2
     \\---
     \\
-    \\-- The classic: eggs, pecorino, guanciale, pepper. No cream.
+    \\> Serves two. Warm the plates first. Once the spaghetti is ready, there’s no time to look for them.
     \\
-    \\= Preparation
+    \\= Before the pasta goes in
     \\
-    \\Bring a #large pot{} of salted water to the boil and add @spaghetti{400%g}.
+    \\Bring a #large pot{} of lightly salted water to a boil.
     \\
-    \\Beat @eggs{3} with @pecorino{60%g} and @black pepper{} in a #bowl.
+    \\In a #bowl, beat @eggs{2} with @pecorino{50%g}(finely grated)
+    \\and @black pepper{1%tsp} until you have a thick paste.
     \\
-    \\== Cooking ==
+    \\Start @guanciale{80%g}(cut into matchsticks) in a cold #frying pan{}.
+    \\Set over medium heat for ~{5%minutes}, until the edges crisp. Take off the heat.
     \\
-    \\Fry @guanciale{150%g}(cut into strips) in a #frying pan{} for ~{5%minutes}.
+    \\== At the stove ==
     \\
-    \\Cook the pasta for ~pasta{9%minutes}, then drain it, [- keep a cup of water -]
-    \\reserving @pasta water{1%cup}.
+    \\Boil @spaghetti{200%g} for ~pasta{9%minutes} or until just tender.
+    \\Scoop out @pasta water{1%cup} [- before draining -]and drain the rest.
     \\
-    \\Combine everything off the heat so the egg thickens without scrambling.\
-    \\Serve immediately with @./sauces/pepper-oil{1%tbsp}.
+    \\Toss the hot strands in the pan with the guanciale. Off the heat,
+    \\stir in the eggs, adding a splash of the reserved water at a time.\
+    \\Stop when the sauce shines and clings to the pasta.
     \\
-    \\> Off the heat is the whole trick: carbonara is emulsified, never cooked.
+    \\Finish with a drizzle of @./sauces/pepper-oil{1%tbsp}.
     \\
 ;
 
 const cookbook_pancakes_cook =
     \\---
-    \\title: Weekday Pancakes
+    \\title: Brown butter pancakes
     \\parent: index
     \\tags: [breakfast]
     \\servings: 4
     \\---
     \\
+    \\> Makes twelve small pancakes, enough for four. The first one belongs to the cook.
+    \\
     \\= Batter
     \\
-    \\Whisk @flour{250%g}, @sugar{2%tbsp}, @baking powder{2%tsp}, and
-    \\@salt{1%tsp} in a #large bowl{}.
+    \\Melt @butter{40%g} in a #frying pan{} over medium heat for ~{3%minutes}.
+    \\When the foam settles and the flecks turn hazelnut brown, pour into a
+    \\#jug{} to cool.
     \\
-    \\Whisk in @milk{300%ml}, @eggs{2}, and @melted butter{40%g} until just
-    \\combined.
+    \\Whisk @flour{250%g}, @sugar{2%tbsp}, @baking powder{2%tsp} and
+    \\@salt{0.5%tsp} together in a #large bowl{}.
     \\
-    \\== Cooking ==
+    \\Beat @milk{300%ml} and @eggs{2} into the cooled butter. Fold the wet
+    \\mixture into the dry. Leave the little lumps alone.
     \\
-    \\Pour ladles of batter onto a hot, buttered #frying pan{} and cook
-    \\~{2%minutes} per side.
+    \\== At the stove ==
     \\
-    \\> Feeding a crowd without arithmetic: boris recipe-scale --cooklang --id mains/pancakes --servings 8
+    \\Return the pan to medium heat. Spoon in three small rounds at a time.
+    \\Cook for ~{2%minutes} until bubbles burst and stay open, then flip and
+    \\brown the other side for ~{1%minute}. Repeat with the remaining batter.
     \\
 ;
 
 const cookbook_pepper_oil_cook =
     \\---
-    \\title: Pepper Oil
+    \\title: Toasted pepper oil
     \\parent: index
-    \\tags: [sauce]
+    \\tags: [pantry]
     \\relations: [relates_to=mains/carbonara]
     \\servings: 8
     \\---
     \\
-    \\Warm @olive oil{120%ml} with @cracked black pepper{2%tsp} in a
-    \\#small saucepan{} over low heat for ~{10%minutes} — never let it smoke.
+    \\> One small jar, about eight spoonfuls. Try a few drops on a fried egg.
     \\
-    \\Cool, then keep in a #sealed jar{} for up to a week.
+    \\Crush @black peppercorns{2%tsp} in a #mortar{}. Stop while you can
+    \\still see some halves.
+    \\
+    \\Toast the pepper in a dry #small saucepan{} over low heat for ~{1%minute},
+    \\just until fragrant.
+    \\
+    \\Add @olive oil{120%ml}. Warm gently for ~{5%minutes} without letting
+    \\it smoke. Take off the heat, cool and pour into a clean #jar{}.
     \\
 ;
 
@@ -505,7 +548,7 @@ const cookbook_profile =
     \\  "schema_version": 1,
     \\  "input": "content",
     \\  "input_format": "cook",
-    \\  "site": { "title": "Recipe Box" },
+    \\  "site": { "title": "The Sunday table" },
     \\  "targets": [
     \\    {
     \\      "name": "public",
@@ -526,146 +569,180 @@ const cookbook_profile =
 const blog_index_md =
     \\---
     \\title: The Corner
-    \\tags: [home]
     \\---
     \\
-    \\# The Corner
+    \\# Hello from upstairs
     \\
-    \\A small personal site in the mid-2000s style: an [[about]] page and
-    \\dated posts under [[posts]]. Every post declares `parent: posts` plus
-    \\`published_at` and `summary`, so the chain `index` → `posts` → post
-    \\is the graph shape Boris calls trunk, satellite, satellite.
+    \\I’m [[about|Nell]]. I live above a launderette with a view of the
+    \\last bus stop on the line. This is where I put the things I notice
+    \\while the sheets go round.
     \\
-    \\Every profile build emits `feed.xml` and `sitemap.xml` alongside the
-    \\HTML tree. The feed rides on the target's enabled `head`, so every
-    \\non-draft page carries a feed autodiscovery link in `<head>` while
-    \\`status: draft` posts stay held back from the feed, sitemap, search
-    \\index, and navigation.
+    \\## From the notebook
     \\
-    \\Latest entry: [[posts/2026-10-05-why-i-write]].
+    \\<time datetime="2026-10-05">5 October 2026</time>
+    \\
+    \\### [[posts/2026-10-05-why-i-write]]
+    \\
+    \\There’s a blue exercise book by the kettle. For the first six
+    \\months I used it exclusively to keep score at rummy.
+    \\
+    \\<time datetime="2026-09-21">21 September 2026</time>
+    \\
+    \\### [[posts/2026-09-21-week-notes]]
+    \\
+    \\The number 14 has a new driver. A sock has acquired a pen pal.
+    \\
+    \\Browse [[posts|all entries]] or add this site to your RSS reader.
     \\
 ;
 
 const blog_about_md =
     \\---
-    \\title: About
+    \\title: About Nell
     \\parent: index
-    \\tags: [meta]
     \\---
     \\
-    \\# About
+    \\# About Nell
     \\
-    \\This site runs on [Boris](https://github.com/drawmeanelephant/boris):
-    \\Markdown in, a validated page graph, static HTML out. It was
-    \\materialized by `boris init --type blog` and builds with
-    \\`boris --profile boris.json`.
+    \\I mend clothes for a living. The woman downstairs washes them.
+    \\Between us we’ve kept a very good navy coat in circulation since 2011.
     \\
-    \\Back to [[index]], or read the [[posts]] archive.
+    \\On Mondays I take the long way home from the market, buy a paper
+    \\and write something down before I read it. Sometimes it ends up
+    \\in [[posts|the archive]].
+    \\
+    \\Back to [[index]].
     \\
 ;
 
 const blog_posts_md =
     \\---
-    \\title: Posts
+    \\title: Archive
     \\parent: index
-    \\tags: [posts]
     \\---
     \\
-    \\# Posts
+    \\# Archive
     \\
-    \\Every entry is a satellite of this page; this page is a satellite of
-    \\[[index]]. Newest first:
+    \\Three Mondays in the autumn of 2026. Start with
+    \\[[posts/2026-09-14-first-post|the move upstairs]] or follow the
+    \\RSS feed for the next one.
     \\
-    \\- [[posts/2026-10-05-why-i-write]]
-    \\- [[posts/2026-09-21-week-notes]]
-    \\- [[posts/2026-09-14-first-post]]
+    \\<Details summary="A peek at the workbench">
     \\
-    \\Work in progress (held back by `status: draft`, so it renders at its
-    \\route without entering `feed.xml`, `sitemap.xml`, search, or
-    \\`{{children}}`): [[posts/2026-10-12-in-progress]].
+    \\The unlisted draft [[posts/2026-10-12-in-progress]] is here by
+    \\invitation. I’ve left it out of the feed and the index below
+    \\until I know how it ends.
+    \\
+    \\</Details>
     \\
 ;
 
 const blog_post_first_md =
     \\---
-    \\title: First Post
+    \\title: The long way up
     \\parent: posts
     \\published_at: 2026-09-14T09:00:00Z
-    \\summary: Where this site starts, and what it is for.
-    \\tags: [meta]
+    \\summary: A kitchen table, forty-two steps and a very patient neighbour.
+    \\tags: [moving]
     \\---
     \\
-    \\# First Post
+    \\# The long way up
     \\
-    \\A dated post is a Markdown page like any other; `published_at` and
-    \\`summary` in the frontmatter are what make it a post. The parent
-    \\chain puts it under [[posts]], which sits under [[index]] — the
-    \\breadcrumb and navigation are generated from that graph, not from
-    \\the folder names.
+    \\<time datetime="2026-09-14">14 September 2026</time>
     \\
-    \\Next: [[posts/2026-09-21-week-notes]].
+    \\Forty-two steps to the flat. I counted them on the way up with
+    \\the small end of the kitchen table. My neighbour Sal had the
+    \\heavy end and quite a lot to say about the turn at the landing.
+    \\
+    \\We took the legs off. On the second trip the tabletop went up
+    \\like a letter through a slot.
+    \\
+    \\We ate our chips off it, sitting on the floor. Nobody felt like
+    \\going back down for the chairs.
+    \\
+    \\Next Monday, [[posts/2026-09-21-week-notes]].
     \\
 ;
 
 const blog_post_week_notes_md =
     \\---
-    \\title: Week Notes, № 1
+    \\title: The odd sock exchange
     \\parent: posts
     \\published_at: 2026-09-21T18:30:00Z
-    \\summary: Notes on tidying the corner and picking fonts.
+    \\summary: A new bus driver and a small correspondence in the launderette.
     \\tags: [weeknotes]
     \\relations: [relates_to=posts/2026-09-14-first-post]
     \\---
     \\
-    \\# Week Notes, № 1
+    \\# The odd sock exchange
     \\
-    \\A rhythm of small dated entries is all a blog needs. This one relates
-    \\back to [[posts/2026-09-14-first-post]] — both through the wiki link
-    \\and through a `relates_to` semantic relation in the frontmatter —
-    \\and forward to [[posts/2026-10-05-why-i-write]].
+    \\<time datetime="2026-09-21">21 September 2026</time>
+    \\
+    \\The number 14 has a new driver. She waves at every dog. I know
+    \\because [[posts/2026-09-14-first-post|the kitchen table]] is now
+    \\by the window and I spent an hour there hemming curtains.
+    \\
+    \\Downstairs, someone pinned a red sock to the noticeboard with a
+    \\pencilled question. *Have you seen my other half?*
     \\
     \\<Aside kind="note" id="weeknotes-1">
     \\
-    \\`status: draft` keeps a post out of search, feeds, and publication
-    \\projections while it still renders in the default HTML target.
+    \\Reply, in blue biro, Tuesday morning. *No, but I’ve got a green
+    \\one your size.*
     \\
     \\</Aside>
+    \\
+    \\I’ve been thinking about [[posts/2026-10-05-why-i-write|what’s worth keeping]].
     \\
 ;
 
 const blog_post_why_i_write_md =
     \\---
-    \\title: Why I Write
+    \\title: What I write down
     \\parent: posts
     \\published_at: 2026-10-05T08:15:00Z
-    \\summary: A short argument for keeping a public notebook.
+    \\summary: How a book of rummy scores turned into a diary.
     \\tags: [essay]
     \\---
     \\
-    \\# Why I Write
+    \\# What I write down
     \\
-    \\Because the archive compounds. A post like this one needs only a date
-    \\and a summary; the compiler handles the rest of the furniture. See
-    \\[[posts]] for the full list, or [[about]] for who is talking.
+    \\<time datetime="2026-10-05">5 October 2026</time>
+    \\
+    \\There’s a blue exercise book by the kettle. For the first six
+    \\months I used it exclusively to keep score at rummy.
+    \\
+    \\Then one night Sal said, “If it rains any harder we’ll have to
+    \\bring the river in.” I wrote it below the scores so I could tell
+    \\my sister exactly how she’d put it.
+    \\
+    \\Now the scores run down the left side and the rest of the page
+    \\fills up with overheard remarks, [[posts/2026-09-21-week-notes|notes from downstairs]]
+    \\and descriptions of dogs. I’m losing by a mile.
+    \\
+    \\More in [[posts|the archive]].
     \\
 ;
 
 const blog_post_draft_md =
     \\---
-    \\title: In Progress
+    \\title: The last wash
     \\parent: posts
     \\published_at: 2026-10-12T09:00:00Z
-    \\summary: A draft post held back from feeds, sitemap, search, and navigation.
+    \\summary: A closing-time ritual, still missing its last line.
     \\tags: [notes]
     \\status: draft
     \\---
     \\
-    \\# In Progress
+    \\# The last wash
     \\
-    \\A post marked `status: draft` still renders at its route so you can
-    \\preview it locally, while staying out of `feed.xml`, `sitemap.xml`,
-    \\the search index, and `{{nav}}` / `{{children}}` listings. Remove
-    \\`status: draft` when it is ready to publish.
+    \\<time datetime="2026-10-12">12 October 2026</time>
+    \\
+    \\Every evening at nine, Sal switches the lights off from the back
+    \\of the shop to the front. For a second the only light left is the
+    \\blue ring round the coin return.
+    \\
+    \\*Ask Sal about the night the key broke before finishing this.*
     \\
     \\Back to [[posts]].
     \\
@@ -680,7 +757,7 @@ const blog_profile =
     \\  "site": {
     \\    "title": "The Corner",
     \\    "url": "https://the-corner.example.com/",
-    \\    "description": "A small personal site of dated posts."
+    \\    "description": "Letters from Nell above the launderette."
     \\  },
     \\  "targets": [
     \\    {
@@ -702,61 +779,79 @@ const blog_profile =
 const textile_index_textile =
     \\---
     \\title: The Compositor
-    \\tags: [textile]
     \\---
     \\h1. The Compositor
     \\
-    \\This site is authored in "Textile":https://textile-lang.com/, Dean
-    \\Allen's humane markup. Boris adapts it natively into the same graph
-    \\every input family gets: frontmatter, parents, relations, validation,
-    \\and one compiled site.
+    \\_Issue 01 · Autumn_     /     A little journal of type and memory
     \\
-    \\Two dispatches:
+    \\bq. In the print room, every letter had a place to go at the end of the day. It was the spaces we kept losing.
     \\
-    \\* "Why Textile":./dispatches/why-textile.html
-    \\* "Migration notes":./dispatches/migration-notes.html
+    \\This issue begins in the back room of a closing print shop. Two
+    \\writers have come to collect the same small box of type. One takes
+    \\the letters. The other takes the gaps.
+    \\
+    \\h2. In this issue
+    \\
+    \\* "The width of silence":./dispatches/why-textile.html — Ada Vale on setting a line by hand
+    \\* "An inventory of sorts":./dispatches/migration-notes.html — Kit Moss packs up the shop
     \\
 ;
 
 const textile_why_textile_textile =
     \\---
-    \\title: Why Textile
+    \\title: The width of silence
     \\parent: index
-    \\tags: [textile, history]
     \\---
-    \\h1. Why Textile
+    \\h1. The width of silence
     \\
-    \\Textile was written for writers: *strong*, _emphasis_,
-    \\@inline code@, and "named links":https://textile-lang.com/ that stay
-    \\readable in the source. Boris accepts the closed subset documented in
-    \\its Textile compatibility contract and fails loudly on the rest — no
-    \\silent dialects.
+    \\_By Ada Vale_    /    Essay
     \\
-    \\bq. A small language can leave a long shadow.
+    \\My father taught me to set my name backwards. I was seven. The
+    \\first and last letters were the same, so he made me do his too.
     \\
-    \\Head back to "the front page":../index.html or sideways to
-    \\"migration notes":./migration-notes.html.
+    \\bq. Leave a little daylight between the words.
+    \\
+    \\I held the stick up to the window. He laughed and tipped a handful
+    \\of thin metal spaces into my palm. They were shorter than the type
+    \\so the ink roller would miss them.
+    \\
+    \\h2. The last line
+    \\
+    \\Years later I met the same instruction in a much smaller shop. On
+    \\a screen the size of a dinner plate I typed @bq.@ and a space.
+    \\"Textile":https://textile-lang.com/ gave my father his own line.
+    \\
+    \\I still keep a *thin space* in the little pocket of my purse. It is
+    \\the only piece of the shop I took away.
+    \\
+    \\Read "Kit’s inventory":./migration-notes.html or return to "the issue":../index.html.
     \\
 ;
 
 const textile_migration_notes_textile =
     \\---
-    \\title: Migration Notes
+    \\title: An inventory of sorts
     \\parent: index
-    \\tags: [textile]
     \\relations: [relates_to=dispatches/why-textile]
     \\---
-    \\h1. Migration Notes
+    \\h1. An inventory of sorts
     \\
-    \\The adapter is a migration surface as much as an authoring one: a
-    \\legacy @.textile@ tree can be pointed at Boris as-is. Frontmatter is
-    \\the same bounded grammar every Boris page uses — @id@, @parent@,
-    \\@tags@, @relations@, @published_at@ — while the body stays Textile.
+    \\_By Kit Moss_    /    Last page
     \\
-    \\* Flat bullet lists
-    \\* keep notes skimmable
+    \\The auctioneer wanted a count of the contents of the bottom drawer.
+    \\I gave him the following list.
     \\
-    \\Back to "the index":../index.html.
+    \\* Sixteen lower-case letters, all of them _e_.
+    \\* A brass rule with a nick at the two-inch mark.
+    \\* A photograph of the sea, face down.
+    \\* Enough lead to put a little distance between two people.
+    \\
+    \\He wrote *miscellaneous* on a luggage label and tied it round
+    \\the handle. I bought the lot for the price of a bus ticket.
+    \\
+    \\bq. The sea turned out to be the back of a postcard. On the other side, in pencil, was a list of things to bring home.
+    \\
+    \\Return to "The Compositor":../index.html.
     \\
 ;
 
@@ -789,27 +884,19 @@ const photo_gallery_pines_png = example_assets.gallery_pines_png;
 const photo_gallery_index_md =
     \\---
     \\title: Two Walks
-    \\tags: [gallery]
-    \\summary: Two small albums of page-local images.
+    \\summary: Five landscape prints from the harbour and the old ridge path.
     \\---
     \\
     \\# Two Walks
     \\
-    \\A coast walk and a hill walk, two plates each. Every page keeps its
-    \\images in a sibling `{stem}.assets/` folder: this page's cover lives in
-    \\`content/index.assets/`, and each album's plates live beside the album.
+    \\Five prints from the harbour and the old ridge path.
     \\
     \\<figure>
     \\
-    \\![A posterized seascape at evening: banded sky fading from navy to coral above dark water, with a pale sun low on the right](index.assets/tidewater.png)
+    \\![A lighthouse on a rocky point, with a low sun reflected in copper bands across the inlet](index.assets/tidewater.png)
     \\
-    \\<figcaption><strong>Tidewater.</strong> Cover plate, 1200 × 560 PNG.</figcaption>
+    \\<figcaption><strong>Tidewater.</strong> The light comes on before the sun goes down.</figcaption>
     \\</figure>
-    \\
-    \\The album grid below comes from the layout's `{{children}}` slot. Boris
-    \\copies each image byte for byte and rewrites its Markdown URL to a
-    \\page-relative path. It never resizes, crops, or makes thumbnails, so
-    \\scale and compress images before you add them.
     \\
 ;
 
@@ -817,35 +904,34 @@ const photo_gallery_coast_md =
     \\---
     \\title: Coast
     \\parent: index
-    \\tags: [coast, album]
-    \\summary: One horizon at two times of day.
+    \\tags: [sea, light]
+    \\summary: Two studies of the same inlet, twelve hours apart.
     \\relations: [relates_to=photos/hills]
     \\---
     \\
     \\# Coast
     \\
-    \\One horizon, twelve hours apart. A `gallery-grid` block sets the figures
-    \\side by side on a wide screen and stacks them on a narrow one.
+    \\I marked the spot with three white stones and came back twelve hours later.
     \\
     \\<div class="gallery-grid">
     \\
     \\<figure>
     \\
-    \\![Dawn: lavender-to-peach banded sky over slate water, a small pale sun low on the left with a striped reflection](coast.assets/dawn.png)
+    \\![A small sun above blue headlands and a single sailing boat in pale morning light](coast.assets/dawn.png)
     \\
-    \\<figcaption><strong>Dawn.</strong> Cold light, low sun.</figcaption>
+    \\<figcaption><strong>Dawn.</strong> The first sail out of the harbour.</figcaption>
     \\</figure>
     \\
     \\<figure>
     \\
-    \\![Dusk: plum-to-orange banded sky, a large amber sun touching the horizon above a long striped reflection](coast.assets/dusk.png)
+    \\![An orange sun sinking between dark promontories, with a broken ribbon of light across the water](coast.assets/dusk.png)
     \\
-    \\<figcaption><strong>Dusk.</strong> The sun sits on the water line.</figcaption>
+    \\<figcaption><strong>Dusk.</strong> A copper path all the way to shore.</figcaption>
     \\</figure>
     \\
     \\</div>
     \\
-    \\Next walk: [[photos/hills]].
+    \\Follow the track inland to [[photos/hills]].
     \\
 ;
 
@@ -853,40 +939,33 @@ const photo_gallery_hills_md =
     \\---
     \\title: Hills
     \\parent: index
-    \\tags: [hills, album]
-    \\summary: Layered ridges and one portrait plate.
+    \\tags: [woodland, distance]
+    \\summary: The long view from the ridge and a clearing among the pines.
     \\---
     \\
     \\# Hills
     \\
-    \\Inland, the ridges stack up. One plate is portrait, so the grid copes
-    \\with uneven heights.
+    \\For a mile the path runs along the skyline. Then the trees close in.
     \\
     \\<div class="gallery-grid">
     \\
     \\<figure>
     \\
-    \\![Ridge: four layered ridgelines in blue-grey to dark green under a banded sky](hills.assets/ridge.png)
+    \\![Blue ridges receding into haze behind a dark, pine-covered slope](hills.assets/ridge.png)
     \\
-    \\<figcaption><strong>Ridge.</strong> Four layers, nearest darkest.</figcaption>
+    \\<figcaption><strong>Ridge.</strong> Between showers, the far hills reappear.</figcaption>
     \\</figure>
     \\
     \\<figure>
     \\
-    \\![Pines: three stepped dark-green pine silhouettes on an olive ground under a pale sky, portrait format](hills.assets/pines.png)
+    \\![Tall evergreen silhouettes framing a pale sun above the valley](hills.assets/pines.png)
     \\
-    \\<figcaption><strong>Pines.</strong> Portrait, 720 × 960.</figcaption>
+    \\<figcaption><strong>Pines.</strong> The last clearing before the descent.</figcaption>
     \\</figure>
     \\
     \\</div>
     \\
-    \\## Adding a plate
-    \\
-    \\Put the file in `content/photos/hills.assets/`, then reference it from
-    \\this page with an ordinary Markdown image inside a `<figure>`. Keep the
-    \\blank lines around the image so it stays Markdown, which is what lets
-    \\Boris check and rewrite its URL. A missing file fails the build with
-    \\`EASSET`.
+    \\Back to [[photos/coast|the water’s edge]].
     \\
 ;
 
@@ -952,11 +1031,12 @@ const docs_files = [_]FileToWrite{
 };
 
 const garden_files = [_]FileToWrite{
+    .{ .path = "content/index.assets/sill.svg", .data = @embedFile("init_assets/sill.svg") },
     .{ .path = "content/index.md", .data = garden_index_md },
-    .{ .path = "content/notes/digital-garden.md", .data = garden_digital_garden_md },
-    .{ .path = "content/notes/wiki-links.md", .data = garden_wiki_links_md },
+    .{ .path = "content/notes/windowsill.md", .data = garden_windowsill_md },
+    .{ .path = "content/notes/cuttings.md", .data = garden_cuttings_md },
     .{ .path = "content/notes/composition.md", .data = garden_composition_md },
-    .{ .path = "content/notes/semantic-relations.md", .data = garden_semantic_relations_md },
+    .{ .path = "content/notes/trades.md", .data = garden_trades_md },
     .{ .path = "content/includes/house-style.md", .data = garden_house_style_md },
     .{ .path = "content/includes/link-roll.md", .data = garden_link_roll_md },
     .{ .path = "themes/ledger/layouts/main.html", .data = archetype_themes.ledger_layout_main },
@@ -975,6 +1055,7 @@ const cookbook_files = [_]FileToWrite{
     .{ .path = "themes/cards/layouts/main.html", .data = archetype_themes.cards_layout_main },
     .{ .path = "themes/cards/layouts/home.html", .data = archetype_themes.cards_layout_home },
     .{ .path = "themes/cards/footer.html", .data = archetype_themes.cards_footer },
+    .{ .path = "themes/cards/assets/table.svg", .data = archetype_themes.cards_table },
     .{ .path = "themes/cards/assets/css/cards.css", .data = archetype_themes.cards_css },
     .{ .path = "themes/cards/README.md", .data = archetype_themes.cards_readme },
     .{ .path = "themes/cards/ACCESSIBILITY.md", .data = archetype_themes.cards_accessibility },
@@ -991,6 +1072,7 @@ const blog_files = [_]FileToWrite{
     .{ .path = "content/posts/2026-10-12-in-progress.md", .data = blog_post_draft_md },
     .{ .path = "themes/cozy/layouts/main.html", .data = archetype_themes.cozy_layout_main },
     .{ .path = "themes/cozy/footer.html", .data = archetype_themes.cozy_footer },
+    .{ .path = "themes/cozy/assets/rooftops.svg", .data = archetype_themes.cozy_rooftops },
     .{ .path = "themes/cozy/assets/cozy.css", .data = archetype_themes.cozy_css },
     .{ .path = "themes/cozy/README.md", .data = archetype_themes.cozy_readme },
     .{ .path = "themes/cozy/ACCESSIBILITY.md", .data = archetype_themes.cozy_accessibility },
@@ -1050,7 +1132,7 @@ const docs_spec = ArchetypeSpec{
     \\  boris --context --quiet                                        AI Context Bundle
     \\  boris plan --profile boris.json                                inspect the plan
     \\  boris standard-site plan --profile standard-site.json          inspect Atmosphere records
-    \\  boris watch --input content --html-dir dist --theme themes/boris   rebuild on change
+    \\  boris watch --profile boris.json --serve   live preview
     ,
     .conventions =
     \\  search works out of the box: the theme ships the client for dist/_boris/search/search-index.json
@@ -1065,6 +1147,7 @@ const garden_spec = ArchetypeSpec{
     .files = &garden_files,
     .tree_report =
     \\  content/index.md                  trunk page
+    \\  content/index.assets/sill.svg     page-local illustration
     \\  content/notes/                    four densely linked satellites
     \\  content/includes/                 shared {{include}} fragments (never pages)
     \\  themes/ledger/                    shipped "ledger" theme — dense early-web nodes
@@ -1073,8 +1156,8 @@ const garden_spec = ArchetypeSpec{
     .next_steps =
     \\  boris check                           analyze the graph
     \\  boris graph                           render the link web as Mermaid
-    \\  boris impact notes/wiki-links         dependency impact report
-    \\  boris watch --profile boris.json      rebuild on change
+    \\  boris impact notes/cuttings         dependency impact report
+    \\  boris watch --profile boris.json --serve   live preview
     ,
     .conventions =
     \\  [[entity-id]] is a validated graph edge; [[id|label]] and [[id#heading]] variants work
@@ -1098,7 +1181,7 @@ const cookbook_spec = ArchetypeSpec{
     .next_steps =
     \\  boris recipe-scale --cooklang --id mains/carbonara --servings 4   scaled view (never rewrites source)
     \\  boris check --cooklang --input content                          analyze the graph
-    \\  boris watch --profile boris.json                                rebuild on change
+    \\  boris watch --profile boris.json --serve   live preview
     ,
     .conventions =
     \\  @name{amount%unit} is an ingredient, #name{} cookware, ~{n%unit} a timer
@@ -1122,11 +1205,12 @@ const blog_spec = ArchetypeSpec{
     .next_steps =
     \\  boris check                           analyze the graph
     \\  boris impact posts                    dependency impact report
-    \\  boris watch --profile boris.json      rebuild on change
+    \\  boris watch --profile boris.json --serve   live preview
     ,
     .conventions =
     \\  parent: posts is what makes a dated file a post — the chain index → posts → post is the graph
-    \\  published_at needs summary (and a UTC date); status: draft renders locally but stays out of feeds, sitemap, search, and nav
+    \\  match the visible <time> to published_at (UTC); the feed also uses summary
+    \\  drafts stay out of feeds, sitemap, search, and nav but anyone with the link can read them
     \\  replace site.url and head.base_url in boris.json with your own domain before publishing
     ,
 };
@@ -1143,7 +1227,7 @@ const textile_spec = ArchetypeSpec{
     ,
     .next_steps =
     \\  boris check --textile --input content analyze the graph
-    \\  boris watch --profile boris.json      rebuild on change
+    \\  boris watch --profile boris.json --serve   live preview
     ,
     .conventions =
     \\  the profile's input_format: textile is the mechanism — no per-site compiler switch
@@ -1164,7 +1248,7 @@ const photo_gallery_spec = ArchetypeSpec{
     ,
     .next_steps =
     \\  boris check                           analyze the graph
-    \\  boris watch --profile boris.json      rebuild on change
+    \\  boris watch --profile boris.json --serve   live preview
     ,
     .conventions =
     \\  a page owns the images in its sibling <stem>.assets/ folder; reference them as ![alt](<stem>.assets/file)
@@ -1633,7 +1717,7 @@ test "garden demonstrates include composition, components, and dense links" {
     try std.testing.expect(std.mem.indexOf(u8, garden_index_md, "<Aside kind=\"tip\"") != null);
     for (garden_spec.files) |f| {
         if (std.mem.eql(u8, f.path, "content/includes/house-style.md")) {
-            try std.testing.expect(std.mem.indexOf(u8, f.data, "[[notes/composition]]") != null);
+            try std.testing.expect(std.mem.indexOf(u8, f.data, "[[notes/trades|") != null);
         }
     }
     // Every include directive resolves to a written fragment file.

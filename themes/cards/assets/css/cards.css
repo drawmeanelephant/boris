@@ -168,6 +168,43 @@ summary:hover { text-decoration: underline; text-underline-offset: 0.2em; }
 .desk-footer { padding-block: 1.25rem 2rem; border-top: 1px solid var(--line); color: var(--muted); }
 .footer__inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 1rem; }
 .footer__inner p { margin: 0; }
+/* Cooklang starts with generated sections, without an authored h1.
+   Give the current crumb the weight of a title on these sheets. */
+main:has(.prose > h2#ingredients:first-child ~ h2#method) {
+  .breadcrumb li[aria-current] {
+    flex-basis: 100%;
+    color: var(--accent);
+    font: normal clamp(2.3rem, 5vw, 4.2rem)/1.1 Georgia, serif;
+    letter-spacing: -.045em;
+  }
+  .breadcrumb li[aria-current]::before, .eyebrow { display: none; }
+  .card-tools { justify-content: end; margin-bottom: 1rem; }
+  .reading-card { padding-block: 1.5rem; }
+  .prose h2 { color: var(--accent); font: italic 1.75rem Georgia, serif; }
+  .prose ul { padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+  .prose ul li { border-bottom: 1px dotted var(--line); padding-bottom: .3rem; }
+  .prose ol li::marker { font-weight: bold; }
+  .prose ol p { margin-bottom: .6rem; }
+  .prose blockquote { font-size: 1.15rem; }
+}
+@media screen {
+  .collection:has(.prose > h2#ingredients:first-child ~ h2#method) {
+    background: url(../table.svg) right 4rem / 39% auto no-repeat;
+    .filing-path { margin-bottom: 1rem; }
+    .collection-intro { max-width: 57%; }
+    .home-deck { margin-top: 1rem; }
+    .page-children a { min-height: 11rem; }
+  }
+}
+@media screen and (max-width: 42rem) {
+  .collection:has(.prose > h2#ingredients:first-child ~ h2#method) {
+    background-position: center 0;
+    background-size: 13rem auto;
+    padding-top: 9rem;
+    .collection-intro { max-width: none; }
+  }
+}
+
 @media (max-width: 42rem) {
   .desk-header, .workbench, .article-card, .desk-footer { width: calc(100% - 2rem); }
   .brand__note { display: none; }
@@ -191,6 +228,7 @@ summary:hover { text-decoration: underline; text-underline-offset: 0.2em; }
   :root { color-scheme: light; --paper: #fff; --paper-alt: #fff; --ink: #000; --muted: #333; --accent: #000; --visited: #000; --line: #aaa; --rule: #ddd; --code: #fff; --code-ink: #000; --tip: #000; --danger: #000; }
   body { background: #fff; }
   .desk-header, .desk-footer, .skip-link, .filing-path, .card-tools, .card-tab, .card-record, .collection-record, .graph-links { display: none; }
+  main:has(.prose > h2#ingredients:first-child ~ h2#method) .filing-path { display: block; margin: 0 0 1rem; }
   .workbench, .article-card, .reading-card { width: 100%; margin: 0; padding: 0; border: 0; box-shadow: none; }
   .prose pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .prose table { display: table; width: 100%; max-width: none; table-layout: fixed; overflow: visible; }

@@ -15,7 +15,7 @@ so the grid has to cope with uneven heights.
 
 <figure>
 
-![Ridge: four layered ridgelines in blue-grey to dark green under a banded sky](hills.assets/ridge.png)
+![Blue ridges receding into haze behind a dark, pine-covered slope](hills.assets/ridge.png)
 
 <figcaption><strong>Ridge.</strong> Four layers, nearest darkest.</figcaption>
 </figure>
@@ -29,7 +29,7 @@ so the grid has to cope with uneven heights.
 
 <figure>
 
-![Pines: three stepped dark-green pine silhouettes on an olive ground under a pale sky, portrait format](hills.assets/pines.png)
+![Tall evergreen silhouettes framing a pale sun above the valley](hills.assets/pines.png)
 
 <figcaption><strong>Pines.</strong> Portrait, 720 × 960.</figcaption>
 </figure>

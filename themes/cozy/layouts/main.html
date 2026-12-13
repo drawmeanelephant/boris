@@ -12,23 +12,19 @@
   <a class="skip-link" href="#main-content">Skip to content</a>
   <div class="site-shell">
     <header class="site-header" role="banner">
-      <p class="site-kicker">personal web archive</p>
-      <p class="site-title">Cozy</p>
-      <p class="tagline">Ramblings, thoughts, and notes</p>
+      {{breadcrumb}}
     </header>
     <div class="layout">
       <main id="main-content" class="site-main" tabindex="-1" data-boris-search-root>
-        <div class="breadcrumb">{{breadcrumb}}</div>
         <article class="entry entry--{{page-status}}">
           <header class="entry-header">
-            <p class="entry-meta" data-boris-search-exclude>hand-coded entry · static archive</p>
             {{metadata}}
           </header>
           <div class="entry-content">{{content}}</div>
           <div class="graph-links" data-boris-search-exclude>{{relations}}{{backlinks}}</div>
         </article>
         <section class="recent-posts" aria-labelledby="recent-posts" data-boris-search-exclude>
-          <h2 id="recent-posts">Recent posts</h2>
+          <h2 id="recent-posts">In this section</h2>
           {{children}}
         </section>
       </main>
