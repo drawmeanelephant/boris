@@ -25,14 +25,19 @@ IR, graph, or RAG semantic edges.
 ## Rewrite boundary
 
 The rewriter operates on structured inline Markdown link destinations. It is
-not an HTML string substitution pass. It runs on the root page body before
-include expansion, component tokenization, and rendering. That ordering
-keeps relative paths anchored to the page that authored them.
+not an HTML string substitution pass. HTML rendering and dependency planning
+recognize links in the **expanded** Markdown, before wiki-link rewriting and
+component tokenization. A code span or fence can start or end in an include,
+even when the link-shaped text comes from the root page. That text stays
+literal and contributes no documentation-link dependency or resolution material.
 
-The first slice rewrites links in the root page body. Links introduced by an
-`{{include …}}` fragment retain their fragment-local source context only in the
-include subsystem and are therefore left unchanged until a provenance-aware
-include rewrite is designed.
+Only root-authored destinations are eligible. Each root `{{include …}}`
+marks the range it inserted, including any nested expansion. The opening
+`[`, the contiguous `](` through the destination, and the final `)` must
+come from the root page. Labels and titles may contain includes. Boris leaves
+fragment links and destinations assembled across sources unchanged, including
+paths starting with `/`. It never resolves a fragment's path against the
+including page's directory.
 
 ## Recognized links
 
@@ -82,16 +87,18 @@ it were the active link.
 
 When the `](...)` portion spans a line ending, Boris consumes the candidate
 only if Oliver reports a link or image with exactly the same source span in
-the unexpanded root body. This keeps same-paragraph multiline titles and
+the Markdown being scanned. This keeps same-paragraph multiline titles and
 separators eligible without treating a heading, blank line, blockquote, or
 list that interrupts a paragraph as title text. A rejected candidate adds no
 render dependency or resolution material. Scanning continues so a real link
 in the next block can still resolve. Images still consume their own titles
 without rewriting their destinations.
 
-This check uses the rendering dialect and parses the root body at most once
-per scan, only when a multiline suffix needs confirmation. It cannot confirm
-links that appear only after preprocessing, or links without a distinct
+The scan uses the rendering dialect and parses the body with Oliver at most
+once. When an expansion can affect backtick spans or fences, the same pass
+identifies code ranges, including fences in containers such as blockquotes.
+The multiline check cannot confirm links that appear only after later
+preprocessing or links without a distinct
 Oliver node (for example inside flattened image descriptions). It does not
 extend support to multiline labels.
 
@@ -112,9 +119,8 @@ Rewriting may be more conservative than recognition — multiline labels and
 labels containing Boris wiki-link tokens outside matching inline-code spans
 (which become links before Oliver runs) are left byte-for-byte unchanged.
 Wiki-shaped bytes inside matching inline-code spans are literal and do not
-suppress a rewrite. Include bytes and unrelated bracket shapes do not activate
-or suppress links by themselves. Include expansion happens after this scan, so
-reference structure introduced by include bytes is outside this slice. Image
+suppress a rewrite. An include alone does not suppress surrounding links.
+Reference-style links remain outside this slice even after expansion. Image
 destinations are never rewritten, although image openers still participate in
 bracket nesting.
 
@@ -154,8 +160,8 @@ Public hrefs are built only from validated graph entity IDs and the canonical
 URL-relative helper. The resolver never joins a public href as a filesystem
 path. Traversal is rejected before graph lookup, including decoded dot/slash
 escapes; rejected candidates remain literal. Output depends only on the body,
-source/output paths, and frozen node order/content, and does not mutate the
-graph.
+transitive include bytes, source/output paths, and frozen node order/content,
+and does not mutate the graph.
 
 Focused unit and HTML integration tests cover nested and root-relative links,
 query/fragment preservation, titles and angle destinations, escaping,

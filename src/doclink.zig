@@ -547,9 +547,16 @@ fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, byte
     try out.appendSlice(allocator, bytes);
 }
 
-fn scanDestinations(body: []const u8, visitor: anytype) !void {
+fn scanDestinations(expanded: include_mod.ExpandedBody, visitor: anytype) !void {
+    const body = expanded.bytes;
+    if (std.mem.indexOf(u8, body, "](") == null) return;
     var spans: ?render.LinkSpans = null;
     defer if (spans) |*index| index.deinit(visitor.allocator);
+    // An include can complete a delimiter even inside a list or quote.
+    // Use Oliver's code extents rather than parsing container prefixes here.
+    const check_code = expanded.insertions.len != 0 and
+        (std.mem.indexOfScalar(u8, body, '`') != null or std.mem.indexOf(u8, body, "~~~") != null);
+    if (check_code) spans = try render.markdownLinkSpans(visitor.allocator, body);
     var i: usize = 0;
     var fence_ch: u8 = 0;
     var fence_run: usize = 0;
@@ -561,6 +568,12 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
     var newest_link_opener: ?usize = null;
 
     while (i < body.len) {
+        if (check_code) {
+            if (spans.?.code.get(i)) |end| {
+                i = end;
+                continue;
+            }
+        }
         if (atLineStart(body, i)) {
             if (blankLineAt(body, i)) opener_count = 0;
             if (html_block) {
@@ -665,14 +678,21 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
                     // or deactivate earlier openers, even for images.
                     if (std.mem.indexOfAny(u8, body[i..dest.link_end], "\r\n") != null) {
                         if (spans == null) spans = try render.markdownLinkSpans(visitor.allocator, body);
-                        if (!spans.?.contains(.{ .start = opener.position, .end = dest.link_end })) {
+                        if (!spans.?.links.contains(.{ .start = opener.position, .end = dest.link_end })) {
                             i += 1;
                             continue;
                         }
                     }
                     if (!opener.image) {
                         newest_link_opener = if (newest_link_opener) |prior| @max(prior, opener.position) else opener.position;
-                        if (rewriteCandidateEligible(body, opener.position, i)) {
+                        // Labels and titles may contain includes, but a fragment
+                        // cannot supply the link syntax or any destination bytes.
+                        const dest_end = if (dest.angle) dest.end + 1 else dest.end;
+                        if (expanded.fromRoot(opener.position, opener.position + 1) and
+                            expanded.fromRoot(i, dest_end) and
+                            expanded.fromRoot(dest.link_end - 1, dest.link_end) and
+                            rewriteCandidateEligible(body, opener.position, i))
+                        {
                             try visitor.onDestination(dest);
                         }
                     }
@@ -726,6 +746,17 @@ pub fn collectReferencesAndMaterialWithSourceMap(
     references: *std.ArrayList([]const u8),
     material_out: ?*std.ArrayList(u8),
 ) !void {
+    return collectExpandedReferences(allocator, .{ .bytes = body }, source_path, source_map, references, material_out);
+}
+
+pub fn collectExpandedReferences(
+    allocator: std.mem.Allocator,
+    expanded: include_mod.ExpandedBody,
+    source_path: []const u8,
+    source_map: *const SourceNodeMap,
+    references: *std.ArrayList([]const u8),
+    material_out: ?*std.ArrayList(u8),
+) !void {
     if (source_map.count() == 0 and material_out == null) return;
 
     const Visitor = struct {
@@ -759,19 +790,17 @@ pub fn collectReferencesAndMaterialWithSourceMap(
     };
     var visitor: Visitor = .{
         .allocator = allocator,
-        .body = body,
+        .body = expanded.bytes,
         .source_path = source_path,
         .source_map = source_map,
         .references = references,
         .material_out = material_out,
     };
-    try scanDestinations(body, &visitor);
+    try scanDestinations(expanded, &visitor);
 }
 
 pub fn rewrite(allocator: std.mem.Allocator, body: []const u8, options: Options) ![]u8 {
-    var nodes = try buildSourceNodeMap(allocator, options.nodes);
-    defer nodes.deinit(allocator);
-    return rewriteWithSourceMap(allocator, body, options, &nodes);
+    return rewriteExpanded(allocator, .{ .bytes = body }, options, null);
 }
 
 /// Rewrite documentation links using a caller-shared map instead of rebuilding
@@ -782,7 +811,19 @@ pub fn rewriteWithSourceMap(
     options: Options,
     source_map: *const SourceNodeMap,
 ) ![]u8 {
+    return rewriteExpanded(allocator, .{ .bytes = body }, options, source_map);
+}
+
+pub fn rewriteExpanded(
+    allocator: std.mem.Allocator,
+    expanded: include_mod.ExpandedBody,
+    options: Options,
+    shared_map: ?*const SourceNodeMap,
+) ![]u8 {
+    const body = expanded.bytes;
     if (options.nodes.len == 0) return try allocator.dupe(u8, body);
+    var nodes = if (shared_map == null) try buildSourceNodeMap(allocator, options.nodes) else SourceNodeMap.empty;
+    defer nodes.deinit(allocator);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -817,10 +858,10 @@ pub fn rewriteWithSourceMap(
         .allocator = allocator,
         .body = body,
         .options = options,
-        .source_map = source_map,
+        .source_map = shared_map orelse &nodes,
         .out = &out,
     };
-    try scanDestinations(body, &visitor);
+    try scanDestinations(expanded, &visitor);
     try out.appendSlice(allocator, body[visitor.copy_from..]);
     return try out.toOwnedSlice(allocator);
 }

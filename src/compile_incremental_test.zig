@@ -2007,6 +2007,95 @@ test "documentation links respect Oliver block boundaries in multiline titles" {
     );
 }
 
+test "documentation links stay literal in include-created code spans" {
+    try expectDoclinkEndToEnd(
+        "code-span",
+        "[a](target.md){{include includes/tick.md}}[l](target.md){{include includes/tick.md}}[b](target.md)\n",
+        "content/includes/tick.md",
+        "`",
+        "<p><a href=\"safe.html\">a</a><code>[l](target.md)</code><a href=\"safe.html\">b</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "span-from-root",
+        "``[l](target.md){{include includes/close.md}}[real](target.md)\n",
+        "content/includes/close.md",
+        "``",
+        "<p><code>[l](target.md)</code><a href=\"safe.html\">real</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "span-before-multiline-titles",
+        "{{include includes/tick.md}}[l](target.md)`\n\n[l](target.md \"title\n# interrupt\n\")\n\n[real](target.md \"title\nmore\")\n",
+        "content/includes/tick.md",
+        "`",
+        "<p><code>[l](target.md)</code></p>\n<p>[l](target.md &quot;title</p>\n<h1 id=\"interrupt\">interrupt</h1>\n<p>&quot;)</p>\n" ++
+            "<p><a href=\"safe.html\" title=\"title\nmore\">real</a></p>\n",
+    );
+}
+
+test "documentation links stay literal in include-created fences" {
+    try expectDoclinkEndToEnd(
+        "open-fence",
+        "{{include includes/open.md}}[l](target.md)\n",
+        "content/includes/open.md",
+        "```\n",
+        "<pre><code>[l](target.md)\n</code></pre>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "split-fence",
+        "{{include includes/tilde.md}}~~\n[l](target.md)\n~~~\n[real](target.md)\n",
+        "content/includes/tilde.md",
+        "~",
+        "<pre><code>[l](target.md)\n</code></pre>\n<p><a href=\"safe.html\">real</a></p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "quoted-fence",
+        "> {{include includes/open.md}}\n> [l](target.md)\n> ~~~\n\n[real](target.md)\n",
+        "content/includes/open.md",
+        "~~~",
+        "<blockquote>\n<pre><code>[l](target.md)\n</code></pre>\n</blockquote>\n<p><a href=\"safe.html\">real</a></p>\n",
+    );
+}
+
+test "nested include edits toggle literal code and root link resolution incrementally" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const work = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try writeTreeFile(io, work, "layout.html", "{{content}}");
+    try writeTreeFile(io, work, "content/guides/a.md", "---\nid: out/a\n---\n{{include includes/outer.md}}{{include includes/tick.md}}[local](target.md) [root](/target.md)``\n");
+    try writeTreeFile(io, work, "content/includes/outer.md", "{{include includes/tick.md}}");
+    try writeTreeFile(io, work, "content/guides/target.md", "---\nid: local\n---\nlocal\n");
+    try writeTreeFile(io, work, "content/target.md", "---\nid: root\n---\nroot\n");
+    const opts: CompileOptions = .{
+        .content_root = try std.fs.path.join(a, &.{ work, "content" }),
+        .layout_path = try std.fs.path.join(a, &.{ work, "layout.html" }),
+        .dist_dir = try std.fs.path.join(a, &.{ work, "dist" }),
+        .incremental = true,
+        .quiet = true,
+    };
+    var clean = opts;
+    clean.incremental = false;
+    clean.dist_dir = try std.fs.path.join(a, &.{ work, "clean" });
+    const code = "<p><code>[local](target.md) [root](/target.md)</code></p>\n";
+    const links = "<p><a href=\"../local.html\">local</a> <a href=\"../root.html\">root</a>``</p>\n";
+    for ([_][]const u8{ "`", "", "`" }, [_][]const u8{ code, links, code }, 0..) |tick, expected, i| {
+        try writeTreeFile(io, work, "content/includes/tick.md", tick);
+        const stats = try compileHtmlSite(io, gpa, opts);
+        try std.testing.expectEqual(@as(usize, if (i == 0) 3 else 1), stats.pages_written);
+        const html = try readTargetPayload(io, a, opts.dist_dir, "out/a.html");
+        try std.testing.expectEqualStrings(expected, html);
+        _ = try compileHtmlSite(io, gpa, clean);
+        for ([_][]const u8{ "out/a.html", "root.html", "local.html" }) |path| {
+            try std.testing.expectEqualStrings(try readTargetPayload(io, a, clean.dist_dir, path), try readTargetPayload(io, a, opts.dist_dir, path));
+        }
+        try std.testing.expectEqual(@as(usize, 0), (try compileHtmlSite(io, gpa, opts)).pages_written);
+    }
+}
+
 test "documentation links keep valid include and nested-label forms end to end" {
     try expectDoclinkEndToEnd(
         "title-include",

@@ -146,15 +146,22 @@ pub fn renderProfile(md: []const u8, arena: *std.heap.ArenaAllocator, profile: O
     return .{ .bytes = list.items };
 }
 
-pub const LinkSpans = std.AutoHashMapUnmanaged(struct { start: usize, end: usize }, void);
+pub const LinkSpans = struct {
+    links: std.AutoHashMapUnmanaged(struct { start: usize, end: usize }, void) = .empty,
+    code: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
-/// Source offsets apply only to the supplied Markdown, before Boris expands
-/// includes and other authoring constructs. Footnotes are separate subtrees.
+    pub fn deinit(self: *LinkSpans, allocator: std.mem.Allocator) void {
+        self.links.deinit(allocator);
+        self.code.deinit(allocator);
+    }
+};
+
+/// Offsets apply only to the supplied Markdown. Footnotes are separate subtrees.
 pub fn markdownLinkSpans(allocator: std.mem.Allocator, md: []const u8) !LinkSpans {
     var result = try oliver.parse(allocator, md, .markdown, .{ .markdown = markdown_options });
     defer result.deinit();
 
-    var spans: LinkSpans = .empty;
+    var spans: LinkSpans = .{};
     errdefer spans.deinit(allocator);
     try collectLinkSpans(allocator, result.document.root, &spans);
     for (result.document.footnotes.items) |def| {
@@ -168,7 +175,9 @@ fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, s
     defer it.deinit();
     while (try it.next()) |node| {
         if (node.tag == .link or node.tag == .image) {
-            try spans.put(allocator, .{ .start = node.span.start, .end = node.span.end }, {});
+            try spans.links.put(allocator, .{ .start = node.span.start, .end = node.span.end }, {});
+        } else if (node.tag == .code_span or node.tag == .code_block) {
+            try spans.code.put(allocator, node.span.start, node.span.end);
         }
     }
 }
