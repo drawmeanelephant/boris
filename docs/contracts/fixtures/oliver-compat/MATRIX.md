@@ -1,6 +1,6 @@
 # Oliver compatibility matrix (through the Boris seam)
 
-Pin: Oliver `15b4fec` (see
+Pin: Oliver `8ce7c34d4a57a67a8ebce6115dd26077f30e639b` (see
 [`oliver-renderer.md`](../../oliver-renderer.md)). Classification legend in
 [`README.md`](README.md).
 

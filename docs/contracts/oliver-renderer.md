@@ -46,8 +46,8 @@ never strips HTML) into the deterministic semantic plain-text projection — see
 |-------|-------|
 | Repository | <https://github.com/drawmeanelephant/oliver> |
 | Branch | `main` |
-| Commit | `15b4fec` |
-| Package hash | `oliver-1.3.0-LOsZkKddLwBydnSD__lPQW-tPc5GLlaeU9bZoxZsLbAn` |
+| Commit | `8ce7c34d4a57a67a8ebce6115dd26077f30e639b` |
+| Package hash | `oliver-1.3.1-LOsZkPxrLwA_bF9KV7uiPVhOr24F79roMmq46E4-kDhv` |
 | Zig | 0.17.0 |
 
 The pin lives in `build.zig.zon` (`.dependencies.oliver.url` + `.hash`). Zig
@@ -58,7 +58,9 @@ time and cached by Zig).
 
 ### Why this revision
 
-Oliver upstream is CommonMark 0.31.2 (652/652 conformance) plus GFM tables.
+Oliver 1.3.1 is CommonMark 0.31.2 (652/652 conformance) plus GFM tables.
+The release tag includes the previously pinned parser changes; later upstream
+changes concern the Oliver CLI, C ABI, and documentation.
 The pin exposes authored inline destination ranges (#225), fixes emphasis
 and code block separators (#226), and parses multiline payloads and Unicode
 labels from logical lines (#227). Boris uses these ranges for both rewriting
