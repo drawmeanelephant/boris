@@ -21,26 +21,21 @@
         </span>
       </div>
       <div class="txp-header-trail">{{breadcrumb}}</div>
+      <details class="txp-contents">
+        <summary>Contents</summary>
+        <div class="txp-nav txp-nav--rail">{{nav}}</div>
+      </details>
     </div>
   </header>
 
   <div class="txp-container txp-layout-body">
-    <aside class="txp-sidebar txp-sidebar--nav" aria-label="Site navigation" data-boris-search-exclude>
-      <details class="txp-nav-disclosure" open>
-        <summary class="txp-widget-title">Browse the notebook</summary>
-        <div class="txp-nav txp-nav--rail">
-          {{nav}}
-        </div>
-      </details>
-    </aside>
-
-    <main id="main-content" class="txp-paper txp-content" tabindex="-1" data-boris-search-root>
-      {{metadata}}
+    <main id="main-content" class="txp-content" tabindex="-1" data-boris-search-root>
       <article class="txp-article">
         <div class="txp-article-content">
           {{content}}
         </div>
       </article>
+      {{metadata}}
       <section class="txp-page-children" aria-labelledby="children-heading" data-boris-search-exclude>
         <p class="txp-widget-title" id="children-heading">Related pages</p>
         {{children}}

@@ -179,7 +179,7 @@ main:focus {
 .g-main {
   max-inline-size: var(--g-wide);
   margin-inline: auto;
-  padding: clamp(1.5rem, 5vw, 3.5rem) var(--g-gap) 3rem;
+  padding: clamp(1.25rem, 3vw, 2rem) var(--g-gap) 3rem;
 }
 
 body[data-status="draft"] .g-main::before {
@@ -340,7 +340,7 @@ body[data-status="draft"] .g-main::before {
 
 .prose .gallery-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
   align-items: start;
   gap: var(--g-gap);
   margin-block: 2.25rem;
@@ -353,6 +353,29 @@ body[data-status="draft"] .g-main::before {
 .prose .gallery-grid img {
   max-block-size: 60vh;
 }
+
+/* A short exhibition label sits along the same edge as the work. */
+.prose > h1:first-child, .prose > h1:first-child + p {
+  max-inline-size: none;
+  margin-block: 0 .5rem;
+}
+.prose > h1:first-child + p { max-inline-size: 65ch; margin-inline-start: 0; }
+.prose > figure:first-of-type, .prose > .gallery-grid { margin-block: 1.4rem; }
+.g-wall.g-wall--index { margin-top: 1rem; padding-top: 1rem; }
+.g-wall--index .page-children a {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 1rem;
+  aspect-ratio: auto;
+  min-height: 4rem;
+  padding: 1rem;
+  background: none;
+  border-inline: 0;
+  box-shadow: none;
+  font: 1.6rem var(--g-serif);
+}
+.g-wall--index .page-children a::after { content: "→" / ""; margin-left: auto; }
 
 /* —— Children: the grid wall —— */
 
@@ -378,7 +401,7 @@ body[data-status="draft"] .g-main::before {
 
 .page-children ul {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
   gap: var(--g-gap);
   margin: 0;
   padding: 0;

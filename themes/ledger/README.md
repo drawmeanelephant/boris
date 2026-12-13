@@ -4,7 +4,7 @@ Dense early-web knowledge pages. Fake login, reputation, and search chrome
 were removed before promotion. Navigation is the graph.
 
 - Layouts: `main.html`
-- Assets: `assets/ledger.css` (Verdana / Arial system stack)
+- Assets: `assets/ledger.css` (Georgia prose and Verdana navigation)
 - Sample site: [`examples/ledger-site/`](https://github.com/drawmeanelephant/boris/tree/main/examples/ledger-site/)
 - Accessibility: [`ACCESSIBILITY.md`](ACCESSIBILITY.md)
 
@@ -21,8 +21,8 @@ Build the specimen from a Boris checkout:
 ## Named layouts
 
 Single shape by design. In this voice every page is a node: the front page,
-a trunk, and a satellite all share the node header, the "Writeups" list
-(`{{children}}`), and the Node Tracker. The `garden` starter relies on that
+a trunk, and a satellite all share the node header, the "Notes" list
+(`{{children}}`), and the Index. The `garden` starter relies on that
 flatness, with dense links between peers rather than a hierarchy of page
 kinds. A distinct `home`, `section`, `blog`, or `archive` shape would break
 it, and `@media print` already prints a node without the nodelets.
@@ -30,10 +30,10 @@ it, and `@media print` already prints a node without the nodelets.
 ## Slot coverage
 
 - The node header uses `{{page-status}}`, `{{parent}}`, and `{{tags}}`: a
-  status flag (red on yellow for drafts), "Parent node:" as a link, and
+  status flag (red on yellow for drafts), "Parent:" as a link, and
   bracketed tags. Each piece emits nothing when the page has no value, and
-  the bordered strip only draws when one of them is present.
-- `{{relations}}` ("Node links") and `{{backlinks}}` ("Softlinks") render as
+  the metadata row only draws when one of them is present.
+- `{{relations}}` ("Connections") and `{{backlinks}}` ("Linked from") render as
   a grid of link cells under the writeups. Both emit nothing on a page
   without semantic relations.
 

@@ -32,24 +32,22 @@ copies the file beside the page.
 
 ## Image provenance
 
-Every image here was generated locally for this example. There are no
-downloads, no photographs, and no third-party input. A throwaway
-standard-library Python script drew posterized flat-colour landscapes (banded
-skies, sine-wave ridges, stepped trees, ellipse tide pools) and wrote them as
-8-bit RGB PNGs with fixed zlib settings. It uses no randomness and no
-timestamps, and two runs produced byte-identical files. The script is not
-committed and is not a build step: these PNGs are ordinary content.
+These are original drawings made locally for Boris, with no third-party
+inputs. The five plates shared with the photo-gallery starter are indexed
+PNGs drawn from geometric shapes, layered silhouettes and seeded variations
+in water and foliage. The other three use the earlier RGB studies. The
+drawing tools are separate from Boris. Only the finished images ship.
 
 | File | Pixels | Bytes | SHA-256 |
 |---|---|---:|---|
-| `index.assets/tidewater.png` | 1200 × 560 | 3,783 | `f16b6770234140f7dc930c3d8f564da1ba2529c9192e95e5794c1894a43ff61b` |
-| `photos/coast.assets/dawn.png` | 1200 × 800 | 4,946 | `859cc68a26648d6a0cd94edab4b42912bc2fe6a76d6922602f9c41298f2e526b` |
+| `index.assets/tidewater.png` | 1200 × 560 | 6,072 | `f52546bcd4eb42f143697ed0796e06a074cd3cf1fc05d501d558759aff2e2931` |
+| `photos/coast.assets/dawn.png` | 1200 × 800 | 5,978 | `88e5d477f8a0c3d0c1aef0f3c894b11dd81b85104c06dcbb92ce5e1522f23814` |
 | `photos/coast.assets/noon.png` | 1200 × 800 | 4,983 | `4e97d310b681277e63fdb09d4b519930c2de7bcd7b13a83f471dcde9d30510c6` |
-| `photos/coast.assets/dusk.png` | 1200 × 800 | 5,070 | `91b2605613b49b0c5db81c0e4b21e1f92d40c54958de9ea5fa8943ed9d610ce0` |
+| `photos/coast.assets/dusk.png` | 1200 × 800 | 5,598 | `b3f0e67f2a3fc4b8dc0003770d8b1617a82b26dcb9d072c93f0528c316702878` |
 | `photos/coast/low-tide.assets/low-tide.png` | 1200 × 800 | 10,045 | `4cd5a077b74b3b7fbec6405f2ff28bcd042902cfd84171175b20e9ee4b752e63` |
-| `photos/hills.assets/ridge.png` | 1200 × 800 | 7,991 | `69dca0b7e333ed74c4d117384dfc7e4de3d6e0eb1474a5bfd500bfdc6f27342e` |
+| `photos/hills.assets/ridge.png` | 1200 × 800 | 6,096 | `49fdf04f5ea8dfb1286afe45b4fa49732e521468150b00412cb8b76bc378e598` |
 | `photos/hills.assets/fog.png` | 1200 × 800 | 6,377 | `4d29cdd7b1203e025eaab4a47f3067c38639aa40913144c636af0f3ab940c866` |
-| `photos/hills.assets/pines.png` | 720 × 960 | 5,468 | `d510cb70aca37e630b230c2641ed9039d1983b3e78332b1c7bf4f596825385df` |
+| `photos/hills.assets/pines.png` | 720 × 960 | 6,113 | `91b10614d679b4f49197be2f35b250ebf6627d3b33ccee1c501b58b139dade7b` |
 
 Released with the repository under its [license](../../LICENSE).
 

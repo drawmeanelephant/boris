@@ -17,7 +17,7 @@ narrow one.
 
 <figure>
 
-![Dawn: lavender-to-peach banded sky over slate water, a small pale sun low on the left with a striped reflection](coast.assets/dawn.png)
+![A small sun above blue headlands and a single sailing boat in pale morning light](coast.assets/dawn.png)
 
 <figcaption><strong>Dawn.</strong> Cold light, low sun.</figcaption>
 </figure>
@@ -31,7 +31,7 @@ narrow one.
 
 <figure>
 
-![Dusk: plum-to-orange banded sky, a large amber sun touching the horizon above a long striped reflection](coast.assets/dusk.png)
+![An orange sun sinking between dark promontories, with a broken ribbon of light across the water](coast.assets/dusk.png)
 
 <figcaption><strong>Dusk.</strong> The sun sits on the water line.</figcaption>
 </figure>
@@ -43,7 +43,7 @@ narrow one.
 ## Plate notes
 
 Dawn
-: 1200 × 800 PNG, nine sky bands.
+: 1200 × 800 PNG, a single sail.
 Noon
 : 1200 × 800 PNG, the sun at sixteen percent height.
 Dusk
@@ -51,4 +51,4 @@ Dusk
 
 The low-tide study hangs in its own room: see the plate below.
 
-[^reflection]: The reflection is a stepped column, half as wide at the bottom of the frame as at the horizon.
+[^reflection]: The reflection breaks up into shorter strokes toward the shore.

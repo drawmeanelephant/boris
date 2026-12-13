@@ -23,17 +23,16 @@
   `#fdf3ea`), 6.11–6.38:1 (info and note, `#3f5f6e`), 5.89:1 (warning,
   `#7a5a00` on `#fdf6dc`), and 7.98:1 (danger, `#8a1c1c` on `#fbeaea`);
   danger also has a dashed border.
-- The site name in the banner is a paragraph, not a heading, so the
-  entry's own `h1` is the page's only top-level heading. The breadcrumb is an
-  inline trail with `»` separators that are hidden from assistive tech.
-- The "Recent posts" panel is hidden when the page has no children, so its
-  heading is never announced over an empty region.
+- The breadcrumb’s first item names the site in the banner. The entry's
+  own `h1` remains the top-level heading.
+- "In this section" is hidden on childless pages. A one-heading outline
+  consisting only of the page title is omitted.
 - The draft and archived stamps are text, not color alone.
 - The two-column layout collapses to one column below 760px without hiding
   navigation or content.
 - Reduced-motion preferences disable transitions and smooth scrolling.
 - `@media print` drops the skip link and sidebar, removes the header
-  gradient and page shadow, and wraps code blocks.
+  illustration and page shadow, and wraps code blocks.
 - The local illustration has a title and description in its SVG metadata.
 
 This is a theme-level pass. It does not replace a manual screen-reader,

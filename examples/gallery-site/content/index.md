@@ -13,7 +13,7 @@ sibling `.assets/` folder.
 
 <figure>
 
-![A posterized seascape at evening: banded sky fading from navy to coral above dark water, with a pale sun low on the right](index.assets/tidewater.png)
+![A lighthouse on a rocky point, with a low sun reflected in copper bands across the inlet](index.assets/tidewater.png)
 
 <figcaption><strong>Tidewater.</strong> Cover plate, 1200 × 560 PNG. Lives in <code>index.assets/</code> beside this page.</figcaption>
 </figure>
@@ -29,7 +29,7 @@ assets byte for byte; it does not resize, crop, or generate thumbnails.
 
 </Aside>
 
-<Details summary="Why are the album tiles empty mats?">
+<Details summary="Why are albums listed by number?">
 
 The `{{children}}` slot emits a title link per child page and nothing else.
 The theme does not invent a cover image it was never given; the plate number

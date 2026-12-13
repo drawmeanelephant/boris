@@ -7,8 +7,9 @@ What the default theme guarantees, checked against the built output and
   `main` element (`tabindex="-1"`, so focus lands on it in every browser).
 - The page has a named `main`, a labelled site sidebar (`aside`), a `footer`,
   a labelled search region, and the graph navigation inside a native `<details>`
-  disclosure that is open by default and keyboard-operable without JavaScript.
-  The "Browse the docs" heading is real DOM text rather than CSS generated
+  disclosure. It starts open without JavaScript. On narrow screens the search
+  script initially collapses it to keep the article in view.
+  The "Browse the docs" summary is real DOM text rather than CSS generated
   content, and purely decorative toggle/breadcrumb/section markers use empty
   CSS alt text (`content: "…" / ""`) with a single-value fallback.
 - Under `forced-colors: active`, focus rings and the current navigation link

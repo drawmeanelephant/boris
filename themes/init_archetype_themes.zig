@@ -26,12 +26,14 @@ pub const ledger_accessibility = @embedFile("ledger/ACCESSIBILITY.md");
 pub const cards_layout_main = @embedFile("cards/layouts/main.html");
 pub const cards_layout_home = @embedFile("cards/layouts/home.html");
 pub const cards_footer = @embedFile("cards/footer.html");
+pub const cards_table = @embedFile("cards/assets/table.svg");
 pub const cards_css = @embedFile("cards/assets/css/cards.css");
 pub const cards_readme = @embedFile("cards/README.md");
 pub const cards_accessibility = @embedFile("cards/ACCESSIBILITY.md");
 
 pub const cozy_layout_main = @embedFile("cozy/layouts/main.html");
 pub const cozy_footer = @embedFile("cozy/footer.html");
+pub const cozy_rooftops = @embedFile("cozy/assets/rooftops.svg");
 pub const cozy_css = @embedFile("cozy/assets/cozy.css");
 pub const cozy_readme = @embedFile("cozy/README.md");
 pub const cozy_accessibility = @embedFile("cozy/ACCESSIBILITY.md");

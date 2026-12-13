@@ -20,6 +20,15 @@ transitions. Print removes the desk furniture.
 - Specimen: six Markdown cards embedded below (no extra starter files).
 - Original sample (still supported): [cards-site on GitHub](https://github.com/drawmeanelephant/boris/tree/main/examples/cards-site/)
 
+## Recipe sheets
+
+Cooklang starts with generated sections and supplies no body heading. When
+the prose starts with Ingredients and includes Method, CSS enlarges the
+current breadcrumb and rules the ingredient list. The home sheet adds an
+original still life (`assets/table.svg`). This uses rendered heading IDs,
+so a Markdown page with the same heading structure gets the same styling.
+The title slot stays in the document head.
+
 ## Build the useful-things box
 
 The [embedded specimen](#specimen-cards) below is a complete content tree.

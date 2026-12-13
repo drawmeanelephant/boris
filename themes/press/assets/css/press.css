@@ -384,11 +384,44 @@ a:active {
 }
 
 .txp-layout-body {
-  display: grid;
-  grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr) minmax(13rem, 17rem);
-  gap: 1.35rem;
-  align-items: start;
+  max-width: var(--txp-measure);
 }
+
+.txp-layout-body .txp-content { padding: 0 1rem; }
+.txp-layout-body .txp-article-content { font-size: clamp(1.13rem, 2vw, 1.32rem); }
+.txp-layout-body .txp-article-content h1 {
+  max-width: none;
+  padding-block: 1.25rem;
+  margin-bottom: 1rem;
+  border-block: 4px double var(--txp-crimson);
+  text-align: center;
+  font-size: clamp(2.15rem, 8vw, 5.4rem);
+}
+.txp-layout-body h1 + p:has(> em:first-child) { text-align: center; color: var(--txp-ink-soft); }
+.txp-layout-body .txp-article-content > blockquote {
+  background: none;
+  border: 0;
+  padding: 1rem 5%;
+  text-align: center;
+  font-size: 1.3em;
+  line-height: 1.4;
+  color: var(--txp-crimson);
+}
+.txp-layout-body blockquote::before { display: block; content: "❦" / ""; margin-bottom: .4em; }
+.txp-layout-body .txp-sidebar--toc { margin: 2rem 1rem 0; }
+.txp-layout-body .txp-sidebar--toc:has(.page-toc__l1:only-child), .txp-layout-body .txp-sidebar--toc:not(:has(.page-toc)) { display: none; }
+.txp-layout-body .page-metadata { margin-top: 2rem; }
+
+.txp-contents { flex: none; }
+.txp-contents summary { cursor: pointer; padding: .4rem; text-decoration: underline; text-underline-offset: .25em; }
+.txp-contents .txp-nav { max-width: 22rem; }
+.txp-contents .site-nav { justify-content: flex-start; }
+.txp-contents .site-nav a { color: var(--txp-paper); letter-spacing: normal; text-transform: none; line-height: 1.5; }
+.txp-contents .site-nav a:hover, .txp-contents .site-nav .is-current > a { color: var(--txp-paper); background: none; text-decoration: underline; }
+.txp-body[data-layout="main"] .breadcrumb ol, .txp-body[data-layout="main"] .txp-overline { color: var(--txp-paper); }
+.txp-contents .site-nav > ul { display: block; }
+.txp-body[data-layout="main"] .txp-header-inner { flex-flow: row wrap; min-height: 0; gap: .75rem; align-items: center; }
+.txp-contents[open] { flex-basis: 100%; }
 
 .txp-section-layout,
 .txp-archive-layout {
@@ -428,8 +461,6 @@ a:active {
   color: var(--txp-ink-soft);
 }
 
-.txp-sidebar--nav,
-.txp-sidebar--toc,
 .txp-section-aside,
 .txp-blog-sidebar,
 .txp-archive-aside,
@@ -465,27 +496,6 @@ a:active {
 
 .txp-widget p:last-child {
   margin-bottom: 0;
-}
-
-.txp-nav-disclosure {
-  padding: 1rem;
-  background: var(--txp-paper-soft);
-  border: 1px solid var(--txp-rule);
-  border-radius: var(--txp-radius);
-}
-
-.txp-nav-disclosure summary {
-  cursor: pointer;
-  color: var(--txp-ink);
-  font-weight: 700;
-}
-
-.txp-nav-disclosure summary::marker {
-  color: var(--txp-crimson);
-}
-
-.txp-nav-disclosure .txp-nav {
-  margin-top: 0.8rem;
 }
 
 /* Metadata, article prose, and generated components */
@@ -1156,24 +1166,6 @@ body:has(.page-tags) .page-metadata:has(> div:only-child) {
 
 /* Responsive reading order */
 
-@media (max-width: 68rem) {
-  .txp-layout-body {
-    grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr);
-  }
-
-  .txp-sidebar--toc {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.8rem;
-  }
-
-  .txp-sidebar--toc .txp-widget {
-    margin: 0;
-  }
-}
-
 @media (max-width: 54rem) {
   .txp-home-grid,
   .txp-section-layout,
@@ -1199,17 +1191,6 @@ body:has(.page-tags) .page-metadata:has(> div:only-child) {
     margin: 0;
   }
 
-  .txp-layout-body {
-    grid-template-columns: 1fr;
-  }
-
-  .txp-sidebar--nav {
-    position: static;
-  }
-
-  .txp-sidebar--toc {
-    grid-column: auto;
-  }
 }
 
 @media (max-width: 42rem) {
@@ -1229,6 +1210,7 @@ body:has(.page-tags) .page-metadata:has(> div:only-child) {
     font-size: clamp(2.5rem, 15vw, 4rem);
   }
 
+  .txp-body[data-layout="main"] .txp-header-trail { flex-basis: 100%; order: 1; }
   .txp-header-trail,
   .txp-nav--home {
     width: 100%;
@@ -1355,6 +1337,11 @@ body:has(.page-tags) .page-metadata:has(> div:only-child) {
     color: #000;
   }
 
+  .txp-body .txp-header :is(.txp-overline, .txp-tagline, .breadcrumb ol, .breadcrumb a, .breadcrumb li + li::before) {
+    color: #000;
+  }
+
+  .txp-contents,
   .txp-sidebar,
   .txp-footer {
     display: none;

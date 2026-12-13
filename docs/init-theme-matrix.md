@@ -30,6 +30,24 @@ six core shapes that exercise distinct compiler modes and seams. The shipped
 starter's own `layout_rules` are listed in
 [the CLI contract](contracts/cli.md#init-deterministic-starter-scaffold-with-self-verification).
 
+## Inside the samples
+
+- **Docs** starts with a live edit, then a packing list and a preflight.
+  The wide layout puts the outline beside the article.
+- **Garden** links four windowsill observations. Two fragments appear
+  on multiple pages. The drawing belongs to the index.
+- **Cookbook** uses a menu as the front recipe. The rendered ingredient
+  list doubles as links to the three dishes. Change the servings note
+  alongside the numeric `servings` field when editing a recipe.
+- **Blog** follows Nell above a launderette. Dates in the prose are
+  authored `time` elements. Keep them in sync with `published_at`. The
+  archive deliberately links to the unlisted draft. Drafts are public
+  at their routes.
+- **Textile** sets two dispatches from a print shop in a single reading
+  column. Open Contents for the full tree.
+- **Photo-gallery** pairs harbour and hillside prints. The five original
+  PNGs are shared with the [gallery specimen](../examples/gallery-site/README.md).
+
 ## Verification
 
 Every starter archetype is verified by `zig build test-boris-init` through
@@ -60,7 +78,7 @@ Known polish gaps in starter themes that belong to theme work rather than
 - **`boris` hardcodes its brand line.** `main.html` prints the `<title>`
   suffix "· Boris", the sidebar name "Boris", and a compiler tagline.
   `footer.html` repeats the product name. The `docs` starter's
-  `site.title` ("My Boris Site") does not reach that chrome; the starter's
+  `site.title` ("Field guide") does not reach that chrome; the starter's
   conventions report says to edit the copy.
 - **Theme READMEs link to `../../examples/…`.** Every starter copies its
   theme README byte for byte. Links to the repository's sample site do not

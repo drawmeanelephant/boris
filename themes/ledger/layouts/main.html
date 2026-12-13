@@ -12,25 +12,25 @@
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="topbar">
     <span class="logo">Ledger</span>
+    <div class="crumbs">{{breadcrumb}}</div>
   </header>
 
   <div class="page-wrap">
     <main id="main-content" class="node-main" tabindex="-1" data-boris-search-root>
-      <div class="crumbs">{{breadcrumb}}</div>
       <div class="node-meta" data-boris-search-exclude><span class="node-status node-status--{{page-status}}">{{page-status}}</span>{{parent}}{{tags}}</div>
       <article class="node-body">
         <div class="node-copy">{{content}}</div>
       </article>
       <section class="writeup-list" aria-labelledby="writeups" data-boris-search-exclude>
-        <h2 id="writeups">Writeups</h2>
+        <h2 id="writeups">Notes</h2>
         {{children}}
       </section>
       <div class="graph-links" data-boris-search-exclude>{{relations}}{{backlinks}}</div>
     </main>
 
-    <aside class="epicenter" aria-label="Nodelets">
+    <aside class="epicenter" aria-label="Notebook">
       <section class="nodelet">
-        <h2>Node Tracker</h2>
+        <h2>Index</h2>
         <div class="nodelet-body">{{nav}}</div>
       </section>
       <section class="nodelet" data-boris-search-exclude>
