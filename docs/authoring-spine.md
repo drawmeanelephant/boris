@@ -37,15 +37,15 @@ already present in that tree.
 
 ## 2. Content & frontmatter
 
-Authoring is Markdown plus a **closed frontmatter block** — exactly
-`id`, `title`, `parent`, `status`, `tags`, `relations`, `published_at`, and
-`summary`, nothing else. Unknown keys are hard errors, not warnings; that
-closedness is what keeps your content machine-consumable.
+Open the docs starter's Trunk, `content/index.md`, to see `title` and
+`tags`. Its Satellite `content/guides/publishing.md` also declares
+`parent: index` and `relations: [relates_to=guides/getting-started]`.
 
-The starter's `content/index.md` shows the shape (`title`, `parent`, `tags`,
-`relations`). For schema-aware editing, the same grammar is published as
-`boris-frontmatter-1.schema.json` — editors and agents can validate against
-it without reading the parser.
+Boris rejects unknown frontmatter keys. The
+[closed key list](contracts/frontmatter.md#canonical-author-facing-keys-closed-set)
+includes `servings`. The Cooklang exception
+also accepts `serves` and `yield` as aliases. Editors can use the JSON schema
+below to check the parsed fields.
 
 - Contracts: [frontmatter grammar](contracts/frontmatter.md) ·
   [`boris-frontmatter-1.schema.json`](contracts/schemas/boris-frontmatter-1.schema.json)
