@@ -80,6 +80,21 @@ valid inline links nest, the inner link is the active one and an outer non-image
 opener is inactive, so Boris must not rewrite the outer destination as though
 it were the active link.
 
+When the `](...)` portion spans a line ending, Boris consumes the candidate
+only if Oliver reports a link or image with exactly the same source span in
+the unexpanded root body. This keeps same-paragraph multiline titles and
+separators eligible without treating a heading, blank line, blockquote, or
+list that interrupts a paragraph as title text. A rejected candidate adds no
+render dependency or resolution material. Scanning continues so a real link
+in the next block can still resolve. Images still consume their own titles
+without rewriting their destinations.
+
+This check uses the rendering dialect and parses the root body at most once
+per scan, only when a multiline suffix needs confirmation. It cannot confirm
+links that appear only after preprocessing, or links without a distinct
+Oliver node (for example inside flattened image descriptions). It does not
+extend support to multiline labels.
+
 The pre-render scan does not recognize reference-style links or link-reference
 definitions. Deciding whether definition-shaped bytes form a valid definition
 requires Markdown block parsing: blank lines, leaf interruptions, and lazy

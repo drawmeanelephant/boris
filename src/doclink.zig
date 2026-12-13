@@ -9,6 +9,7 @@ const std = @import("std");
 const graph_mod = @import("graph.zig");
 const identity = @import("identity.zig");
 const include_mod = @import("include.zig");
+const render = @import("render.zig");
 
 pub const Options = struct {
     nodes: []const graph_mod.Node,
@@ -547,6 +548,8 @@ fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, byte
 }
 
 fn scanDestinations(body: []const u8, visitor: anytype) !void {
+    var spans: ?render.LinkSpans = null;
+    defer if (spans) |*index| index.deinit(visitor.allocator);
     var i: usize = 0;
     var fence_ch: u8 = 0;
     var fence_run: usize = 0;
@@ -657,6 +660,16 @@ fn scanDestinations(body: []const u8, visitor: anytype) !void {
 
             if (i + 1 < body.len and body[i + 1] == '(') {
                 if (parseDestination(body, i + 1)) |dest| {
+                    // Only Oliver knows whether a line ending stays in this
+                    // inline scope. A false match must not consume later links
+                    // or deactivate earlier openers, even for images.
+                    if (std.mem.indexOfAny(u8, body[i..dest.link_end], "\r\n") != null) {
+                        if (spans == null) spans = try render.markdownLinkSpans(visitor.allocator, body);
+                        if (!spans.?.contains(.{ .start = opener.position, .end = dest.link_end })) {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     if (!opener.image) {
                         newest_link_opener = if (newest_link_opener) |prior| @max(prior, opener.position) else opener.position;
                         if (rewriteCandidateEligible(body, opener.position, i)) {
@@ -950,7 +963,6 @@ test "documentation links escape generated angle brackets without changing safe 
 }
 
 test "documentation links match Oliver recognition for escaped, nested, and ordinary inline links" {
-    const render = @import("render.zig");
     const gpa = std.testing.allocator;
     const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
     const options: Options = .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" };
@@ -998,6 +1010,15 @@ test "documentation link resolution material stays empty without candidates" {
     try std.testing.expectEqual(@as(usize, 0), references.items.len);
     try std.testing.expectEqual(@as(usize, 0), material.items.len);
 
+    try collectReferencesAndMaterialWithSourceMap(gpa, "[l](target.md \"title\r\n# interrupt\r\n\")", "t.md", &map, &references, &material);
+    try std.testing.expectEqual(0, references.items.len);
+    try std.testing.expectEqual(0, material.items.len);
+
+    try collectReferencesAndMaterialWithSourceMap(gpa, "[l](target.md \"title\r\nmore\")", "t.md", &map, &references, &material);
+    try std.testing.expectEqual(1, references.items.len);
+    try std.testing.expectEqualStrings("safe", references.items[0]);
+    try std.testing.expect(material.items.len > 0);
+
     references.clearRetainingCapacity();
     material.clearRetainingCapacity();
     try collectReferencesAndMaterialWithSourceMap(gpa, "[one](target.md) and [two](target.md)\n", "t.md", &map, &references, &material);
@@ -1030,6 +1051,15 @@ test "documentation links do not treat include bytes as proof of unsafe structur
     const outside_rewritten = try rewrite(gpa, outside_include, options);
     defer gpa.free(outside_rewritten);
     try std.testing.expectEqualStrings("[l](safe.html)\n\n{{include refs.md}}\n", outside_rewritten);
+}
+
+test "documentation links use Oliver's footnote continuation boundary" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const body = "See[^a] and [^b].\n\n[^a]: [l](target.md \"title\n  more\")\n\n[^b]: [l](target.md \"title\n    more\")\n";
+    const rewritten = try rewrite(gpa, body, .{ .nodes = &nodes, .source_path = "t.md", .output_path = "t.html" });
+    defer gpa.free(rewritten);
+    try std.testing.expectEqualStrings("See[^a] and [^b].\n\n[^a]: [l](safe.html \"title\n  more\")\n\n[^b]: [l](target.md \"title\n    more\")\n", rewritten);
 }
 
 test "documentation links preserve Oliver image activation boundaries" {
