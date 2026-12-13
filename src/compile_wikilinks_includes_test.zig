@@ -478,6 +478,8 @@ test "Feature 9 HTML: heading fragment wiki links resolve to rendered ids" {
         \\
         \\Page-only: [[guides/target]].
         \\
+        \\[[x(y]] and [[x(y#one|wiki]]
+        \\
         \\Fragment: [[guides/target#section-one]].
         \\
         \\Labeled: [[guides/target#code-x-y|Code heading]].
@@ -533,6 +535,7 @@ test "Feature 9 HTML: heading fragment wiki links resolve to rendered ids" {
     );
     try writeTreeFile(io, work, "content/includes/blurb.md", "Include-borne: [[guides/target#section-one|Section from include]].\n");
 
+    try writeTreeFile(io, work, "content/punctuation.md", "---\nid: x(y\n---\n## One\n");
     const layout_path = try std.fmt.allocPrint(gpa, "{s}/layouts/main.html", .{work});
     defer gpa.free(layout_path);
     const content = try std.fmt.allocPrint(gpa, "{s}/content", .{work});
@@ -546,13 +549,14 @@ test "Feature 9 HTML: heading fragment wiki links resolve to rendered ids" {
         .layout_path = layout_path,
         .quiet = true,
     });
-    try std.testing.expectEqual(@as(usize, 3), stats.pages_written);
+    try std.testing.expectEqual(@as(usize, 4), stats.pages_written);
 
     var dist_dir = try cwd.openDir(io, dist, .{});
     defer dist_dir.close(io);
 
     const index_html = try readAllFile(io, dist_dir, "index.html", gpa);
     defer gpa.free(index_html);
+    try std.testing.expect(std.mem.indexOf(u8, index_html, "<a href=\"x(y.html\">x(y</a> and <a href=\"x(y.html#one\">wiki</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, index_html, "href=\"guides/target.html\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, index_html, "href=\"guides/target.html#section-one\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, index_html, "href=\"guides/target.html#code-x-y\"") != null);

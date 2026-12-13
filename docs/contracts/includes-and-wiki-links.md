@@ -65,6 +65,12 @@ pages if they contain `.md` / `.mdx`.
 | Code | No rewrite inside fenced code or matching backtick-run inline code spans |
 | Sections | `[[id#heading-id]]` — fragment is the **exact rendered heading `id`** on the target page; see [heading-ids.md](heading-ids.md) |
 
+The scanner reserves brackets, `#`, `|` and line endings for wiki syntax.
+Other punctuation belongs to the target and passes through the shared entity
+id validator. For example, `[[x(y#one|wiki]]` refers to the complete id
+`x(y`. Boris uses the same [destination escaping](documentation-links.md)
+as ordinary links, so an unmatched parenthesis remains part of the href.
+
 ---
 
 ## Resolve order (HTML)
