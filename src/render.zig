@@ -156,28 +156,26 @@ pub const LinkSpans = struct {
     }
 };
 
-/// Offsets apply only to the supplied Markdown. Footnotes are separate subtrees.
-pub fn markdownLinkSpans(allocator: std.mem.Allocator, md: []const u8) !LinkSpans {
+/// Record one independently rendered Markdown segment in body coordinates.
+/// Footnotes are separate subtrees in the same source coordinate space.
+pub fn appendMarkdownLinkSpans(allocator: std.mem.Allocator, md: []const u8, offset: usize, spans: *LinkSpans) !void {
     var result = try oliver.parse(allocator, md, .markdown, .{ .markdown = markdown_options });
     defer result.deinit();
 
-    var spans: LinkSpans = .{};
-    errdefer spans.deinit(allocator);
-    try collectLinkSpans(allocator, result.document.root, &spans);
+    try collectLinkSpans(allocator, result.document.root, offset, spans);
     for (result.document.footnotes.items) |def| {
-        try collectLinkSpans(allocator, def.node, &spans);
+        try collectLinkSpans(allocator, def.node, offset, spans);
     }
-    return spans;
 }
 
-fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, spans: *LinkSpans) !void {
+fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, offset: usize, spans: *LinkSpans) !void {
     var it = try oliver.document.Document.Iterator.init(allocator, root);
     defer it.deinit();
     while (try it.next()) |node| {
         if (node.tag == .link or node.tag == .image) {
-            try spans.links.put(allocator, .{ .start = node.span.start, .end = node.span.end }, {});
+            try spans.links.put(allocator, .{ .start = offset + node.span.start, .end = offset + node.span.end }, {});
         } else if (node.tag == .code_span or node.tag == .code_block) {
-            try spans.code.put(allocator, node.span.start, node.span.end);
+            try spans.code.put(allocator, offset + node.span.start, offset + node.span.end);
         }
     }
 }

@@ -2096,6 +2096,64 @@ test "nested include edits toggle literal code and root link resolution incremen
     }
 }
 
+test "documentation links preserve nested reference boundaries through rendering" {
+    try expectDoclinkEndToEnd("images-and-escapes",
+        \\[outer ![img][inner]](target.md)
+        \\
+        \\[outer ![img [inner]](https://image.test)](target.md)
+        \\
+        \\[outer \[inner\]](target.md)
+        \\
+        \\[outer [inner]](target.md "[real](target.md)")
+        \\
+        \\[outer [text][inner](target.md) label](target.md)
+        \\
+        \\[outer [inner][other] label](target.md)
+        \\
+        \\[inner]: https://inner.test
+        \\
+    , null, "",
+        \\<p><a href="safe.html">outer <img src="https://inner.test" alt="img" /></a></p>
+        \\<p>[outer <img src="https://image.test" alt="img inner" />](target.md)</p>
+        \\<p><a href="safe.html">outer [inner]</a></p>
+        \\<p>[outer <a href="https://inner.test">inner</a>](target.md &quot;<a href="safe.html">real</a>&quot;)</p>
+        \\<p>[outer <a href="https://inner.test">text</a>(target.md) label](target.md)</p>
+        \\<p><a href="safe.html">outer [inner][other] label</a></p>
+        \\
+    );
+    try expectDoclinkEndToEnd(
+        "reference-components",
+        "<Aside kind=\"tip\">\n[outer [inner]](target.md)\n</Aside>\n[outer [inner]](target.md)\n\n[inner]: https://inner.test\n",
+        null,
+        "",
+        "<aside class=\"admonition admonition--tip\" aria-label=\"Tip\">\n" ++
+            "<p class=\"admonition__title\">Tip</p>\n<div class=\"admonition__body\">\n" ++
+            "<p><a href=\"safe.html\">outer [inner]</a></p>\n</div>\n</aside>\n" ++
+            "<p>[outer <a href=\"https://inner.test\">inner</a>](target.md)</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "nested-reference-include",
+        "[outer [inner] label](target.md)\n\n{{include includes/extra.md}}\n\n[inner]: https://inner.test\n",
+        "content/includes/extra.md",
+        "extra\n",
+        "<p>[outer <a href=\"https://inner.test\">inner</a> label](target.md)</p>\n<p>extra</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "included-definition",
+        "[outer [inner] label](target.md)\n\n{{include includes/refs.md}}\n",
+        "content/includes/refs.md",
+        "[inner]: https://inner.test\n",
+        "<p>[outer <a href=\"https://inner.test\">inner</a> label](target.md)</p>\n",
+    );
+    try expectDoclinkEndToEnd(
+        "included-inner-link",
+        "[outer {{include includes/inner.md}} label](target.md)\n\n[inner]: https://inner.test\n",
+        "content/includes/inner.md",
+        "[inner][]",
+        "<p>[outer <a href=\"https://inner.test\">inner</a> label](target.md)</p>\n",
+    );
+}
+
 test "documentation links keep valid include and nested-label forms end to end" {
     try expectDoclinkEndToEnd(
         "title-include",
@@ -2194,6 +2252,12 @@ test "documentation links scan independent links after opener overflow end to en
 }
 
 test "incremental Markdown links leave escaped and nested non-links stable like clean builds" {
+    try expectNonLinkIncrementalParity(
+        "nested-reference",
+        "# [outer [inner] label](target.md)\n\n[inner]: https://inner.test",
+        "outer-inner-labeltargetmd",
+        "<h1 id=\"outer-inner-labeltargetmd\">[outer <a href=\"https://inner.test\">inner</a> label](target.md)</h1>\n",
+    );
     try expectNonLinkIncrementalParity(
         "escaped",
         "# \\[l](target.md)",

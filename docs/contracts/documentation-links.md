@@ -94,33 +94,32 @@ render dependency or resolution material. Scanning continues so a real link
 in the next block can still resolve. Images still consume their own titles
 without rewriting their destinations.
 
-The scan uses the rendering dialect and parses the body with Oliver at most
-once. When an expansion can affect backtick spans or fences, the same pass
-identifies code ranges, including fences in containers such as blockquotes.
-The multiline check cannot confirm links that appear only after later
-preprocessing or links without a distinct
-Oliver node (for example inside flattened image descriptions). It does not
-extend support to multiline labels.
+The same exact-span check applies when a link label contains another opening
+bracket or immediately follows a closing bracket. A nested full, collapsed,
+or shortcut reference link can deactivate the outer opener. For example,
+in `[outer [inner] label](target.md)` with a valid `[inner]` definition,
+`(target.md)` stays literal, including in heading text and derived ids.
+An undefined label leaves a genuine outer link eligible. Oliver decides
+which definitions apply, including across block interruptions and lazy
+continuations. A definition or nested label supplied by an include can
+change whether a root-authored link is active.
 
-The pre-render scan does not recognize reference-style links or link-reference
-definitions. Deciding whether definition-shaped bytes form a valid definition
-requires Markdown block parsing: blank lines, leaf interruptions, and lazy
-container continuations all change the answer. This slice does not duplicate
-Oliver's block parser. Definition-shaped bytes therefore never suppress an
-inline-link candidate in the pre-render scan. Unrelated definitions cannot make
-a valid inline link fail the output audit, but one known pre-existing
-limitation remains: when a nested reference-form link is active in Oliver,
-Boris can still rewrite an inactive outer inline-shaped destination. That
-incorrect rewrite is a pre-existing defect tracked as
-[issue #1264](https://github.com/drawmeanelephant/boris/issues/1264).
-Reference-link fidelity is outside this slice.
+Both checks share a lazy index of Oliver source spans in the rendering
+dialect. When an expansion can affect backtick spans or fences, the same
+pass identifies code ranges, including fences in containers such as
+blockquotes. Each Markdown segment is parsed at most once per scan. Boris
+uses its existing component tokenizer to respect the separate reference
+scopes of surrounding prose, Asides and Details. The check cannot confirm
+links that appear only after later preprocessing or links
+without a distinct Oliver node (for example inside flattened image
+descriptions). It does not extend support to multiline labels.
 
 Rewriting may be more conservative than recognition — multiline labels and
 labels containing Boris wiki-link tokens outside matching inline-code spans
 (which become links before Oliver runs) are left byte-for-byte unchanged.
 Wiki-shaped bytes inside matching inline-code spans are literal and do not
 suppress a rewrite. An include alone does not suppress surrounding links.
-Reference-style links remain outside this slice even after expansion. Image
+Reference destinations and definitions remain unchanged. Image
 destinations are never rewritten, although image openers still participate in
 bracket nesting.
 
@@ -168,7 +167,8 @@ query/fragment preservation, titles and angle destinations, escaping,
 structure-sensitive entity ids (including unbalanced parentheses and angle
 brackets), escaped and nested inline-link activation, wiki-shaped bytes inside
 and outside inline-code label spans, bounded opener-overflow recovery, valid
-labels or titles containing include bytes, reference-shaped bytes across
+labels or titles containing include bytes, nested reference activation,
+component-local definitions, reference-shaped bytes across
 blank-line and lazy container boundaries, exclusions, code/fence/raw-HTML
 boundaries, missing targets (including literal `.md` / `.mdx` routes at
 publication), and traversal.

@@ -10,6 +10,7 @@ const graph_mod = @import("graph.zig");
 const identity = @import("identity.zig");
 const include_mod = @import("include.zig");
 const render = @import("render.zig");
+const aside = @import("aside.zig");
 
 pub const Options = struct {
     nodes: []const graph_mod.Node,
@@ -164,8 +165,7 @@ fn blankLineAt(body: []const u8, index: usize) bool {
 /// Inline-link recognition is used for activation even when Boris declines
 /// the rewrite. Rewriting itself remains conservative for multiline labels
 /// and labels containing Boris wiki-link tokens (which become links before
-/// Oliver runs). Reference-form activation is outside this scanner because it
-/// requires Markdown block parsing.
+/// Oliver runs). Oliver confirms reference-form activation separately.
 fn labelContainsWikiTokenOutsideInlineCode(label: []const u8) bool {
     var i: usize = 0;
     while (i < label.len) {
@@ -547,6 +547,31 @@ fn appendLenPrefixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, byte
     try out.appendSlice(allocator, bytes);
 }
 
+/// Reference definitions are local to an Oliver parse. A compact component
+/// would look like raw HTML to a whole-body parse and could also let a
+/// definition affect a link in a different segment.
+fn linkSpans(allocator: std.mem.Allocator, body: []const u8) !render.LinkSpans {
+    var spans: render.LinkSpans = .{};
+    errdefer spans.deinit(allocator);
+    if (std.mem.indexOf(u8, body, "<Aside") == null and std.mem.indexOf(u8, body, "<Details") == null) {
+        try render.appendMarkdownLinkSpans(allocator, body, 0, &spans);
+        return spans;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const tokens = try aside.tokenizeBody(body, arena.allocator());
+    for (tokens.segments) |segment| {
+        const md = switch (segment) {
+            .markdown => |md| md,
+            .aside => |component| component.body,
+            .details => |component| component.body,
+        };
+        if (md.len == 0) continue;
+        try render.appendMarkdownLinkSpans(allocator, md, @intFromPtr(md.ptr) - @intFromPtr(body.ptr), &spans);
+    }
+    return spans;
+}
+
 fn scanDestinations(expanded: include_mod.ExpandedBody, visitor: anytype) !void {
     const body = expanded.bytes;
     if (std.mem.indexOf(u8, body, "](") == null) return;
@@ -556,7 +581,7 @@ fn scanDestinations(expanded: include_mod.ExpandedBody, visitor: anytype) !void 
     // Use Oliver's code extents rather than parsing container prefixes here.
     const check_code = expanded.insertions.len != 0 and
         (std.mem.indexOfScalar(u8, body, '`') != null or std.mem.indexOf(u8, body, "~~~") != null);
-    if (check_code) spans = try render.markdownLinkSpans(visitor.allocator, body);
+    if (check_code) spans = try linkSpans(visitor.allocator, body);
     var i: usize = 0;
     var fence_ch: u8 = 0;
     var fence_run: usize = 0;
@@ -673,11 +698,15 @@ fn scanDestinations(expanded: include_mod.ExpandedBody, visitor: anytype) !void 
 
             if (i + 1 < body.len and body[i + 1] == '(') {
                 if (parseDestination(body, i + 1)) |dest| {
-                    // Only Oliver knows whether a line ending stays in this
-                    // inline scope. A false match must not consume later links
-                    // or deactivate earlier openers, even for images.
-                    if (std.mem.indexOfAny(u8, body[i..dest.link_end], "\r\n") != null) {
-                        if (spans == null) spans = try render.markdownLinkSpans(visitor.allocator, body);
+                    // A nested reference can deactivate this opener, or a
+                    // preceding label can consume it as part of a reference.
+                    // Check the outer span even when image alt text hides
+                    // the inner link. A rejected suffix can contain real links.
+                    const ambiguous_label = !opener.image and
+                        ((opener.position > 0 and body[opener.position - 1] == ']') or
+                            std.mem.indexOfScalar(u8, body[opener.position + 1 .. i], '[') != null);
+                    if (ambiguous_label or std.mem.indexOfAny(u8, body[i..dest.link_end], "\r\n") != null) {
+                        if (spans == null) spans = try linkSpans(visitor.allocator, body);
                         if (!spans.?.links.contains(.{ .start = opener.position, .end = dest.link_end })) {
                             i += 1;
                             continue;
@@ -1034,6 +1063,48 @@ test "documentation links match Oliver recognition for escaped, nested, and ordi
         defer arena.deinit();
         const html = try render.render(rewritten, &arena);
         try std.testing.expectEqualStrings(case.html, html.bytes);
+    }
+}
+
+test "documentation links follow Oliver nested reference activation" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    var map = try buildSourceNodeMap(gpa, &nodes);
+    defer map.deinit(gpa);
+
+    const definition = "[inner]: https://inner.test";
+    const forms = [_]struct { syntax: []const u8, text: []const u8 }{
+        .{ .syntax = "[text][INNER]", .text = "text" },
+        .{ .syntax = "[inner][]", .text = "inner" },
+        .{ .syntax = "[inner]", .text = "inner" },
+    };
+    for (forms) |form| {
+        for ([_]bool{ true, false }) |defined| {
+            const def = if (defined) definition else "[other]: https://other.test";
+            for ([_]bool{ true, false }) |before| {
+                var arena = std.heap.ArenaAllocator.init(gpa);
+                defer arena.deinit();
+                const alloc = arena.allocator();
+                const link = try std.fmt.allocPrint(alloc, "[outer {s} label](target.md)", .{form.syntax});
+                const body = try std.fmt.allocPrint(alloc, "{s}\n\n{s}\n", .{ if (before) def else link, if (before) link else def });
+                const rewritten = try rewriteWithSourceMap(alloc, body, .{
+                    .nodes = &nodes,
+                    .source_path = "a.md",
+                    .output_path = "a.html",
+                }, &map);
+                const expected = if (defined)
+                    try std.fmt.allocPrint(alloc, "<p>[outer <a href=\"https://inner.test\">{s}</a> label](target.md)</p>\n", .{form.text})
+                else
+                    try std.fmt.allocPrint(alloc, "<p><a href=\"safe.html\">outer {s} label</a></p>\n", .{form.syntax});
+                try std.testing.expectEqualStrings(expected, (try render.render(rewritten, &arena)).bytes);
+
+                var references: std.ArrayList([]const u8) = .empty;
+                var material: std.ArrayList(u8) = .empty;
+                try collectReferencesAndMaterialWithSourceMap(alloc, body, "a.md", &map, &references, &material);
+                try std.testing.expectEqual(@as(usize, @intFromBool(!defined)), references.items.len);
+                try std.testing.expectEqual(defined, material.items.len == 0);
+            }
+        }
     }
 }
 
