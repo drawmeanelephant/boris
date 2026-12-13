@@ -556,6 +556,29 @@ test "footnote definition split by an Aside reconciles (#860)" {
     try std.testing.expect(std.mem.indexOf(u8, html3, "footnote-ref") == null);
 }
 
+test "documentation links stay literal across a relocated footnote in code" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.md", .data = "plain" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const nodes = [_]graph_mod.Node{.{ .id = "safe", .source_path = "target.md" }};
+    const source = "`a\n[^f]: x\n[l](target.md)`\n\n<Aside kind=\"tip\">\nnote\n</Aside>\n\nSee[^f]\n\n{{include extra.md}}";
+    const html = try renderSource(io, gpa, tmp.dir, &arena, source, "a.md", "a.html", .{ .nodes = &nodes });
+    try std.testing.expect(std.mem.indexOf(u8, html, "<code>a [l](target.md)</code>") != null);
+
+    var fail: include_mod.FailInfo = .{};
+    const expanded = try include_mod.expandWithInsertions(io, tmp.dir, null, gpa, arena.allocator(), source, "a.md", &fail, null);
+    const map = try doclink.buildSourceNodeMap(arena.allocator(), &nodes);
+    var refs: std.ArrayList([]const u8) = .empty;
+    var material: std.ArrayList(u8) = .empty;
+    try doclink.collectExpandedReferences(arena.allocator(), expanded, "a.md", &map, &refs, &material);
+    try std.testing.expectEqual(0, refs.items.len);
+    try std.testing.expectEqual(0, material.items.len);
+}
+
 test "documentation links in moved footnotes use their rendering segment's references" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

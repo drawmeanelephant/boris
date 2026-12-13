@@ -186,16 +186,23 @@ fn collectLinkSpans(allocator: std.mem.Allocator, root: *oliver.document.Node, b
             }
         }.before);
         if (next == 0) continue;
-        const run = runs[next - 1];
-        // A span crossing a splice has no contiguous source destination.
-        if (node.span.end > run.start + run.bytes.len) continue;
-        const offset = @intFromPtr(run.bytes.ptr) - @intFromPtr(body.ptr);
-        const start = offset + (node.span.start - run.start);
-        const end = offset + (node.span.end - run.start);
-        if (link) {
-            try spans.links.put(allocator, .{ .start = start, .end = end }, {});
-        } else {
-            try spans.code.put(allocator, start, end);
+        // A link needs one contiguous source span. Code protects every
+        // retained slice, but not the footnote moved out from between them.
+        for (runs[next - 1 ..]) |run| {
+            if (run.start >= node.span.end) break;
+            const run_end = run.start + run.bytes.len;
+            if (link and node.span.end > run_end) break;
+            const lo = @max(node.span.start, run.start);
+            const hi = @min(node.span.end, run_end);
+            if (lo >= hi) continue;
+            const offset = @intFromPtr(run.bytes.ptr) - @intFromPtr(body.ptr);
+            const start = offset + (lo - run.start);
+            const end = offset + (hi - run.start);
+            if (link) {
+                try spans.links.put(allocator, .{ .start = start, .end = end }, {});
+            } else {
+                try spans.code.put(allocator, start, end);
+            }
         }
     }
 }
