@@ -146,7 +146,7 @@ pub fn renderProfile(md: []const u8, arena: *std.heap.ArenaAllocator, profile: O
     return .{ .bytes = list.items };
 }
 
-pub const oliver_pin = "oliver@15b4fec";
+pub const oliver_pin = "oliver@8ce7c34d4a57a67a8ebce6115dd26077f30e639b";
 
 pub const InlineLink = struct {
     start: usize,
