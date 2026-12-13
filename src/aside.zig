@@ -684,6 +684,217 @@ pub fn parseBodySegmentsSimple(body: []const u8, allocator: std.mem.Allocator) !
 }
 
 // ---------------------------------------------------------------------------
+// Footnote reconciliation across component boundaries (#860)
+// ---------------------------------------------------------------------------
+
+/// One footnote definition in a markdown segment: its label and the
+/// [start, end) source range of the definition lines (the `[^label]:` line
+/// plus indented continuation lines up to a blank line).
+const FootnoteDef = struct { label: []const u8, start: usize, end: usize };
+
+const SegmentFootnotes = struct {
+    refs: std.StringHashMapUnmanaged(void) = .empty,
+    defs: std.ArrayList(FootnoteDef) = .empty,
+};
+
+const FootnoteFence = struct { ch: u8, run: usize };
+
+fn footnoteFenceOpener(line: []const u8) ?FootnoteFence {
+    var i: usize = 0;
+    while (i < line.len and line[i] == ' ' and i < 3) : (i += 1) {}
+    if (i >= line.len) return null;
+    const ch = line[i];
+    if (ch != '`' and ch != '~') return null;
+    var run: usize = 0;
+    while (i + run < line.len and line[i + run] == ch) : (run += 1) {}
+    if (run < 3) return null;
+    return .{ .ch = ch, .run = run };
+}
+
+/// Collect `[^label]` references on one line, skipping inline code spans
+/// (backtick-run matched; code spans do not cross lines).
+fn scanFootnoteRefsOnLine(arena: std.mem.Allocator, line: []const u8, refs: *std.StringHashMapUnmanaged(void)) !void {
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == '`') {
+            var run: usize = 0;
+            while (i + run < line.len and line[i + run] == '`') : (run += 1) {}
+            var j = i + run;
+            var closed = false;
+            while (j < line.len) {
+                if (line[j] == '`') {
+                    var run2: usize = 0;
+                    while (j + run2 < line.len and line[j + run2] == '`') : (run2 += 1) {}
+                    if (run2 == run) {
+                        i = j + run2;
+                        closed = true;
+                        break;
+                    }
+                    j += run2;
+                } else {
+                    j += 1;
+                }
+            }
+            if (!closed) i += run;
+            continue;
+        }
+        if (line[i] == '[' and i + 2 < line.len and line[i + 1] == '^') {
+            var j = i + 2;
+            while (j < line.len and line[j] != ']' and line[j] != '[' and line[j] != ' ' and line[j] != '\t') : (j += 1) {}
+            if (j < line.len and line[j] == ']' and j > i + 2) {
+                try refs.put(arena, line[i + 2 .. j], {});
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Scan one markdown segment for footnote references and definition lines.
+/// Fenced blocks are skipped; a definition is a `[^label]:` line at up to
+/// three spaces of indentation.
+fn scanSegmentFootnotes(arena: std.mem.Allocator, md: []const u8, out: *SegmentFootnotes) !void {
+    var fence: ?FootnoteFence = null;
+    var pos: usize = 0;
+    while (pos < md.len) {
+        const nl = std.mem.indexOfScalarPos(u8, md, pos, '\n') orelse md.len;
+        const line = md[pos..nl];
+        const line_end = if (nl < md.len) nl + 1 else nl;
+        if (fence) |f| {
+            if (footnoteFenceOpener(line)) |op| {
+                if (op.ch == f.ch and op.run >= f.run) fence = null;
+            }
+        } else if (footnoteFenceOpener(line)) |op| {
+            fence = op;
+        } else {
+            var indent: usize = 0;
+            while (indent < line.len and line[indent] == ' ' and indent < 3) : (indent += 1) {}
+            var def_label_end: ?usize = null;
+            if (std.mem.startsWith(u8, line[indent..], "[^")) {
+                const base = indent + 2;
+                var j = base;
+                while (j < line.len and line[j] != ']' and line[j] != '[' and line[j] != ' ' and line[j] != '\t') : (j += 1) {}
+                if (j < line.len and line[j] == ']' and j + 1 < line.len and line[j + 1] == ':' and j > base) {
+                    def_label_end = j;
+                }
+            }
+            if (def_label_end) |dle| {
+                const label = line[indent + 2 .. dle];
+                var end = line_end;
+                // Indented continuation lines belong to the definition.
+                var cpos = end;
+                while (cpos < md.len) {
+                    const cnl = std.mem.indexOfScalarPos(u8, md, cpos, '\n') orelse md.len;
+                    const cline = md[cpos..cnl];
+                    if (cline.len == 0 or (cline[0] != ' ' and cline[0] != '\t') or footnoteFenceOpener(cline) != null) break;
+                    end = if (cnl < md.len) cnl + 1 else cnl;
+                    cpos = if (cnl < md.len) cnl + 1 else cnl;
+                }
+                try out.defs.append(arena, .{ .label = label, .start = pos, .end = end });
+                // References inside the definition body count, but the def
+                // label itself is not a reference.
+                try scanFootnoteRefsOnLine(arena, line[dle + 1 ..], &out.refs);
+                pos = cpos;
+                continue;
+            }
+            try scanFootnoteRefsOnLine(arena, line, &out.refs);
+        }
+        pos = line_end;
+    }
+}
+
+const FootnoteMove = struct { from: usize, to: usize, start: usize, end: usize };
+
+pub const Reconciled = struct {
+    segments: []const Segment,
+    /// Only rebuilt segments need an offset map. Each run borrows the
+    /// corresponding bytes from the original, expanded Markdown body.
+    origins: []const []const render.SourceRun = &.{},
+};
+
+/// Move footnote definitions that a component split from their references
+/// (#860): a definition whose own segment never references its label is
+/// relocated — source text moved, never duplicated — to the first segment
+/// that references it, so that segment's parse renders the reference and the
+/// footnotes section. Definitions nothing references stay where the author
+/// put them. Returns the input segments unchanged when nothing moves.
+pub fn reconcileFootnotes(arena: std.mem.Allocator, segments: []const Segment) !Reconciled {
+    const scans = try arena.alloc(SegmentFootnotes, segments.len);
+    for (scans) |*sc| sc.* = .{};
+    for (segments, 0..) |seg, i| {
+        if (seg == .markdown) try scanSegmentFootnotes(arena, seg.markdown, &scans[i]);
+    }
+
+    var moves: std.ArrayList(FootnoteMove) = .empty;
+    for (segments, 0..) |seg, i| {
+        if (seg != .markdown) continue;
+        for (scans[i].defs.items) |def| {
+            if (scans[i].refs.contains(def.label)) continue;
+            var target: ?usize = null;
+            for (scans, 0..) |*other, j| {
+                if (j == i) continue;
+                if (other.refs.contains(def.label)) {
+                    target = j;
+                    break;
+                }
+            }
+            const t = target orelse continue;
+            try moves.append(arena, .{ .from = i, .to = t, .start = def.start, .end = def.end });
+        }
+    }
+    if (moves.items.len == 0) return .{ .segments = segments };
+
+    const rebuilt = try arena.dupe(Segment, segments);
+    const origins = try arena.alloc([]const render.SourceRun, segments.len);
+    @memset(origins, &.{});
+    for (rebuilt, 0..) |*seg, i| {
+        if (seg.* != .markdown) continue;
+        const md = seg.markdown;
+        var runs: std.ArrayList(render.SourceRun) = .empty;
+        var pos: usize = 0;
+        var receives = false;
+        // Definitions were collected in source order. Retain slices on
+        // either side of each outgoing definition, then append incoming
+        // definitions with the same blank-line separation as rendering.
+        for (moves.items) |move| {
+            if (move.to == i) receives = true;
+            if (move.from != i) continue;
+            if (pos < move.start) try runs.append(arena, .{ .bytes = md[pos..move.start] });
+            pos = move.end;
+        }
+        if (pos == 0 and !receives) continue;
+        if (pos < md.len) try runs.append(arena, .{ .bytes = md[pos..] });
+
+        var out: std.ArrayList(u8) = .empty;
+        for (runs.items) |*run| {
+            if (receives and out.items.len == 0) run.bytes = std.mem.trimStart(u8, run.bytes, "\n");
+            run.start = out.items.len;
+            try out.appendSlice(arena, run.bytes);
+        }
+        for (moves.items) |move| {
+            if (move.to != i) continue;
+            // Trim the source map along with the bytes. Several outgoing
+            // definitions can leave newline-only runs at the end.
+            const end = std.mem.trimEnd(u8, out.items, "\n").len;
+            while (runs.items.len > 0 and runs.items[runs.items.len - 1].start >= end) _ = runs.pop();
+            if (runs.items.len > 0) {
+                const last = &runs.items[runs.items.len - 1];
+                last.bytes = last.bytes[0 .. end - last.start];
+            }
+            out.shrinkRetainingCapacity(end);
+            try out.appendSlice(arena, "\n\n");
+            const text = segments[move.from].markdown[move.start..move.end];
+            try runs.append(arena, .{ .start = out.items.len, .bytes = text });
+            try out.appendSlice(arena, text);
+        }
+        origins[i] = runs.items;
+        seg.* = .{ .markdown = out.items };
+    }
+    return .{ .segments = rebuilt, .origins = origins };
+}
+
+// ---------------------------------------------------------------------------
 // HTML render
 // ---------------------------------------------------------------------------
 
