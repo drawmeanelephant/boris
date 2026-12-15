@@ -237,9 +237,9 @@ lives in [`docs/contracts/editor-host.md`](../docs/contracts/editor-host.md)
 
 | CLI / surface | Editor entrypoint | Status | Notes |
 |---|---|---|---|
-| `validate` | Problems → Validate project | done | Served by the validation daemon when the compiler advertises `--watch`. |
+| `validate` | Problems → Validate project | done | Uses `--profile boris.json` when present, otherwise the validation daemon when available. |
 | `build --out .boris` | Problems → Build diagnostics | done | Creates `graph.json` / completion for the Graph pane. |
-| `build --html-dir dist` | Problems → Build HTML; Preview → Rebuild preview | done | Preview uses the fixed incremental rebuild, not the full flag matrix. |
+| `build` | Problems → Build HTML; Preview → Rebuild preview | done | Both use `boris.json` when present. Preview is incremental and serves only `dist/`. |
 | `check` | Problems → Check graph | done | |
 | `impact` | Problems / Graph → Run impact | done | |
 | `plan --profile` | Publication → Run publication plan | done | Declaration only; not a deploy. |
@@ -298,7 +298,12 @@ commands, source parsing, autosave, or preview serving.
 
 ## Validation daemon (#652)
 
-When the installed compiler accepts `validate --watch` (probed once via
+Projects with `boris.json` use one-shot `validate --profile boris.json`
+and `build --profile boris.json`. Both write the HTML report to
+`.boris/html-build-report.json`. Boris selects the theme and input format
+from the profile and does not accept `--watch` with profile validation.
+
+Without a profile, when the installed compiler accepts `validate --watch` (probed once via
 `boris validate --help`), the host runs **one zero-write validation daemon per
 project** instead of spawning a fresh `boris validate` subprocess per request:
 
@@ -316,8 +321,8 @@ per-cycle outcomes map to the same convention as the one-shot exit codes
 (0 success, 1 content failure), and `report_version` is
 `html-build-report-0.2.0`.
 
-- **Lazy start.** The daemon spawns on the first validate demand and stays up
-  until the host exits. `GET /api/version` advertises
+- **Lazy start.** The daemon spawns on the first eligible validate demand.
+  `GET /api/version` advertises
   `supported.validate_watch` so the shell knows the daemon is available.
 - **Lifecycle.** Unexpected daemon death (recoverable content failures keep it
   alive) is reaped non-blockingly and recovered with bounded exponential
@@ -419,13 +424,13 @@ contract](/docs/contracts/watch-mode.md)): it reuses the watch coordinator's
 debounced rebuild cycle, serves the built tree on loopback, and pushes an SSE
 `reload` event after every successful rebuild.
 
-The host still runs its own path instead: exactly one fixed preview command per
-requested rebuild, then a second loopback origin serving the committed `dist/`
-bytes.
-
-```text
-boris build --input content --incremental --html-dir dist
-```
+The editor serves committed `dist/` bytes on a second loopback origin.
+With `boris.json`, it checks `boris plan --profile boris.json` for a `dist`
+target before running `boris build --profile boris.json --incremental`.
+If no target writes to `dist/`, preview keeps any old page marked stale.
+**Build HTML** can still build the profile's other outputs. Without a profile,
+preview runs `boris build --input content --incremental --html-dir dist`,
+adding `--cooklang` for a Cooklang project.
 
 This section was originally justified by a compiler serve mode not existing
 yet, and that rationale has expired — the two paths now overlap on
@@ -513,9 +518,9 @@ model, heading-fragment navigation, or theme/layout diagnostics.
 ## M7 Cooklang / restaurant authoring
 
 A content tree of only `.cook` pages is a Cooklang project. Health reports
-`input_mode: cooklang`, and every fixed Boris invocation that compiles the
-tree (validate, IR/HTML build, check, impact, preview, graph export) adds
-`--cooklang`. `plan` and `proof verify` do not. Mixed trees stay mixed and
+`input_mode: cooklang`. Commands that compile without a profile add
+`--cooklang`. Profile-driven commands use the declared input format instead.
+`plan` and `proof verify` do not add this flag. Mixed trees stay mixed and
 fail the way Boris fails; the editor does not guess a dialect.
 
 The Recipe pane is a read-only view of the compiler `recipe` facet on

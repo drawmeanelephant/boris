@@ -62,6 +62,8 @@ cleanup() {
 trap cleanup EXIT
 
 "$boris_bin" init "$work/project" >/dev/null
+# The validation daemon coexists with watch only on the no-profile path.
+mv "$work/project/boris.json" "$work/profile.json"
 
 # The managed daemon is only offered when the compiler accepts `watch
 # --watch-json` (§8). Older compilers get honest unsupported states instead.

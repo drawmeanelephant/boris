@@ -28,6 +28,13 @@ pub fn discover(io: Io, project_root: []const u8) !Discovery {
     };
 }
 
+/// Check the current profile on daemon polls without walking all of content/.
+pub fn hasPublicationProfile(io: Io, project_root: []const u8) bool {
+    var root = Io.Dir.cwd().openDir(io, project_root, .{ .follow_symlinks = false }) catch return false;
+    defer root.close(io);
+    return isFile(io, root, "boris.json");
+}
+
 /// Page-extension scan only. The editor does not parse Cooklang, Textile, or Markdown.
 pub fn detectInputMode(io: Io, root: Io.Dir) InputMode {
     var saw_markdown = false;

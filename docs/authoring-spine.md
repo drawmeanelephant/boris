@@ -19,11 +19,11 @@ start → content & frontmatter → links & graph → layout → publish → ver
 ```bash
 boris init my-site      # writes the starter tree, then:
 cd my-site
-boris --quiet           # compiles content/ → dist/
+boris build --profile boris.json
 ```
 
-For a live feedback loop, `boris watch --serve` rebuilds on every save and
-serves the site at `http://127.0.0.1:8090/` with automatic browser reload.
+For live feedback, run `boris watch --profile boris.json --serve` and open
+`http://127.0.0.1:8090/__boris/`. The preview reloads after a successful build.
 
 `boris init [DIR]` writes a complete starter, not archaeology: `content/`
 with an `index.md` trunk and two satellites
@@ -76,8 +76,8 @@ A theme is local HTML + assets, shaped by the **closed layout vocabulary**:
 eleven slots (`{{content}}`, `{{title}}`, `{{nav}}`, `{{breadcrumb}}`,
 `{{toc}}`, `{{children}}`, `{{metadata}}`, `{{relations}}`,
 `{{backlinks}}`, `{{footer}}`, `{{head}}`) plus the repeatable
-`{{asset-url}}` helper. The product default is `themes/boris/`. `boris init`
-writes a smaller starter under the same path.
+`{{asset-url}}` helper. The docs starter includes the full default theme
+under `themes/boris/`.
 
 Schema-aware themes: the completion index's `layout_slots` enum
 (`boris-completion-1.schema.json`) is the machine-readable closed slot set.
@@ -88,14 +88,13 @@ Schema-aware themes: the completion index's `layout_slots` enum
 
 ## 5. Publish
 
-Publishing is profile → normalized plan → location validation, not a shell
-recipe. HTML `dist/` is the default *target*, not the only one. `boris.json`
-declares one public target from the registry; `boris plan --profile boris.json`
-shows the normalized declaration before anything is published.
+The starter's `boris.json` declares one public HTML output in `dist/`.
+It does not configure a hosting provider. Run `boris plan --profile boris.json`
+to inspect the plan without publishing.
 
 A first-time author should do this, in this order:
 
-1. `boris --quiet` — ship a local `dist/` you can open and inspect.
+1. `boris build --profile boris.json` builds a local `dist/` you can inspect.
 2. Host that tree as static files — the [Surge.sh recipe](surge.md) is one
    worked commodity-host example — **or** use the official
    [GitHub Pages](github-pages.md) workflow when you want the first verified
@@ -122,7 +121,7 @@ For a hosted site, the deployment URL is publication truth: `base_url`,
 
 Verification is a chain, each layer bound to the one before it:
 
-- `boris validate` — authoritative preflight, no output written;
+- `boris validate --profile boris.json` checks the site without writing output;
 - `boris check` / `boris impact` — graph health and dependency impact;
 - after a publish, the target-local evidence chain records exactly what was
   committed (`artifacts.json` → `checks.json` → `claims.json` →
@@ -156,10 +155,9 @@ stays the markup authority.
   `impact`). Problems group by source, severity, and code; navigate to exact
   UTF-8 positions; and copy metadata-only diagnostic packets. Exits 1, 2,
   and 3 stay distinct.
-- **Live preview** — one fixed rebuild
-  (`boris build --input content --incremental --html-dir dist`) serves the
-  committed `dist/` tree byte-for-byte, preserving the last good output after
-  a failed rebuild.
+- **Live preview** uses the starter's `boris.json` for incremental builds.
+  It serves the committed `dist/` tree and marks the last good output stale
+  if the build fails or the profile no longer targets `dist/`.
 
 Saving is explicit and never automatic: the editor writes nothing to your
 repository without a save. See the guide for the launch command and the full
@@ -187,12 +185,12 @@ The newcomer path this spine guarantees:
 
 1. `boris init my-site` and `cd my-site`
 2. Write one page with closed frontmatter (step 2) and one wiki-link (step 3)
-3. `boris --quiet` — the site builds or fails with an actionable diagnostic
+3. `boris build --profile boris.json` builds the site or reports a diagnostic
 4. Edit the starter layout's slots (step 4) and rebuild
 5. `boris plan --profile boris.json`, then publish the local `dist/` (or the
    GitHub Pages workflow). Standard.site is a second, explicit target — not
    step one.
-6. `boris validate` before and `boris check` after (step 6)
+6. `boris validate --profile boris.json` before and `boris check` after (step 6)
 
 Nothing in that path requires reading a compiler module. The contracts
 remain the source of truth; this spine only orders the trail through them.

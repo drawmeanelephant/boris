@@ -20,6 +20,72 @@ projection — from the same frozen graph.
 [Standard.site](docs/standard-site.md) ·
 [Migration](https://github.com/drawmeanelephant/boris-migration-lab)
 
+## Quick start
+
+Use [Zig 0.17+](https://ziglang.org/) to build Boris and create a docs site
+in `my-site/`. Zig fetches the pinned Oliver Markdown library during the build.
+
+```bash
+git clone https://github.com/drawmeanelephant/boris.git
+cd boris
+zig build
+./zig-out/bin/boris init my-site --type docs
+./zig-out/bin/boris plan --profile my-site/boris.json
+```
+
+`init` checks that the starter compiles. `plan` shows one public HTML target
+in `my-site/dist/`. It doesn't deploy anything. Run `./zig-out/bin/boris init --help`
+to see the other starters.
+
+### Add a page
+
+Stay in the **repository root** (`boris/`) for the rest of this walkthrough.
+The starter's **Add a page** guide lives at
+`my-site/content/guides/getting-started.md`. Use its page ID,
+`guides/getting-started`, as the `parent` of your new page:
+
+```bash
+cat > my-site/content/first.md <<'EOF'
+---
+title: My first satellite
+parent: guides/getting-started
+status: published
+tags: [guides]
+---
+
+# My first satellite
+
+Ship docs with one binary.
+EOF
+
+./zig-out/bin/boris validate --profile my-site/boris.json
+./zig-out/bin/boris watch --profile my-site/boris.json --serve
+```
+
+Open [the live preview](http://127.0.0.1:8090/__boris/). Follow **Add a page**
+to **My first satellite**. Edit `my-site/content/first.md` and save to see
+the preview reload. Press Ctrl+C to stop the server.
+
+If you work **inside `my-site/`** with `boris` on your `PATH`, use
+`boris watch --profile boris.json --serve` instead. For publishing steps,
+see the [authoring spine](docs/authoring-spine.md).
+
+### Open the starter in Boris Editor (optional)
+
+The editor needs Node.js and npm to [build its UI](editor/README.md#m0-scaffold).
+From the repository root, build the UI and the Zig host, then open `my-site/`:
+
+```bash
+npm --prefix editor/ui ci
+npm --prefix editor/ui run build
+zig build --build-file editor/build.zig
+./editor/zig-out/bin/boris-editor my-site \
+  --boris ./zig-out/bin/boris \
+  --ui-dir editor/ui/dist
+```
+
+Open the full URL printed after `BORIS_EDITOR_URL=` in your browser.
+
 ## What Boris does
 
 ```text
@@ -141,44 +207,17 @@ Nostr operation never invalidates a committed website. The normative
 the plan, signed-bundle, and report artifacts; the CLI surface is in
 [`cli.md`](docs/contracts/cli.md).
 
-## Quick start
+## Repository sample commands
 
-Building Boris requires [Zig 0.17+](https://ziglang.org/) only. Markdown
-rendering is Oliver, a pure-Zig library pinned by content hash in
-`build.zig.zon` and fetched by Zig at build time; it is not part of the
-authoring or publishing workflow.
-
-```bash
-git clone https://github.com/drawmeanelephant/boris.git
-cd boris
-zig build
-./zig-out/bin/boris --quiet
-```
-
-The sample content is compiled to `dist/`. Open `dist/index.html` or serve the
-directory with any static file server.
-
-For your own site rather than the sample tree:
-
-```bash
-./zig-out/bin/boris init my-site --type docs
-```
-
-`init` writes a deterministic starter into `my-site/` and compiles it once to
-prove the fresh tree builds. `--type` selects one of six archetypes (`docs` —
-the default — `garden`, `cookbook`, `blog`, `textile`, `photo-gallery`), and
-the starter's `boris.json` makes `boris --profile boris.json` build it out of
-the box. `boris init --help` describes each starter.
-
-That is the whole default path. New to authoring? The
-[authoring spine](docs/authoring-spine.md) is the teaching path from
-`boris init` to a published, verified site. It names the publish targets
-without pretending they are the first command.
-
-Useful first commands:
+Run these commands individually from the repository root. They use the
+checkout's `content/`, not `my-site/content/`. The sample's Getting Started
+page has the ID `getting-started`, not `guides/getting-started`.
+Both sites use [`parent`](docs/contracts/frontmatter.md) in frontmatter.
+Boris rejects `parentEntry` and `parent_entry`.
 
 ```bash
 # build
+./zig-out/bin/boris --quiet                   # build the sample into dist/
 ./zig-out/bin/boris --help
 ./zig-out/bin/boris --version                  # print the compiler id (e.g. boris/2026.12.3)
 ./zig-out/bin/boris validate --quiet           # HTML source/config preflight; no output
@@ -202,9 +241,6 @@ zig build test
 ./zig-out/bin/boris --llms --quiet             # llms.txt
 ./zig-out/bin/boris --rss --site-url https://docs.example/ --rss-title "Example Docs" --rss-description "Recent updates" --quiet
 ./zig-out/bin/boris --sitemap --site-url https://docs.example/ --quiet
-
-# publish
-./zig-out/bin/boris plan --profile boris.json  # normalized publication declaration
 ```
 
 For a worked consumer of the `--watch-json` stderr NDJSON stream, see the
@@ -232,36 +268,6 @@ directory to the host's own CLI. The
 [Surge.sh recipe](docs/surge.md) is one worked example — shell commands, a
 CNAME that survives rebuilds, and no `publication.target` entry.
 
-The local editor is a separate binary:
-
-```bash
-zig build --build-file editor/build.zig
-./editor/zig-out/bin/boris-editor . \
-  --boris ./zig-out/bin/boris \
-  --ui-dir editor/ui/dist
-```
-
-### Add a page
-
-Create a Markdown file under `content/`:
-
-```markdown
----
-title: My first satellite
-parent: getting-started
-status: published
-tags: [guides]
----
-
-# My first satellite
-
-Ship docs with one binary.
-```
-
-The author-facing parent key is `parent`. Legacy names such as `parentEntry`
-and `parent_entry` are intentionally rejected; see the
-[frontmatter contract](docs/contracts/frontmatter.md).
-
 ### Working-context RAG packs
 
 The default `--rag` export is a **working context**: a small number of bounded
@@ -277,14 +283,14 @@ model-facing files.
 ./zig-out/bin/boris --rag --rag-dir ./uploads/rag
 
 # Scoped working context: the subtree, its parents, and one-hop neighbors
-./zig-out/bin/boris --rag-dir ./uploads/rag/mascots --scope mascots
+./zig-out/bin/boris --rag-dir ./uploads/rag/guides --scope guides
 
 # Explicit complete-corpus export (system + per-page + graph + catalog)
 ./zig-out/bin/boris --rag --complete --rag-dir ./uploads/rag-complete
 
 # Single-record Context Bundle with complete pages plus upload parts
-./zig-out/bin/boris --context-dir ./uploads/context/genny \
-  --scope mascots/028.genny-compileheart --split-size 131072
+./zig-out/bin/boris --context-dir ./uploads/context/publishing \
+  --scope guides/publishing --split-size 131072
 ```
 
 After a working export Boris prints what you actually need to know: selected

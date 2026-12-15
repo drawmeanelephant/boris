@@ -1123,7 +1123,7 @@ const docs_spec = ArchetypeSpec{
     \\  content/guides/getting-started.md satellite page
     \\  content/guides/publishing.md      satellite page with a relation
     \\  themes/boris/                     the catalog "boris" theme: relations, backlinks, search UI
-    \\  boris.json                        publication profile (GitHub Pages)
+    \\  boris.json                        local HTML profile (public output: dist/)
     \\  standard-site.json                Atmosphere profile (replace the fake DID/URL)
     ,
     .next_steps =

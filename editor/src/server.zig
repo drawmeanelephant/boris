@@ -460,20 +460,25 @@ fn serveCommandRun(io: Io, allocator: std.mem.Allocator, request: *http.Server.R
     defer parsed.deinit();
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    // Validate runs through the long-lived daemon when the installed compiler
-    // supports `validate --watch`; everything else keeps the one-shot runner.
+    // Both commands share the validation report. Decide once per request:
+    // `validate --watch` cannot be combined with `--profile`.
+    const use_profile = switch (parsed.value.mode) {
+        .validate, .html_build => config.daemon.syncProfile(),
+        else => false,
+    };
     // Runner failures are part of the documented API surface
     // (docs/contracts/editor-host.md §9): an invalid command request is a 400
     // and an unrecognized artifact version a 502. Letting them escape closed the
     // connection with no response at all, so they are mapped here like every
     // other handler's errors.
-    const result = if (parsed.value.mode == .validate and config.daemon.watchSupported())
+    const result = if (parsed.value.mode == .validate and !use_profile and config.daemon.watchSupported())
         config.daemon.runValidate(arena.allocator()) catch |err| return respondApiError(request, err)
     else
         runner.run(arena.allocator(), io, .{
             .project_root = config.project_root,
             .boris_path = config.boris_path,
             .editor_id = editor_id,
+            .use_profile = use_profile,
         }, parsed.value) catch |err| return respondApiError(request, err);
     const bytes = try std.json.Stringify.valueAlloc(allocator, result, .{});
     defer allocator.free(bytes);
@@ -673,7 +678,7 @@ fn serveVersion(io: Io, allocator: std.mem.Allocator, request: *http.Server.Requ
             .documentation_intelligence = [_][]const u8{"0.2.0"},
             .publication_plan = [_]u32{1},
             .frontmatter = [_]u32{1},
-            .validate_watch = config.daemon.watchSupported(),
+            .validate_watch = !config.daemon.syncProfile() and config.daemon.watchSupported(),
             .watch_json = config.watch.watchSupported(),
         },
     };

@@ -110,6 +110,40 @@ node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="stale"||r.stale_reas
 curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/" >"$work/after-failure.html"
 cmp "$work/last-good.html" "$work/after-failure.html"
 
+# An old dist/index.html is not evidence that this profile builds the served tree.
+profile="$work/project/boris.json"
+node -e '
+  const fs = require("node:fs"), path = process.argv[1], profile = require(path);
+  profile.targets[0].output = "public";
+  fs.writeFileSync(path, JSON.stringify(profile));
+' "$profile"
+printf '# Changed after switching outputs\n' >"$work/project/content/index.md"
+redirected="$(api_post /api/preview/rebuild '{}')"
+curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/" >"$work/redirected.html"
+cmp "$work/last-good.html" "$work/redirected.html"
+node -e '
+  for (const state of process.argv.slice(2)) {
+    const r = JSON.parse(state);
+    if (r.phase !== "stale" || r.stale_reason !== "failed_rebuild" || r.generation !== Number(process.argv[1]) ||
+        r.used_stderr_fallback || !r.message.includes("dist") || !r.message.includes("boris.json"))
+      throw Error(`non-dist profile: ${r.phase}, generation ${r.generation}: ${r.message}`);
+  }
+' "$stale_generation" "$redirected" "$(api_get /api/preview/state)"
+[[ ! -e "$work/project/public" ]] || { echo "Preview wrote an unsupported output tree" >&2; exit 1; }
+
+# All HTML targets build, even when dist is second in a schema-3 plan.
+node -e '
+  const fs = require("node:fs"), path = process.argv[1], profile = require(path);
+  profile.targets.push({name: "secondary", output: "dist", theme: "themes/boris", html_profile: "html"});
+  fs.writeFileSync(path, JSON.stringify(profile));
+' "$profile"
+recovered="$(api_post /api/preview/rebuild '{}')"
+node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null||r.generation!==Number(process.argv[2])+1||r.exit_code!==0) throw Error("multi-target preview did not recover: "+r.message)' "$recovered" "$stale_generation"
+curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/" >"$work/recovered.html"
+cmp "$work/project/dist/index.html" "$work/recovered.html"
+grep -q 'Changed after switching outputs' "$work/recovered.html"
+grep -q 'Changed after switching outputs' "$work/project/public/index.html"
+
 kill "$editor_pid"
 wait "$editor_pid" 2>/dev/null || true
 editor_pid=""
@@ -122,6 +156,8 @@ stub_boris="$work/boris-no-output"
 printf '#!/bin/sh\nexit 0\n' >"$stub_boris"
 chmod +x "$stub_boris"
 "$boris_bin" init "$work/stub-project" >/dev/null
+# Exercise the direct build, not a stubbed plan with empty stdout.
+mv "$work/stub-project/boris.json" "$work/stub-profile.json"
 "$editor_bin" "$work/stub-project" --boris "$stub_boris" --ui-dir "$ui_dir" --port 0 >"$work/stub-host.log" 2>&1 &
 editor_pid=$!
 for _ in $(seq 1 100); do
