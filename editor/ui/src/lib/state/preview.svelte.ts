@@ -8,10 +8,10 @@ import type { ErrorResponse, PreviewState } from '../types';
 export type PreviewWidth = 'full' | '375' | '768' | '1440';
 
 let hostState = $state.raw<PreviewState | null>(null);
-let building = $state(false);
+let pending = $state(false);
 let requestId = 0;
 const displayed = $derived<PreviewState | null>(
-  building && hostState ? { ...hostState, phase: 'running' } : hostState
+  pending && hostState ? { ...hostState, phase: 'running' } : hostState
 );
 
 export const preview = $state({
@@ -32,15 +32,25 @@ export function setPreview(state: PreviewState) {
   preview.watchRefusal = false;
 }
 
+export function previewSource(source: string) {
+  preview.destination = { source };
+  // Another tab may have reassigned the previous route. Do not frame it
+  // while checking the host, or supersede a rebuild already in flight.
+  if (pending) return;
+  pending = true;
+  preview.status = 'Checking the saved page with Boris...';
+  return refreshPreviewState();
+}
+
 export async function requestPreviewBuild() {
   const id = ++requestId;
   const started = Date.now();
-  building = true;
+  pending = true;
   preview.status = 'Boris preview build is running…';
   const result = await api<PreviewState | ErrorResponse>('/api/preview/rebuild', { method: 'POST', body: '{}' });
   if (id !== requestId) return;
   if (result.response.ok) {
-    building = false;
+    pending = false;
     setPreview(result.data as PreviewState);
     preview.status += ` (${elapsedLabel(started)})`;
     return;
@@ -62,7 +72,7 @@ export async function refreshPreviewState(error?: string) {
   const id = ++requestId;
   const state = await api<PreviewState>('/api/preview/state');
   if (id !== requestId) return;
-  building = false;
+  pending = false;
   if (state.response.ok) {
     setPreview(state.data);
   } else {
@@ -77,4 +87,5 @@ export async function refreshPreviewState(error?: string) {
   } else if (error) {
     preview.status = `Preview host failed: ${error}. Existing output is not current.`;
   }
+  if (state.response.ok) return state.data;
 }

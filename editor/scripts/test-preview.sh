@@ -100,10 +100,9 @@ node -e 'const r=JSON.parse(process.argv[1]); if(r.status!=="saved") throw Error
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="stale"||r.stale_reason!=="earlier_build"||r.generation!==1||r.exit_code!==null) throw Error("old output reported as current after save")' "$(api_get /api/preview/state)"
 current="$(api_post /api/preview/rebuild '{}')"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null||r.generation!==2) throw Error("save rebuild did not advance")' "$current"
+NODE_PATH="$(dirname "$3")/node_modules" node "$(dirname "$0")/preview-frame-check.cjs" "$base_url/#token=$token" "Preview changed"
 curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/" >"$work/last-good.html"
 grep -q 'Preview changed' "$work/last-good.html"
-
-NODE_PATH="$(dirname "$3")/node_modules" node "$(dirname "$0")/preview-frame-check.cjs" "$base_url/#token=$token" "Preview changed"
 
 stale_state="$(api_get /api/preview/state)"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null) throw Error("successful preview state kept a stale reason")' "$stale_state"

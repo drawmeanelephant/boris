@@ -580,6 +580,33 @@ test('Preview this page uses the compiler route, follows rename and separates si
   await expect(page.locator('#source-editor')).toHaveValue('Unsaved');
 });
 
+test('Preview this page waits for a pending build instead of opening an old route (#1284)', async ({ page }) => {
+  const current = {
+    phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test',
+    routes: [{ source_path: 'content/index.md', entity_id: 'old', output_path: 'old.html' }]
+  };
+  await installApi(page, { previewState: current });
+  const jump = page.getByRole('button', { name: 'Preview this page' });
+  await expect(jump).toBeEnabled();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/preview/rebuild', async route => {
+    await held;
+    await route.fulfill({ json: {
+      ...current, generation: 2,
+      routes: [{ source_path: 'content/index.md', entity_id: 'new', output_path: 'new.html' }]
+    } });
+  });
+  const requested = page.waitForRequest('**/api/preview/rebuild');
+  await page.getByRole('button', { name: 'Rebuild preview' }).click();
+  await requested;
+  await jump.click();
+  const frame = page.getByTitle('Boris site preview');
+  await expect(frame).toHaveCount(0);
+  release();
+  await expect(frame).toHaveAttribute('src', 'https://preview.invalid/new.html?token=test&generation=2');
+});
+
 test('deleting the previewed page returns to site browsing even if its path is reused (#1284)', async ({ page }) => {
   const path = 'content/notes/trip.md';
   const current = {

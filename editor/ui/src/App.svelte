@@ -39,7 +39,7 @@
   import { authoring, suggestions, refreshAuthoring, setAuthoring } from './lib/state/authoring.svelte';
   import { graph, activeNode, parentNode, refreshGraph, setGraph } from './lib/state/graph.svelte';
   import { publication, refreshPublication, setPublication } from './lib/state/publication.svelte';
-  import { preview, setPreview, requestPreviewBuild, refreshPreviewState } from './lib/state/preview.svelte';
+  import { preview, previewSource, setPreview, requestPreviewBuild, refreshPreviewState } from './lib/state/preview.svelte';
   import { focusMode, openFocusMode, closeFocusMode, initFocusLayout, initFocusType, initFocusZen, focusReturnElement, setFocusReturn } from './lib/state/focus.svelte';
   import { density, initDensity, setDensity } from './lib/state/density.svelte';
   import { problems, beginCommand, copyDiagnosticPacket, filesChangedSinceValidation, startValidateWatch } from './lib/state/problems.svelte';
@@ -280,10 +280,11 @@
     if (mode === 'html_build' || mode === 'plan') await refreshPublication();
   }
 
-  function previewPage() {
-    preview.destination = { source: buffer.activePath };
+  async function previewPage() {
+    const checking = previewSource(buffer.activePath);
     void sections.jump('preview');
-    if (!dirty() && preview.data?.phase === 'idle' && !preview.data.watch_active) void requestPreviewBuild();
+    const state = await checking;
+    if (!dirty() && state?.phase === 'idle' && !state.watch_active) void requestPreviewBuild();
   }
 
   async function rebuildPreview() {

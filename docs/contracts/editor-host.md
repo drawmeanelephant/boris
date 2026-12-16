@@ -781,7 +781,9 @@ unavailable, unsupported or invalid mappings, including v7 entries without
 source paths, and when Preview is not current. A separate `html_build`
 invalidates a current Preview because it can replace the tree independently.
 The shell never substitutes a filename-derived route. **Preview this page**
-uses the mapped path on the same preview origin. **Browse site** opens `/`.
+checks the host's current state before opening the mapped path on the same
+preview origin. If a rebuild is already pending, it uses that result instead
+of the previous generation's routes. **Browse site** opens `/`.
 
 `stale_reason` (additive) names the host fact behind `stale`, and is `null`
 whenever `phase` is anything else:
