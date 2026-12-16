@@ -56,7 +56,7 @@ export function problemsNotice(): { text: string; clean: boolean } {
       case 'idle':
         return { text: 'No validation report yet. Run Validate project to start the daemon.', clean: false };
       case 'running':
-        return { text: 'Waiting for the first validation cycle…', clean: false };
+        return { text: problems.validateState.cycle ? 'Waiting for a new report…' : 'Waiting for the first validation cycle…', clean: false };
       case 'success':
         if ((problems.validateState.problems_count ?? 0) > 0) return { text: '', clean: false };
         return { text: `No problems in the newest report (cycle ${problems.validateState.cycle ?? 0}).`, clean: true };
@@ -179,6 +179,7 @@ export function filesChangedSinceValidation() {
   if (problems.result?.mode === 'validate' || problems.runningMode === 'validate') {
     problems.validationOutdated = true;
     problems.result = null;
+    problems.validateState = null;
     problems.status = 'Refreshing validation for the saved files…';
   }
   // One-shot projects opt in by running Validate. Never replace the result
@@ -215,5 +216,5 @@ async function refreshValidate() {
   problems.validationOutdated = false;
   problems.runError = false;
   const label = connection.validateDaemon ? 'Validation updated from the daemon' : 'Validation updated';
-  problems.status = `${label}: ${failureLabel(problems.result.failure_class, problems.result.exit_code)}. (${elapsedLabel(started)})`;
+  problems.status = `${label}: ${failureLabel(problems.result)}. (${elapsedLabel(started)})`;
 }

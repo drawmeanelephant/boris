@@ -344,6 +344,27 @@ test('starting Watch supersedes an older Preview response (#1283)', async ({ pag
   await expect(page.locator('.preview-state')).not.toContainText('Preview is current');
 });
 
+test('stopping Watch supersedes a delayed rebuild refusal (#1283)', async ({ page }) => {
+  await installWatchApi(page, { startRunning: true });
+  const note = page.getByRole('status', { name: 'Watch daemon active note' });
+  await expect(note).toBeVisible();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/preview/rebuild', async route => {
+    await held;
+    await route.fulfill({ status: 409, json: { error: 'watch_daemon_active' } });
+  });
+  const build = page.waitForRequest('**/api/preview/rebuild');
+  await page.getByRole('button', { name: 'Rebuild preview' }).click();
+  const pending = await build;
+  await page.getByRole('button', { name: 'Stop watch daemon' }).click();
+  await expect(note).toBeHidden();
+  release();
+  await (await pending.response())!.finished();
+  await expect(page.locator('.preview-state')).toContainText('idle:');
+  await expect(note).toBeHidden();
+});
+
 test('a rebuild refused by the active daemon points at the Watch pane and recovers after stop', async ({ page }) => {
   const daemon = await installWatchApi(page, {
     startRunning: true,

@@ -592,11 +592,13 @@ boris validate --input content --report .boris/html-build-report.json --watch [-
   validate-mode result built from the report through the same
   structured-diagnostic path as the one-shot runner, so payloads stay
   byte-compatible and `report_version` is `html-build-report-0.2.0`.
-- **A validate demand follows the newest save.** The four mutating file
-  endpoints record the change; a validate demand landing within 3 s of one
-  waits (bounded, 3 s) for the save-triggered cycle to rewrite the report past
-  it, so a manual validate right after a save never answers from before it.
-  No pending cycle means no added latency.
+- **A validate demand follows the newest save.** Successful file changes
+  retire the cached result and the report signature on disk. Until a new
+  report parses, a running daemon reports `running` with the previous cycle
+  number, no failure class or report age, and zero available problems.
+  A validate demand waits up to 3 s for the rewrite. A timeout returns a
+  `process` problem (`terminated`, no exit code) for that request. The daemon
+  keeps running. The old report stays retired even after the deadline.
 - **Reads never spawn.** `GET /api/validate-state` polls liveness and refreshes
   the report but never spawns; only a validate demand does.
 - A daemon that died or cannot be kept running answers with a `process`

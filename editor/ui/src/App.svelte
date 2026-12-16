@@ -256,7 +256,7 @@
     }
     problems.result = result.data as CommandResult;
     problems.validationOutdated = false;
-    problems.status = `${commandLabel(mode)} finished: ${failureLabel(problems.result.failure_class, problems.result.exit_code)}. (${elapsedLabel(started)})`;
+    problems.status = `${commandLabel(mode)} finished: ${failureLabel(problems.result)}. (${elapsedLabel(started)})`;
     if (problems.result.failure_class === 'terminated') {
       problems.status += ' Run the same command again when Boris is ready.';
     }

@@ -367,12 +367,11 @@ per-cycle outcomes map to the same convention as the one-shot exit codes
   (the mark clears on save); identical-line insertion above stays ambiguous
   from text alone.
 - **Validation tracks the newest save (#656).** The four file-mutating
-  endpoints (save / create / rename / delete) record the change with
-  `noteSave()`; a validate demand that lands within 3 s of one waits (bounded,
-  also 3 s) for the daemon's save-triggered cycle to rewrite the report past
-  it, so a manual *Validate project* right after a save never answers from
-  before the save. The shell retires the previous validation report on all
-  four changes and refreshes it after 300 ms without another change. One-shot
+  endpoints (save / create / rename / delete) retire the cached report.
+  **Validate project** waits up to 3 s for a new daemon report. If the wait
+  expires, validation is unavailable until a new report arrives. The old
+  result stays retired. The shell refreshes active validation 300 ms
+  after the last change. One-shot
   projects refresh only when validation is the active result or request.
   A late response cannot restore an obsolete report.
 - **Fallback.** With a pre-daemon compiler (or a refused `--watch`), behavior

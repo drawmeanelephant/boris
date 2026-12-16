@@ -985,6 +985,38 @@ test('a successful save fires an immediate cycle-aware validate refresh (#656)',
   await expect(page.getByText('index.md · error · EFRONTMATTER', { exact: true })).toBeVisible();
 });
 
+test('a validation timeout stays unavailable until the daemon reports the next cycle (#1281)', async ({ page }) => {
+  const validateState = { supported: true, state: 'success', cycle: 1, problems_count: 0 };
+  await installApi(page, {
+    version: { compiler_id: 'boris/2026.12.3', supported: { validate_watch: true } },
+    validateState,
+    commandByCall: [
+      commandResult('validate'),
+      commandResult('validate', {
+        exit_code: null, failure_class: 'terminated', used_stderr_fallback: true,
+        problems: [{
+          severity: 'error', code: null, message: 'Timed out waiting for a new validation report.', remediation: '',
+          source_path: null, line: null, column: null, id: null, origin: 'process',
+          position_confidence: 'none', packet: 'Validation timeout'
+        }]
+      }),
+      commandResult('validate')
+    ]
+  });
+  const badge = page.locator('#problems .command-result');
+  await expect(badge).toContainText('Success');
+  validateState.state = 'running';
+  await page.locator('#source-editor').fill('Changed');
+  await page.getByRole('button', { name: 'Save file', exact: true }).click();
+  await expect(badge).toContainText('Validation unavailable');
+  await expect(page.getByRole('status', { name: 'Validation state' })).toContainText('Waiting for an updated validation report');
+  await expect(page.locator('#problems')).not.toContainText('Process terminated');
+  validateState.state = 'success';
+  validateState.cycle++;
+  await expect(badge).toContainText('Success');
+  await expect(page.locator('#problems')).not.toContainText('Timed out');
+});
+
 test('one-shot validation follows repairs and ignores a late report from an older save (#1281)', async ({ page }) => {
   const broken = commandResult('validate', {
     exit_code: 1, failure_class: 'content',
@@ -1458,24 +1490,33 @@ test('rebuilding the preview while dirty offers Cancel and Discard & rebuild (#4
   await expect(page.getByTitle('Boris site preview')).toHaveAttribute('src', /generation=2/);
 });
 
-test('create, rename and delete refresh Preview without another save (#1282)', async ({ page }) => {
+test('create, rename and delete refresh Preview and active validation without another save (#1281, #1282)', async ({ page }) => {
   const current = { phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test' };
   await installApi(page, {
     previewState: current,
     previewRebuilds: [2, 3, 4].map(generation => ({ ...current, generation }))
   });
   const frame = page.getByTitle('Boris site preview');
+  const reports: string[] = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/api/commands/run')) reports.push(request.postDataJSON().mode);
+  });
+  await page.getByRole('button', { name: 'Validate project', exact: true }).click();
+  await expect(page.locator('#problems .command-result')).toContainText('Success');
   await page.getByRole('button', { name: 'Create file', exact: true }).click();
   await page.getByRole('textbox', { name: 'New file path' }).fill('content/notes/trip.md');
   await page.keyboard.press('Enter');
   await expect(frame).toHaveAttribute('src', /generation=2/);
+  await expect.poll(() => reports).toEqual(['validate', 'validate']);
   await page.getByRole('button', { name: 'Rename file', exact: true }).click();
   await page.getByRole('textbox', { name: 'New file path' }).fill('content/notes/kyoto.md');
   await page.keyboard.press('Enter');
   await expect(frame).toHaveAttribute('src', /generation=3/);
+  await expect.poll(() => reports).toEqual(['validate', 'validate', 'validate']);
   await page.getByRole('button', { name: 'Delete file', exact: true }).click();
   await page.getByRole('dialog', { name: 'Delete file' }).getByRole('button', { name: /Delete content/ }).click();
   await expect(frame).toHaveAttribute('src', /generation=4/);
+  await expect.poll(() => reports).toEqual(['validate', 'validate', 'validate', 'validate']);
 });
 
 test('a late preview success cannot hide a failed rename rebuild (#1282)', async ({ page }) => {
