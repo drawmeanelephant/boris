@@ -557,6 +557,7 @@ stop_host
 # must be refused rather than adapted.
 stub_project="$work/stub-project"
 "$boris_bin" init "$stub_project" >/dev/null 2>&1
+mv "$stub_project/boris.json" "$work/stub-profile.json" # Exercise the compiler probe, not profile mode.
 cat >"$work/stub-boris" <<'STUB'
 #!/bin/sh
 case "$1" in

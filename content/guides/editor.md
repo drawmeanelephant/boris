@@ -33,15 +33,19 @@ intentionally excluded from file operations. See
 
 ## Launching the editor
 
-The editor host is a separate Zig binary (`boris-editor`) that spawns the
-fixed Boris CLI. Build both from the repository:
+The editor host is a separate Zig binary (`boris-editor`) that runs the
+Boris CLI. Build both binaries and the editor UI from the repository root.
+The UI build requires Node.js and npm.
 
 ```bash
 zig build                                   # builds ./zig-out/bin/boris
+npm --prefix editor/ui ci
+npm --prefix editor/ui run build
 zig build --build-file editor/build.zig     # builds editor/zig-out/bin/boris-editor
 ```
 
-Launch it against a project directory with the built compiler and UI:
+Launch the editor on the repository sample. Replace `.` with `my-site` to
+open a starter you created with `boris init my-site`.
 
 ```bash
 ./editor/zig-out/bin/boris-editor . \
@@ -174,7 +178,8 @@ graph.
 ## Cooklang recipes
 
 If `content/` is a `.cook`-only tree, the editor treats it as a Cooklang
-project. Boris commands and preview run with `--cooklang`. Opening a recipe
+project. Commands that compile without a profile use `--cooklang`. With a
+profile, Boris uses its declared input format. Opening a recipe
 shows a read-only **Recipe** pane from the compiler `recipe` facet:
 ingredients, cookware, timers, and `recipeRef` links to other recipes. Print
 uses that facet, not a second renderer.
@@ -268,11 +273,16 @@ capability matrix — the map for what is in the editor, what is still missing,
 and what is a deliberate non-goal. The developer copy lives in the
 [editor README](https://github.com/drawmeanelephant/boris/blob/main/editor/README.md#cli-to-editor-capability-matrix).
 
-| Button | Exact Boris invocation | Status | Reads |
+**Validate project** and **Build HTML** use the `boris.json` in your project
+root. They respect the starter's theme, layout rules, and input format.
+Validation runs once per request. Without a profile, both commands use
+`content/` and the default theme, and validation uses the daemon when available.
+
+| Button | Boris command | Status | Reads |
 |---|---|---|---|
-| Validate project | `boris validate --input content` | done | HTML build report (daemon when `--watch` exists) |
+| Validate project | `boris validate --profile boris.json` or `boris validate --input content` | done | `html-build-report.json` |
 | Build diagnostics | `boris build --input content --out .boris` | done | `build-report.json` |
-| Build HTML | `boris build --input content --html-dir dist` | done | `html-build-report.json` |
+| Build HTML | `boris build --profile boris.json` or `boris build --input content --html-dir dist` | done | `html-build-report.json` |
 | Check graph | `boris check --input content --format json --report .boris/editor-check.json` | done | Documentation Intelligence report |
 | Run impact | `boris impact <id> --input content --format json --report .boris/editor-impact.json` | done | Documentation Intelligence report |
 | Run publication plan | `boris plan --profile PATH` | done | stdout `boris-publication-plan` |
@@ -305,9 +315,9 @@ Each problem card offers:
 - **Copy packet** — copies a bounded, metadata-only diagnostic packet with no
   source excerpt and no absolute project root.
 
-Until the HTML-path machine-readable diagnostics contract lands, `Validate
-project` and `Build HTML` use a bounded stderr adapter; a visible notice marks
-those positions as best-effort. Analysis findings and impact endpoints are
+**Validate project** and **Build HTML** read `.boris/html-build-report.json`.
+When the editor falls back to compiler stderr, a notice marks those positions
+as best-effort. Analysis findings and impact endpoints are
 displayed as Boris-owned facts — the editor never infers either.
 
 - [[reference/diagnostics|Diagnostics reference]] — the error codes you will
@@ -318,13 +328,18 @@ displayed as Boris-owned facts — the editor never infers either.
 
 ## Live preview
 
-Preview serves the **committed `dist/` output**, byte-for-byte, from a second
-ephemeral loopback origin that lives and dies with the editor process. An
-explicit successful save requests the one fixed rebuild command:
+Preview serves the **committed `dist/` output** from a separate local origin.
+When you save, the editor requests an incremental build. For a starter with
+`boris.json`, the build command is:
 
 ```text
-boris build --input content --incremental --html-dir dist
+boris build --profile boris.json --incremental
 ```
+
+The profile must include a target that writes to `dist/`. If it builds
+elsewhere, use **Build HTML** to build those outputs. Preview will not mark
+an older `dist/` page as current. Without a profile, preview builds
+`content/` into `dist/` using the default layout.
 
 You can also trigger it with the **Rebuild preview** button. The UI reports
 `idle`, `running`, `success`, `failed`, and `stale` distinctly. If

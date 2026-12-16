@@ -1,6 +1,6 @@
-//! Real-compiler preview origin: one fixed incremental HTML command per
-//! requested rebuild, then the committed `dist/` bytes served unchanged on a
-//! second loopback origin.
+//! Real-compiler preview origin: verify profile output with `boris plan`,
+//! build incrementally, then serve the committed `dist/` bytes unchanged on
+//! a second loopback origin.
 //!
 //! The compiler's own local preview (`boris watch --serve`) now overlaps this
 //! path on serve-and-reload; the reconciliation — delegate, or record why this
@@ -11,6 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const http = std.http;
 const net = std.Io.net;
+const file_api = @import("file_api.zig");
 const project = @import("project.zig");
 
 pub const Phase = enum { idle, running, success, failed, stale };
@@ -48,54 +49,78 @@ pub const Manager = struct {
         self.exit_code = null;
         self.used_stderr_fallback = false;
         self.setMessage("Boris incremental preview build is running.");
+        self.build(allocator, io) catch |err| {
+            self.phase = if (hasIndex(io, self.project_root)) .stale else .failed;
+            self.stale_reason = if (self.phase == .stale) .failed_rebuild else null;
+            self.setMessage(switch (err) {
+                error.CompilerFailed => return, // run already captured the compiler diagnostic.
+                error.InvalidPreviewPlan => "Could not verify the Boris publication plan for boris.json. Check the compiler version and rebuild preview.",
+                error.NoPreviewTarget => "Editor preview only serves dist/. Set an HTML target's output to dist in boris.json and rebuild preview.",
+                error.ProfileChanged => "boris.json changed or could not be read. Check the file and rebuild preview.",
+                error.Timeout => "Boris preview build timed out; last valid output is stale.",
+                else => "Boris preview process could not complete; last valid output is stale.",
+            });
+            return;
+        };
+        if (!hasIndex(io, self.project_root)) {
+            self.phase = .failed;
+            self.setMessage("Boris reported a successful build but did not produce dist/index.html.");
+            return;
+        }
+        self.phase = .success;
+        self.generation += 1;
+        self.setMessage("Preview is current from a successful Boris incremental build.");
+    }
+
+    fn build(self: *Manager, allocator: std.mem.Allocator, io: Io) !void {
         const discovered = project.discover(io, self.project_root) catch project.Discovery{
             .content = false,
             .default_layout = false,
             .publication_profile = false,
             .input_mode = .empty,
         };
-        // A boris.json publication profile carries input, theme, layout rules,
-        // and the HTML output path itself; it composes with --incremental but
-        // not with ad-hoc --input/--html-dir selectors.
-        const argv: []const []const u8 = if (discovered.publication_profile)
-            &.{ self.boris_path, "build", "--profile", "boris.json", "--incremental" }
-        else if (discovered.input_mode == .cooklang)
+        // Plan and build read the profile separately. Don't certify the result
+        // if a concurrent edit changed which tree the compiler selected.
+        if (discovered.publication_profile) {
+            const before = try self.profileFingerprint(allocator, io);
+            const plan = try self.run(allocator, io, &.{ self.boris_path, "plan", "--profile", "boris.json" });
+            defer allocator.free(plan);
+            if (!try targetsDist(allocator, plan)) return error.NoPreviewTarget;
+
+            allocator.free(try self.run(allocator, io, &.{ self.boris_path, "build", "--profile", "boris.json", "--incremental" }));
+            const after = try self.profileFingerprint(allocator, io);
+            if (!std.mem.eql(u8, &before, &after)) return error.ProfileChanged;
+            return;
+        }
+        const argv: []const []const u8 = if (discovered.input_mode == .cooklang)
             &.{ self.boris_path, "build", "--input", "content", "--incremental", "--html-dir", "dist", "--cooklang" }
         else
             &.{ self.boris_path, "build", "--input", "content", "--incremental", "--html-dir", "dist" };
-        const execution = std.process.run(allocator, io, .{
+        allocator.free(try self.run(allocator, io, argv));
+    }
+
+    fn profileFingerprint(self: *const Manager, allocator: std.mem.Allocator, io: Io) !file_api.Fingerprint {
+        var profile = file_api.open(allocator, io, self.project_root, "boris.json") catch return error.ProfileChanged;
+        defer profile.deinit(allocator);
+        return profile.fingerprint;
+    }
+
+    fn run(self: *Manager, allocator: std.mem.Allocator, io: Io, argv: []const []const u8) ![]u8 {
+        self.exit_code = null;
+        const execution = try std.process.run(allocator, io, .{
             .argv = argv,
             .cwd = .{ .path = self.project_root },
             .stdout_limit = .limited(16 * 1024 * 1024),
             .stderr_limit = .limited(16 * 1024 * 1024),
             .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(120) } },
-        }) catch |err| {
-            self.phase = if (hasIndex(io, self.project_root)) .stale else .failed;
-            self.stale_reason = if (self.phase == .stale) .failed_rebuild else null;
-            self.setMessage(if (err == error.Timeout) "Boris preview build timed out; last valid output is stale." else "Boris preview process could not complete; last valid output is stale.");
-            return;
-        };
-        defer allocator.free(execution.stdout);
+        });
+        errdefer allocator.free(execution.stdout);
         defer allocator.free(execution.stderr);
         self.exit_code = exitCode(execution.term);
-        if (self.exit_code == 0) {
-            if (hasIndex(io, self.project_root)) {
-                self.phase = .success;
-                self.generation += 1;
-                self.setMessage("Preview is current from a successful Boris incremental build.");
-            } else {
-                // A zero exit with no committed dist/index.html is a failed
-                // rebuild, not an in-flight one: land on a terminal phase so
-                // /api/preview/state never sticks on "running".
-                self.phase = .failed;
-                self.setMessage("Boris reported a successful build but did not produce dist/index.html.");
-            }
-        } else {
-            self.phase = if (hasIndex(io, self.project_root)) .stale else .failed;
-            self.stale_reason = if (self.phase == .stale) .failed_rebuild else null;
-            self.used_stderr_fallback = true;
-            self.setStderrSummary(execution.stderr);
-        }
+        if (self.exit_code == 0) return execution.stdout;
+        self.used_stderr_fallback = true;
+        self.setStderrSummary(execution.stderr);
+        return error.CompilerFailed;
     }
 
     pub fn renderState(self: *const Manager, allocator: std.mem.Allocator, token: *const [32]u8, watch_active: bool) ![]u8 {
@@ -134,6 +159,24 @@ pub const Manager = struct {
         for (chosen[0..self.message_len], 0..) |byte, index| self.message[index] = if (byte < 0x20 and byte != '\t') ' ' else byte;
     }
 };
+
+fn targetsDist(allocator: std.mem.Allocator, bytes: []const u8) !bool {
+    // Plan schemas 1-3 share this projection. Boris builds every HTML target,
+    // not just the public one or the first one in canonical order.
+    const Plan = struct {
+        format: []const u8,
+        schema_version: u8,
+        targets: []const struct { output: []const u8, projections: struct { html: bool } },
+    };
+    const plan = std.json.parseFromSlice(Plan, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidPreviewPlan;
+    defer plan.deinit();
+    if (!std.mem.eql(u8, plan.value.format, "boris-publication-plan") or
+        plan.value.schema_version < 1 or plan.value.schema_version > 3) return error.InvalidPreviewPlan;
+    for (plan.value.targets) |target| {
+        if (target.projections.html and std.mem.eql(u8, target.output, "dist")) return true;
+    }
+    return false;
+}
 
 const StaticContext = struct {
     io: Io,

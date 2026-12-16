@@ -1,8 +1,7 @@
 //! Long-lived `boris validate --watch --report` supervisor (#652).
 //!
-//! The host previously spawned a fresh `boris validate` subprocess per
-//! request. When the installed compiler supports `--watch`, this module owns
-//! one zero-write validation daemon per project: it re-runs the preflight on
+//! For projects without boris.json and compilers supporting `--watch`, this
+//! module owns one zero-write validation daemon. It re-runs the preflight on
 //! every debounced change and rewrites `.boris/html-build-report.json` each
 //! cycle (replacement, never append), staying alive across recoverable
 //! content failures. The host watches that file (mtime + size) and adapts the
@@ -89,6 +88,20 @@ pub const Daemon = struct {
         self.child = null;
     }
 
+    /// A profile requires one-shot validation. Retire the previous writer and
+    /// its cached report before either profile command can reuse the path.
+    pub fn syncProfile(self: *Daemon) bool {
+        if (!project.hasPublicationProfile(self.io, self.config.project_root)) return false;
+        if (self.state != .idle) {
+            var idle = Daemon.init(self.gpa, self.io, self.config);
+            idle.watch_supported = self.watch_supported;
+            idle.cycle = self.cycle;
+            self.deinit();
+            self.* = idle;
+        }
+        return true;
+    }
+
     /// Whether the installed compiler is a daemon-capable `validate --watch`
     /// (probed once via `boris validate --help`). Windows always falls back.
     pub fn watchSupported(self: *Daemon) bool {
@@ -135,19 +148,14 @@ pub const Daemon = struct {
         return args.toOwnedSlice(self.gpa);
     }
 
-    fn ensureArtifactDir(self: *Daemon) !void {
-        var root = try Io.Dir.cwd().openDir(self.io, self.config.project_root, .{ .follow_symlinks = false });
-        defer root.close(self.io);
-        _ = root.openDir(self.io, ".boris", .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => try root.createDir(self.io, ".boris", .default_dir),
-            else => return err,
-        };
-    }
-
     fn spawn(self: *Daemon) !void {
         const argv = try self.daemonArgv();
         defer self.gpa.free(argv);
-        try self.ensureArtifactDir();
+        // A previous generation or a one-shot profile command may have left
+        // a report. Only the new child's first complete cycle can answer.
+        try runner.prepareArtifactRoot(self.io, self.config.project_root, .validate);
+        self.latest = null;
+        self.last_signature = null;
         const child = try std.process.spawn(self.io, .{
             .argv = argv,
             .cwd = .{ .path = self.config.project_root },
@@ -397,7 +405,7 @@ pub const Daemon = struct {
     /// the report so the state is current, but never spawns the daemon — the
     /// first validate demand (via `runValidate`) is what starts it.
     pub fn stateJson(self: *Daemon, allocator: std.mem.Allocator) ![]u8 {
-        if (!self.watchSupported()) {
+        if (self.syncProfile() or !self.watchSupported()) {
             return std.json.Stringify.valueAlloc(allocator, .{
                 .supported = false,
                 .state = "idle",

@@ -91,6 +91,7 @@ pub const Config = struct {
     project_root: []const u8,
     boris_path: []const u8,
     editor_id: []const u8,
+    use_profile: bool = false,
 };
 
 pub const Request = struct {
@@ -225,14 +226,14 @@ pub fn run(allocator: std.mem.Allocator, io: Io, config: Config, request: Reques
     };
 }
 
+const Input = enum { content, cooklang, profile };
+
 fn execute(allocator: std.mem.Allocator, io: Io, config: Config, request: Request) !std.process.RunResult {
-    const discovered = project.discover(io, config.project_root) catch project.Discovery{
-        .content = false,
-        .default_layout = false,
-        .publication_profile = false,
-        .input_mode = .empty,
+    const input: Input = if (config.use_profile) .profile else blk: {
+        const discovered = project.discover(io, config.project_root) catch break :blk .content;
+        break :blk if (discovered.input_mode == .cooklang) .cooklang else .content;
     };
-    const argv = try commandArgv(allocator, config.boris_path, request, discovered.input_mode);
+    const argv = try commandArgv(allocator, config.boris_path, request, input);
     defer allocator.free(argv);
     return std.process.run(allocator, io, .{
         .argv = argv,
@@ -243,19 +244,27 @@ fn execute(allocator: std.mem.Allocator, io: Io, config: Config, request: Reques
     });
 }
 
-pub fn commandArgv(
+fn commandArgv(
     allocator: std.mem.Allocator,
     boris_path: []const u8,
     request: Request,
-    input_mode: project.InputMode,
+    input: Input,
 ) ![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     errdefer args.deinit(allocator);
     try args.append(allocator, boris_path);
     switch (request.mode) {
-        .validate => try args.appendSlice(allocator, &.{ "validate", "--input", "content", "--report", ".boris/" ++ html_report_name }),
+        .validate, .html_build => {
+            try args.append(allocator, if (request.mode == .validate) "validate" else "build");
+            if (input == .profile) {
+                try args.appendSlice(allocator, &.{ "--profile", "boris.json" });
+            } else {
+                try args.appendSlice(allocator, &.{ "--input", "content" });
+                if (request.mode == .html_build) try args.appendSlice(allocator, &.{ "--html-dir", "dist" });
+            }
+            try args.appendSlice(allocator, &.{ "--report", ".boris/" ++ html_report_name });
+        },
         .ir_build => try args.appendSlice(allocator, &.{ "build", "--input", "content", "--out", ".boris" }),
-        .html_build => try args.appendSlice(allocator, &.{ "build", "--input", "content", "--html-dir", "dist", "--report", ".boris/" ++ html_report_name }),
         .check => try args.appendSlice(allocator, &.{ "check", "--input", "content", "--format", "json", "--report", ".boris/" ++ check_report_name }),
         .impact => try args.appendSlice(allocator, &.{ "impact", request.impact_id.?, "--input", "content", "--format", "json", "--report", ".boris/" ++ impact_report_name }),
         .plan => try args.appendSlice(allocator, &.{ "plan", "--profile", request.profile.? }),
@@ -277,7 +286,7 @@ pub fn commandArgv(
         }),
         .proof_verify => try args.appendSlice(allocator, &.{ "proof", "verify", "--html-dir", "dist" }),
     }
-    if (input_mode == .cooklang and appendsCooklangSelector(request.mode)) try args.append(allocator, "--cooklang");
+    if (input == .cooklang and appendsCooklangSelector(request.mode)) try args.append(allocator, "--cooklang");
     return args.toOwnedSlice(allocator);
 }
 
@@ -297,7 +306,7 @@ fn readCompilerId(allocator: std.mem.Allocator, io: Io, config: Config) ![]const
     return allocator.dupe(u8, compiler_id);
 }
 
-fn prepareArtifactRoot(io: Io, project_root: []const u8, mode: Mode) !void {
+pub fn prepareArtifactRoot(io: Io, project_root: []const u8, mode: Mode) !void {
     if (mode != .ir_build and mode != .check and mode != .impact and mode != .validate and mode != .html_build) return;
     var root = try Io.Dir.cwd().openDir(io, project_root, .{ .follow_symlinks = false });
     defer root.close(io);
@@ -816,12 +825,12 @@ test "cooklang trees append the compiler selector; markdown trees do not" {
     defer allocator.free(cook);
     try std.testing.expectEqualStrings("--cooklang", cook[cook.len - 1]);
 
-    const md = try commandArgv(allocator, "boris", .{ .mode = .ir_build }, .markdown);
+    const md = try commandArgv(allocator, "boris", .{ .mode = .ir_build }, .content);
     defer allocator.free(md);
     try std.testing.expect(md.len >= 2);
     try std.testing.expect(!std.mem.eql(u8, md[md.len - 1], "--cooklang"));
 
-    const html = try commandArgv(allocator, "boris", .{ .mode = .html_build }, .markdown);
+    const html = try commandArgv(allocator, "boris", .{ .mode = .html_build }, .content);
     defer allocator.free(html);
     var saw_report = false;
     for (html) |arg| {
@@ -871,7 +880,7 @@ test "plan uses the selected profile and does not invent cooklang overrides" {
 
 test "graph export argv is the fixed compiler command with mermaid default" {
     const allocator = std.testing.allocator;
-    const mermaid = try commandArgv(allocator, "boris", .{ .mode = .graph_export }, .markdown);
+    const mermaid = try commandArgv(allocator, "boris", .{ .mode = .graph_export }, .content);
     defer allocator.free(mermaid);
     try std.testing.expectEqual(@as(usize, 6), mermaid.len);
     try std.testing.expectEqualStrings("graph", mermaid[1]);

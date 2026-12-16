@@ -48,6 +48,7 @@ cleanup() {
 trap cleanup EXIT
 
 "$boris_bin" init "$work/project" >/dev/null
+mv "$work/project/boris.json" "$work/profile.json"
 
 # The daemon path is only taken when the compiler accepts `validate --watch`.
 if ! "$boris_bin" validate --help 2>&1 | grep -q -- '--watch'; then
@@ -120,6 +121,31 @@ node -e '
 run_command "$work/validate-2.json" '{"mode":"validate"}'
 node -e 'const r = require(process.argv[1]); if (r.exit_code !== 0 || r.failure_class !== "success") throw Error("second validate failed");' "$work/validate-2.json"
 [[ "$(daemon_count)" == "1" ]] || { echo "validate spawned a second daemon; expected one" >&2; exit 1; }
+
+# A profile added during the session takes over the shared report, even
+# when Build HTML is the first demand. It selects a different content root.
+mkdir "$work/project/other"
+cp "$repo_root/fixtures/content/invalid/duplicate-id/"{a,b}.md "$work/project/other/"
+node -e 'const p = require(process.argv[1]); p.input = "other"; console.log(JSON.stringify(p))' "$work/profile.json" >"$work/project/boris.json"
+run_command "$work/profile-build.json" '{"mode":"html_build"}'
+[[ "$(daemon_count)" == "0" ]] || { echo "profile build left a competing validation daemon" >&2; exit 1; }
+run_command "$work/profile-validate.json" '{"mode":"validate"}'
+get_api "$work/profile-state.json" '/api/validate-state'
+get_api "$work/profile-version.json" '/api/version'
+node -e '
+  for (const file of ["build", "validate"]) {
+    const r = require(`${process.argv[1]}/profile-${file}.json`);
+    if (r.exit_code !== 1 || !r.problems.some(p => p.code === "EDUPLICATEID")) throw Error(`profile ${file} ignored input: ${JSON.stringify(r)}`);
+  }
+  const s = require(`${process.argv[1]}/profile-state.json`);
+  const v = require(`${process.argv[1]}/profile-version.json`);
+  if (v.supported.validate_watch || s.supported || s.state !== "idle" || s.failure_class !== null || s.report_age_ms !== null)
+    throw Error("profile project advertised validation daemon state");
+' "$work"
+mv "$work/project/boris.json" "$work/other.json"
+run_command "$work/resumed.json" '{"mode":"validate"}'
+node -e 'if (require(process.argv[1]).exit_code !== 0) throw Error("daemon reused the profile report")' "$work/resumed.json"
+[[ "$(daemon_count)" == "1" ]] || { echo "daemon did not resume after profile removal" >&2; exit 1; }
 
 # Break content. The daemon rewrites the report on its own debounced cycle and
 # the state cycle counter advances; validate then reports the failure.

@@ -205,7 +205,7 @@ parameter is ignored rather than rejected; the only parameter the host reads is
 | `/api/graph` | GET, HEAD | Validated `.boris/graph.json` |
 | `/api/publication` | GET, HEAD | Publication profiles + local Proof Pack summary |
 | `/api/preview/state` | GET, HEAD | Preview phase and iframe URL |
-| `/api/preview/rebuild` | POST | One fixed incremental preview build |
+| `/api/preview/rebuild` | POST | Check the selected preview output and request an incremental build |
 
 Plus the static shell: `GET`/`HEAD` `/`, `/index.html`, and `/assets/*`.
 
@@ -246,10 +246,11 @@ embedded newline; otherwise `502 invalid_boris_version`. Failure to spawn is
               "frontmatter":[1],"validate_watch":true,"watch_json":true}}
 ```
 
-`validate_watch` and `watch_json` are one-time capability probes (`boris
+`validate_watch` and `watch_json` reflect compiler capability probes (`boris
 validate --help` contains `--watch`; `boris watch --help` contains
-`--watch-json`), always `false` on Windows. Compiler identifiers are opaque and
-may carry Boris-owned variant suffixes.
+`--watch-json`), always `false` on Windows. `validate_watch` is also `false`
+for projects with `boris.json`, which use one-shot validation. Compiler
+identifiers are opaque and may carry Boris-owned variant suffixes.
 
 ### 4.3 Authoring, graph, and publication passthrough
 
@@ -414,9 +415,9 @@ cwd = project root, a 120 s timeout, and 16 MiB stdout/stderr ceilings.
 
 | `mode` | Fixed argv (prefixed by the resolved compiler path) |
 |---|---|
-| `validate` | `validate --input content --report .boris/html-build-report.json` |
+| `validate` | `validate --profile boris.json --report .boris/html-build-report.json` with a project profile, otherwise `validate --input content --report .boris/html-build-report.json` |
 | `ir_build` | `build --input content --out .boris` |
-| `html_build` | `build --input content --html-dir dist --report .boris/html-build-report.json` |
+| `html_build` | `build --profile boris.json --report .boris/html-build-report.json` with a project profile, otherwise `build --input content --html-dir dist --report .boris/html-build-report.json` |
 | `check` | `check --input content --format json --report .boris/editor-check.json` |
 | `impact` | `impact <impact_id> --input content --format json --report .boris/editor-impact.json` |
 | `plan` | `plan --profile <profile>` |
@@ -427,15 +428,21 @@ cwd = project root, a 120 s timeout, and 16 MiB stdout/stderr ceilings.
 The status of each CLI surface in the editor (done / partial / missing /
 non-goal) lives in the [CLI to editor capability matrix](../../editor/README.md#cli-to-editor-capability-matrix).
 
-When project discovery reports `input_mode: cooklang`, `--cooklang` is appended
-to every mode except `plan` and `proof_verify` (mode parity with the one-shot
-CLI; proof verify reads committed checks and does not compile). A timeout or a
-stdout/stderr overrun yields a `terminated` process problem, not an API error.
+The host selects the root `boris.json` for `validate` and `html_build` when
+present. Boris owns the [profile's HTML settings](publication-profile.md#html-execution),
+including input format, layouts and target outputs. A rejected profile is a
+command failure, not permission to retry with defaults. The request cannot
+override this selection.
 
-`validate` is served by the managed validation daemon whenever the compiler
-advertises `validate --watch` (§7.2); every other mode always uses the one-shot
-runner. The invoked mode is reported back as `mode`, so a consumer can tell
-which path answered.
+When project discovery reports `input_mode: cooklang`, `--cooklang` is appended
+to commands that compile without a profile. `plan` and `proof_verify` do not
+compile. A timeout or a stdout/stderr overrun yields a `terminated` process
+problem, not an API error.
+
+Profile validation runs once per request because the CLI rejects
+`validate --profile` with `--watch`. Without a profile, `validate` uses the
+managed validation daemon when available (section 7.2). Every other mode uses
+the one-shot runner. The result's `mode` is `validate` on both validation paths.
 
 ### 6.2 Request validation
 
@@ -556,13 +563,20 @@ validation daemon and one watch daemon. Both follow the same discipline.
 
 ### 7.2 Validation daemon (zero-write)
 
+Only projects without `boris.json` use this daemon. If a profile appears,
+the next validation, HTML build, version or validation-state request retires
+the daemon and its cached result. This prevents competing writers to the
+HTML report. While a profile is present, `/api/validate-state` reports
+`supported: false` and `state: "idle"`. After profile removal the next
+eligible validation starts a fresh daemon and waits for its own report.
+
 ```text
 boris validate --input content --report .boris/html-build-report.json --watch [--cooklang]
 ```
 
 - **Lazy start.** The daemon spawns on the first validate demand — a
   `/api/commands/run` with `mode: validate` when the compiler advertises
-  `validate_watch` — and stays up until host exit. The first demand waits
+  `validate_watch` and the project has no profile. The first demand waits
   (bounded, 120 s) for the initial cycle so it never answers "nothing".
 - **Cycles.** The daemon rewrites the report every debounced change
   (replacement, never append) and stays alive across recoverable content
@@ -691,13 +705,24 @@ that serves **only** the committed `dist/` bytes.
 
 ### 8.2 Fixed rebuild command
 
-```text
-boris build --input content --incremental --html-dir dist [--cooklang]
-```
+With a root `boris.json`, the host runs `boris plan --profile boris.json`
+before `boris build --profile boris.json --incremental`. Preview reads only
+the HTML output selection from [publication plans](publication-plan.md) of
+schema 1, 2 or 3. This does not widen the forwarded `plan` command's schema
+support (section 6). At least one HTML target must have normalized `output`
+equal to `dist`. It need not be first or public.
 
-One fixed command per requested rebuild (cwd = project root, 120 s timeout,
-16 MiB output caps), triggered by an explicit successful save or the visibly
-named Rebuild preview action. The host never watches or renders source, and it
+If the plan fails, is unsupported, or has no such target, preview skips the
+build. A changed profile fingerprint across planning and building also
+prevents success. These cases leave `generation` unchanged and return
+`stale` with `failed_rebuild` when `dist/index.html` exists, otherwise `failed`.
+An existing index alone never proves that the selected profile built it.
+
+Without a profile the command is
+`boris build --input content --incremental --html-dir dist [--cooklang]`.
+Each command runs in the project root with a 120 s timeout and 16 MiB output
+caps. A successful save or **Rebuild preview** requests the rebuild.
+The host never watches or renders source, and it
 never transforms HTML on the way out: the iframe shows the bytes Boris
 committed. Boris's staged commit preserves the last valid `dist/` tree after a
 failed rebuild.
@@ -724,7 +749,7 @@ whenever `phase` is anything else:
 | `stale_reason` | Meaning |
 |---|---|
 | `earlier_build` | `dist/index.html` was already on disk when the host started and no rebuild has run since; `exit_code` is `null` |
-| `failed_rebuild` | A rebuild failed — a non-zero exit, a timeout, or a compiler process that could not complete — and Boris's last valid `dist/` tree was kept |
+| `failed_rebuild` | A preview request failed or could not confirm the selected `dist/` output. An existing `dist/index.html` remains available. |
 
 A shell talking to a host without the field may fall back to `exit_code`
 (`null` → earlier build, non-zero → failed rebuild), but that inference reads a
@@ -732,11 +757,11 @@ timed-out or unspawnable rebuild as an earlier build, because its `exit_code`
 is also `null`.
 
 `generation` advances **only** on success, so the shell can reload the iframe
-exactly once per successful build. On failure `message` is the last
-`error:`/`warning:` line of Boris's stderr with any private project path
-removed — or, when Boris exited `0` without producing `dist/index.html`, a
-message naming the missing output — and `used_stderr_fallback` says the
-failure is being reported from stderr. `preview_url` is the tokened
+exactly once per successful build. When a command fails, `message` uses the
+last `error:`/`warning:` line of Boris's stderr with private project paths
+removed and `used_stderr_fallback` is true. For a missing index, unsupported
+plan, missing `dist` target or changed profile, the host explains the problem
+directly. `preview_url` is the tokened
 `http://127.0.0.1:<preview port>/` URL the shell must frame (see §3.4 for the
 CSP form).
 
@@ -824,10 +849,10 @@ integration scripts; a change here must keep all of them green.
 | `editor/scripts/test-host.sh` | Launch-line shape, token/`Host`/`Origin`/traversal discipline, health and version payloads, SIGTERM exit 0 |
 | `editor/scripts/test-contract-fixture.sh` | Artifact version negotiation against real compiler output |
 | `editor/scripts/test-safe-editing.sh` | Path rules, fingerprint conflicts, atomicity, recovery, restart |
-| `editor/scripts/test-diagnostics.sh` | Structured reports, stderr fallback, exit classes 1/2/3, packets |
-| `editor/scripts/test-validation-daemon.sh` | One daemon across validates, save → cycle waiting, backoff recovery, SIGTERM reaping |
+| `editor/scripts/test-diagnostics.sh` | All starter profiles, structured reports, stderr fallback, exit classes 1/2/3, packets |
+| `editor/scripts/test-validation-daemon.sh` | One daemon across validates, profile addition and removal, save → cycle waiting, backoff recovery, SIGTERM reaping |
 | `editor/scripts/test-watch-daemon.sh` | Explicit start, schema handshake, event ring and `seq`, dist-writer refusal, coexistence, reaping |
-| `editor/scripts/test-preview.sh` | Rebuild byte identity, last-good preservation, `stale_reason` on both stale paths, preview-origin defenses, CSP framing |
+| `editor/scripts/test-preview.sh` | Rebuild byte identity, profile output changes, multi-target recovery, last-good preservation, `stale_reason` on both stale paths, preview-origin defenses, CSP framing |
 
 The conformance script drives **every** code in §9 to its documented status
 with a live request — including fixture-heavy scenarios (a 50 000-file project

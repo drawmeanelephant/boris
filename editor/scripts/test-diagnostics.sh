@@ -32,29 +32,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$boris_bin" init "$work/project" >/dev/null
-cp "$repo_root/fixtures/content/invalid/duplicate-id/a.md" "$work/project/content/a.md"
-cp "$repo_root/fixtures/content/invalid/duplicate-id/b.md" "$work/project/content/b.md"
-
-"$editor_bin" "$work/project" --boris "$boris_bin" --ui-dir "$ui_dir" --port 0 >"$work/host.log" 2>&1 &
-editor_pid=$!
-for _ in $(seq 1 100); do
-  grep -q 'BORIS_EDITOR_URL=' "$work/host.log" && break
-  kill -0 "$editor_pid" 2>/dev/null || { sed -n '1,120p' "$work/host.log" >&2; exit 1; }
-  sleep 0.05
-done
-launch_url="$(sed -n 's/^BORIS_EDITOR_URL=//p' "$work/host.log" | head -1)"
-[[ -n "$launch_url" ]]
-base_url="${launch_url%%/#*}"
-token="${launch_url##*#token=}"
-port="$(printf '%s' "$base_url" | sed -E 's#.*:([0-9]+)$#\1#')"
+start_host() {
+  local log="$work/$1.log" launch_url
+  "$editor_bin" "$work/$1" --boris "$boris_bin" --ui-dir "$ui_dir" --port 0 >"$log" 2>&1 &
+  editor_pid=$!
+  for _ in $(seq 1 100); do
+    grep -q 'BORIS_EDITOR_URL=' "$log" && break
+    kill -0 "$editor_pid" 2>/dev/null || exit 1
+    sleep 0.05
+  done
+  launch_url="$(sed -n 's/^BORIS_EDITOR_URL=//p' "$log" | head -1)"
+  [[ -n "$launch_url" ]]
+  base_url="${launch_url%%/#*}"
+  token="${launch_url##*#token=}"
+  port="${base_url##*:}"
+}
 
 run_command() {
   curl --fail --silent --show-error \
     -H "Host: 127.0.0.1:$port" \
     -H "X-Boris-Editor-Token: $token" \
     -H 'Content-Type: application/json' \
-    --data "$2" "$base_url/api/commands/run" >"$1"
+    --data "$2" "$base_url${3:-/api/commands/run}" >"$1"
 }
 
 get_api() {
@@ -64,6 +63,58 @@ get_api() {
     "$base_url$2" >"$1"
 }
 
+# Untouched starters must agree across all three editor actions (#1278).
+for starter in garden cookbook textile blog photo-gallery docs; do
+  "$boris_bin" init "$work/$starter" --type "$starter" >"$work/$starter-init.log" 2>&1
+  start_host "$starter"
+  run_command "$work/preview.json" '{}' /api/preview/rebuild
+  run_command "$work/validate.json" '{"mode":"validate"}'
+  run_command "$work/build.json" '{"mode":"html_build"}'
+  node -e '
+    const [dir, starter] = process.argv.slice(1);
+    const preview = require(`${dir}/preview.json`);
+    if (preview.phase !== "success" || preview.exit_code !== 0) throw Error(`${starter} preview: ${preview.message}`);
+    for (const file of ["validate", "build"]) {
+      const r = require(`${dir}/${file}.json`);
+      if (r.exit_code !== 0 || r.failure_class !== "success" || r.used_stderr_fallback || r.report_version !== "html-build-report-0.2.0")
+        throw Error(`${starter} ${file}: ${JSON.stringify(r)}`);
+    }
+  ' "$work" "$starter"
+  if [[ "$starter" == garden ]]; then
+    cp "$repo_root/fixtures/content/invalid/duplicate-id/"{a,b}.md "$work/garden/content/"
+    run_command "$work/after-build.json" '{"mode":"validate"}'
+    node -e '
+      const r = require(process.argv[1]);
+      if (r.exit_code !== 1 || r.failure_class !== "content" || r.used_stderr_fallback ||
+          !r.problems.some(p => p.code === "EDUPLICATEID" && p.origin === "build_report" && p.source_path === "b.md"))
+        throw Error("profile validation missed the new duplicate after a clean build: " + JSON.stringify(r));
+    ' "$work/after-build.json"
+  elif [[ "$starter" == docs ]]; then
+    # A Cooklang-only content/ must not override the profile's Markdown input.
+    mv "$work/docs/content" "$work/docs/pages"
+    mkdir "$work/docs/content"
+    cp "$repo_root/docs/contracts/fixtures/cooklang-compatibility/content/carbonara.cook" "$work/docs/content/"
+    node -e '
+      const path = process.argv[1], p = require(path);
+      p.input = "pages";
+      p.targets[0].output = "public";
+      require("fs").writeFileSync(path, JSON.stringify(p));
+    ' "$work/docs/boris.json"
+    run_command "$work/custom-validate.json" '{"mode":"validate"}'
+    run_command "$work/custom-build.json" '{"mode":"html_build"}'
+    node -e 'for (const file of process.argv.slice(1)) if (require(file).exit_code !== 0) throw Error("profile selectors overridden: " + file)' "$work/custom-validate.json" "$work/custom-build.json"
+    [[ -s "$work/docs/public/index.html" ]]
+  fi
+  kill "$editor_pid"
+  wait "$editor_pid"
+  editor_pid=""
+done
+
+# Exercise the conventional content/dist commands without a profile.
+"$boris_bin" init "$work/project" >/dev/null
+mv "$work/project/boris.json" "$work/profile.json"
+cp "$repo_root/fixtures/content/invalid/duplicate-id/"{a,b}.md "$work/project/content/"
+start_host project
 run_command "$work/ir-invalid.json" '{"mode":"ir_build"}'
 node -e '
   const fs = require("fs");
