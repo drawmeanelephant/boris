@@ -72,18 +72,22 @@ if ! "$boris_bin" watch --help 2>&1 | grep -q -- '--watch-json'; then
   exit 0
 fi
 
-"$editor_bin" "$work/project" --boris "$boris_bin" --ui-dir "$ui_dir" --port 0 >"$work/host.log" 2>&1 &
-editor_pid=$!
-for _ in $(seq 1 100); do
-  grep -q 'BORIS_EDITOR_URL=' "$work/host.log" && break
-  kill -0 "$editor_pid" 2>/dev/null || { sed -n '1,120p' "$work/host.log" >&2; exit 1; }
-  sleep 0.05
-done
-launch_url="$(sed -n 's/^BORIS_EDITOR_URL=//p' "$work/host.log" | head -1)"
-[[ -n "$launch_url" ]]
-base_url="${launch_url%%/#*}"
-token="${launch_url##*#token=}"
-port="$(printf '%s' "$base_url" | sed -E 's#.*:([0-9]+)$#\1#')"
+start_host() {
+  local log="$work/$1.log" launch_url
+  "$editor_bin" "$work/$1" --boris "$boris_bin" --ui-dir "$ui_dir" --port 0 >"$log" 2>&1 &
+  editor_pid=$!
+  for _ in $(seq 1 100); do
+    grep -q 'BORIS_EDITOR_URL=' "$log" && break
+    kill -0 "$editor_pid" 2>/dev/null || { sed -n '1,120p' "$log" >&2; exit 1; }
+    sleep 0.05
+  done
+  launch_url="$(sed -n 's/^BORIS_EDITOR_URL=//p' "$log" | head -1)"
+  [[ -n "$launch_url" ]]
+  base_url="${launch_url%%/#*}"
+  token="${launch_url##*#token=}"
+  port="$(printf '%s' "$base_url" | sed -E 's#.*:([0-9]+)$#\1#')"
+}
+start_host project
 
 get_api() {
   curl --fail --silent --show-error \
@@ -103,12 +107,14 @@ post_api() {
 
 post_api_code() {
   # Prints the HTTP status code; response body written to $1.
+  local body='{}'
+  if [[ $# -eq 3 ]]; then body="$3"; fi
   curl --silent --show-error --output "$1" --write-out '%{http_code}' \
     -X POST \
     -H "Host: 127.0.0.1:$port" \
     -H "X-Boris-Editor-Token: $token" \
     -H 'Content-Type: application/json' \
-    --data '{}' "$base_url$2"
+    --data "$body" "$base_url$2"
 }
 
 watch_state_field() {
@@ -381,5 +387,68 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 [[ "$(watch_count)" == "0" ]] || { echo "orphaned watch daemon survived editor shutdown" >&2; exit 1; }
+
+wait_garden_build() {
+  local phase="$1" after="$2"
+  for _ in $(seq 1 150); do
+    get_api "$work/garden-events.json" "/api/watch/events?after=$after"
+    if node -e '
+      const events = require(process.argv[1]).events.map(x => x.event);
+      const phase = process.argv[2];
+      const ok = events.find(e => e.event === "build-succeeded" && e.phase === phase);
+      if (!ok || ok.targets[0] !== "public") process.exit(1);
+      if (phase === "initial" && !events.some(e => e.event === "watcher-started")) process.exit(1);
+      if (phase === "rebuild" && !ok.changed.some(p => p.endsWith("cuttings.md"))) process.exit(1);
+    ' "$work/garden-events.json" "$phase"; then return; fi
+    sleep 0.2
+  done
+  cat "$work/garden-events.json" >&2
+  return 1
+}
+
+"$boris_bin" init "$work/garden" --type garden >/dev/null
+start_host garden
+post_api "$work/garden-start.json" '/api/watch/start'
+wait_garden_build initial 0
+[[ "$(find "$work/garden/dist/notes" -name '*.html' | wc -l)" -eq 4 && -s "$work/garden/dist/index.html" ]]
+[[ "$(post_api_code "$work/build-refused.json" '/api/commands/run' '{"mode":"html_build"}')" == 409 ]]
+[[ "$(watch_state_field error "$work/build-refused.json")" == watch_daemon_active ]]
+after="$(watch_state_field seq "$work/garden-events.json")"
+printf '\nGarden watch edit.\n' >>"$work/garden/content/notes/cuttings.md"
+wait_garden_build rebuild "$after"
+grep -q 'Garden watch edit' "$work/garden/dist/notes/cuttings.html"
+post_api "$work/garden-stop.json" '/api/watch/stop'
+
+# A successful Preview must not stay current when Watch switches outputs.
+post_api "$work/preview.json" '/api/preview/rebuild'
+[[ "$(watch_state_field phase "$work/preview.json")" == success ]]
+sed 's/"dist"/"alternate"/' "$work/garden/boris.json" >"$work/alternate.json"
+mv "$work/alternate.json" "$work/garden/boris.json"
+after="$(node -e 'console.log(require(process.argv[1]).state.seq)' "$work/garden-stop.json")"
+post_api "$work/garden-start.json" '/api/watch/start'
+wait_garden_build initial "$after"
+grep -q 'Garden watch edit' "$work/garden/alternate/notes/cuttings.html"
+get_api "$work/preview.json" '/api/preview/state'
+node -e '
+  const p = require(process.argv[1]);
+  if (p.phase !== "stale" || p.stale_reason !== "earlier_build" || p.exit_code !== null ||
+      !p.watch_active) throw Error(JSON.stringify(p));
+' "$work/preview.json"
+[[ "$(post_api_code "$work/refused.json" '/api/preview/rebuild')" == 409 ]]
+post_api "$work/garden-stop.json" '/api/watch/stop'
+
+# Profile rejection happens before hello. No fallback events or crash loop.
+printf '{"wrong_key":true}\n' >"$work/garden/boris.json"
+post_api "$work/garden-start.json" '/api/watch/start'
+for _ in $(seq 1 50); do
+  get_api "$work/rejected.json" '/api/watch/state'
+  [[ "$(watch_state_field state "$work/rejected.json")" == idle ]] && break
+  sleep 0.1
+done
+node -e '
+  const s = require(process.argv[1]);
+  if (s.state !== "idle" || !s.last_error?.includes("wrong_key") ||
+      s.seq !== require(process.argv[2]).state.seq) throw Error(JSON.stringify(s));
+' "$work/rejected.json" "$work/garden-stop.json"
 
 echo "editor watch daemon integration: ok"

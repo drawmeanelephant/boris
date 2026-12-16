@@ -6,6 +6,7 @@
 //! working directory:
 //!
 //! ```text
+//! boris watch --profile boris.json --watch-json
 //! boris watch --input content --html-dir dist --watch-json [--cooklang]
 //! ```
 //!
@@ -288,6 +289,7 @@ pub const Daemon = struct {
     refused: bool = false,
     /// Set once an explicit start has succeeded; watch is never lazy-started.
     activated: bool = false,
+    awaiting_profile_hello: bool = false,
     last_error: ?[]u8 = null,
     last_term: ?std.process.Child.Term = null,
     failures: u32 = 0,
@@ -375,7 +377,8 @@ pub const Daemon = struct {
     /// `.cook`-only trees). `--watch-json` is legal only with watch mode and
     /// switches stderr to the exclusive NDJSON event stream (§8); the
     /// `watch` command itself implies `--incremental`.
-    fn daemonArgv(self: *Daemon) ![]const []const u8 {
+    fn daemonArgv(self: *Daemon, use_profile: bool) ![]const []const u8 {
+        if (use_profile) return self.gpa.dupe([]const u8, &.{ self.config.boris_path, "watch", "--profile", "boris.json", "--watch-json" });
         var args: std.ArrayList([]const u8) = .empty;
         errdefer args.deinit(self.gpa);
         try args.append(self.gpa, self.config.boris_path);
@@ -403,7 +406,8 @@ pub const Daemon = struct {
     }
 
     fn spawnOnce(self: *Daemon) !void {
-        const argv = try self.daemonArgv();
+        const use_profile = project.hasPublicationProfile(self.io, self.config.project_root);
+        const argv = try self.daemonArgv(use_profile);
         defer self.gpa.free(argv);
         try Io.Dir.cwd().createDirPath(self.io, self.config.state_root);
         var root = try Io.Dir.cwd().openDir(self.io, self.config.state_root, .{ .follow_symlinks = false });
@@ -425,6 +429,7 @@ pub const Daemon = struct {
         // needed once the spawn has completed.
         spool.close(self.io);
         self.child = child;
+        self.awaiting_profile_hello = use_profile;
         self.last_term = null;
         self.read_offset = 0;
         self.pending.clearRetainingCapacity();
@@ -482,6 +487,17 @@ pub const Daemon = struct {
         self.child = null;
         const term = validation_daemon.termFromStatus(@bitCast(status));
         self.last_term = term;
+        // Profile usage errors precede the NDJSON handshake. Drain even when
+        // /health reaps first, then wait for an explicit start after repair.
+        if (self.awaiting_profile_hello and term == .exited and term.exited == 2) {
+            self.drain();
+            if (self.awaiting_profile_hello) {
+                self.explicitly_stopped = true;
+                self.state = .idle;
+                if (self.last_error == null) self.setLastError("Boris could not start Watch with boris.json. Check the profile and restart Watch.");
+                return;
+            }
+        }
         switch (term) {
             .exited => |code| if (code == 0) {
                 // Graceful self-shutdown (its `watch-stopped` event already
@@ -571,8 +587,15 @@ pub const Daemon = struct {
         // lifecycle state of a parked daemon. `start()` clears the flag
         // before spawning, so a fresh daemon's events apply normally.
         if (self.explicitly_stopped) return;
+        if (self.awaiting_profile_hello and std.mem.startsWith(u8, raw_line, "error: ") and
+            raw_line.len <= 1024 and std.unicode.utf8ValidateSlice(raw_line) and
+            std.mem.indexOf(u8, raw_line, self.config.project_root) == null)
+        {
+            self.setLastError(raw_line);
+        }
         switch (ingest.kind) {
             .hello => {
+                self.awaiting_profile_hello = false;
                 if (ingest.schema_mismatch) {
                     // Refuse to proceed against an unknown schema (§8): stop
                     // the daemon and never respawn it this session.
@@ -753,7 +776,7 @@ test "daemon argv matches the contracted watch command" {
     });
     defer daemon.deinit();
 
-    const argv = try daemon.daemonArgv();
+    const argv = try daemon.daemonArgv(false);
     defer gpa.free(argv);
     try std.testing.expectEqual(@as(usize, 7), argv.len);
     try std.testing.expectEqualStrings("boris", argv[0]);
@@ -776,7 +799,7 @@ test "cooklang projects append the compiler selector" {
     });
     defer daemon.deinit();
 
-    const argv = try daemon.daemonArgv();
+    const argv = try daemon.daemonArgv(false);
     defer gpa.free(argv);
     try std.testing.expectEqualStrings("--cooklang", argv[argv.len - 1]);
 }

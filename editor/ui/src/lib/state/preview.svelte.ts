@@ -1,18 +1,21 @@
 // editor/ui/src/lib/state/preview.svelte.ts
 // Preview state: /api/preview/state payload, the human status line, the
-// chosen preview viewport width, and the watch-daemon refusal note. The
-// status line only ever restates a phase message the host actually sent —
-// never a fabricated build state. A refused rebuild (409
-// `watch_daemon_active` while the managed watch daemon owns the dist/ writer
-// seat) is surfaced honestly and points at the Watch pane.
+// chosen preview viewport width, and the watch-daemon refusal note.
 
-import { api } from '../api';
-import type { PreviewState } from '../types';
+import { api, elapsedLabel } from '../api';
+import type { ErrorResponse, PreviewState } from '../types';
 
 export type PreviewWidth = 'full' | '375' | '768' | '1440';
 
+let hostState = $state.raw<PreviewState | null>(null);
+let building = $state(false);
+let requestId = 0;
+const displayed = $derived<PreviewState | null>(
+  building && hostState ? { ...hostState, phase: 'running' } : hostState
+);
+
 export const preview = $state({
-  data: null as PreviewState | null,
+  get data() { return displayed; },
   status: 'Preview is not running.',
   width: 'full' as PreviewWidth,
   // True after the host refused a rebuild with watch_daemon_active. Cleared
@@ -22,24 +25,54 @@ export const preview = $state({
 });
 
 export function setPreview(state: PreviewState) {
-  preview.data = state;
+  hostState = state;
   preview.status = state.message;
   preview.watchRefusal = false;
 }
 
-export function noteWatchRefusal() {
-  preview.watchRefusal = true;
-  preview.status = 'Preview rebuild was refused: the watch daemon owns the dist/ writer while it runs. Stop the watch daemon in the Watch pane to rebuild manually.';
+export async function requestPreviewBuild() {
+  const id = ++requestId;
+  const started = Date.now();
+  building = true;
+  preview.status = 'Boris preview build is running…';
+  const result = await api<PreviewState | ErrorResponse>('/api/preview/rebuild', { method: 'POST', body: '{}' });
+  if (id !== requestId) return;
+  if (result.response.ok) {
+    building = false;
+    setPreview(result.data as PreviewState);
+    preview.status += ` (${elapsedLabel(started)})`;
+    return;
+  }
+
+  // A refused or interrupted rebuild is not evidence that the old output
+  // is still current. Ask the host, which recorded the file change first.
+  const error = (result.data as ErrorResponse).error ?? 'request failed';
+  await refreshPreviewState(error);
 }
 
 export function clearWatchRefusal() {
   preview.watchRefusal = false;
 }
 
-// Re-reads the authoritative preview payload; used by the watch state module
-// when the daemon starts or stops so `watch_active` follows the daemon
-// without waiting for the next rebuild.
-export async function refreshPreviewState() {
-  const result = await api<PreviewState>('/api/preview/state');
-  if (result.response.ok) setPreview(result.data as PreviewState);
+// A Watch transition supersedes even an in-flight rebuild: its response
+// describes the previous writer, not the output Watch now owns.
+export async function refreshPreviewState(error?: string) {
+  const id = ++requestId;
+  const state = await api<PreviewState>('/api/preview/state');
+  if (id !== requestId) return;
+  building = false;
+  if (state.response.ok) {
+    setPreview(state.data);
+  } else {
+    if (hostState?.phase === 'success') {
+      hostState = { ...hostState, phase: 'stale', stale_reason: 'earlier_build', exit_code: null };
+    }
+    preview.status = 'Preview state unavailable. Rebuild to refresh.';
+  }
+  if (error === 'watch_daemon_active') {
+    preview.watchRefusal = true;
+    preview.status = 'Preview rebuild was refused: the watch daemon owns the dist/ writer while it runs. Stop the watch daemon in the Watch pane to rebuild manually.';
+  } else if (error) {
+    preview.status = `Preview host failed: ${error}. Existing output is not current.`;
+  }
 }

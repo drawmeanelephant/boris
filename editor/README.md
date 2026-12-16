@@ -367,15 +367,13 @@ per-cycle outcomes map to the same convention as the one-shot exit codes
   (the mark clears on save); identical-line insertion above stays ambiguous
   from text alone.
 - **Validation tracks the newest save (#656).** The four file-mutating
-  endpoints (save / create / rename / delete) record the change with
-  `noteSave()`; a validate demand that lands within 3 s of one waits (bounded,
-  also 3 s) for the daemon's save-triggered cycle to rewrite the report past
-  it, so a manual *Validate project* right after a save never answers from
-  before the save. On the shell side a successful save fires the existing
-  cycle-aware refresh on a 300 ms trailing debounce (rapid saves coalesce),
-  so the problems surface follows the newest save instead of waiting for the
-  next poll tick. No pending cycle → zero added latency; one-shot fallback is
-  untouched (no daemon → no note, no wait, no save-triggered refresh).
+  endpoints (save / create / rename / delete) retire the cached report.
+  **Validate project** waits up to 3 s for a new daemon report. If the wait
+  expires, validation is unavailable until a new report arrives. The old
+  result stays retired. The shell refreshes active validation 300 ms
+  after the last change. One-shot
+  projects refresh only when validation is the active result or request.
+  A late response cannot restore an obsolete report.
 - **Fallback.** With a pre-daemon compiler (or a refused `--watch`), behavior
   is byte-identical to the one-shot path: the daemon never spawns, and every
   validate request runs `boris validate` once with the bounded 120 s timeout.
@@ -443,15 +441,16 @@ worth keeping a second server — is **open work**. `AGENTS.md` treats the
 compiler's live server as *the* dev server and says not to invent a second one,
 so delegation is the default answer until the posture argument is written down.
 
-An explicit successful save requests that build; authors can also use the
-visibly named Rebuild preview button. The host never watches or renders source,
+Saving, creating, renaming, or deleting a file marks a successful preview
+stale and requests a build. Authors can also use **Rebuild preview**.
+The host never watches or renders source,
 and its preview origin terminates with the editor process.
 
 The UI reports idle, running, success, failed, and stale distinctly. If an
 existing `dist/index.html` is present at startup, it remains `stale` and the
 banner says that the output is from an earlier build; use **Rebuild preview**
 to refresh it. The host names which `stale` it means in `stale_reason`: that
-startup `earlier_build` reads as a warning, and a `failed_rebuild` (a rebuild
+`earlier_build` at startup or after a file change reads as a warning, and a `failed_rebuild` (a rebuild
 that failed, timed out, or could not run, and kept the last valid tree) reads
 as a failure, because it is one. Against an older host without the field, the
 shell falls back to the exit code: none reads as a warning, non-zero as a
@@ -559,12 +558,14 @@ model, or claim an accessibility certification beyond the review aid (see the
 
 ## Watch admin backend
 
-The host can supervise **one managed `boris watch` daemon per project** so a
-future admin UI can watch builds happen instead of spawning one-shot builds.
-The invocation is fixed by the host from project discovery — the UI never
-supplies argv or a working directory:
+The Watch pane controls one managed `boris watch` daemon per project.
+At startup the host selects the first command if the project has a root
+`boris.json`, otherwise the second. Restart Watch to pick up profile edits.
+If Boris rejects the profile, the pane shows the error instead of falling
+back to default settings.
 
 ```text
+boris watch --profile boris.json --watch-json
 boris watch --input content --html-dir dist --watch-json [--cooklang]
 ```
 
@@ -608,11 +609,10 @@ The authenticated endpoints (same session token, loopback `Host`, and
   `/api/watch/state`'s `seq` / `oldest_seq` instead of assuming one
   monotonic stream across restarts.
 
-Dist-writer mutual exclusion: while a watch daemon has been started (including
-its backoff-restart window), `POST /api/preview/rebuild` refuses with
-`409 {"error":"watch_daemon_active"}` instead of racing the daemon for the
-`dist/` writer seat; `/api/preview/state` carries an additive
-`watch_active` flag. Stopping the watch daemon re-enables rebuild.
+While Watch owns the output (including its restart window), Preview rebuild
+and Build HTML return `409 {"error":"watch_daemon_active"}`.
+`/api/preview/state` carries a `watch_active` flag. Stop Watch and rebuild
+Preview to confirm the served `dist/` matches the profile.
 
 Validation-daemon coexistence: both daemons may run. The watch daemon (HTML
 mode) never writes `.boris/html-build-report.json` — `--report` is a usage

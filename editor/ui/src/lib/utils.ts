@@ -7,6 +7,7 @@ import type {
   AnalysisFinding,
   AuthoringPayload,
   CommandMode,
+  CommandResult,
   CompletionKind,
   FailureClass,
   GraphDocument,
@@ -49,7 +50,11 @@ export function versionLabel(version: { compiler_id: string; supported?: { ir?: 
   return `Compiler: ${version.compiler_id}${range}`;
 }
 
-export function failureLabel(failure: FailureClass, exitCode: number | null): string {
+export function failureLabel(result: CommandResult): string {
+  const { failure_class: failure, exit_code: exitCode } = result;
+  if (result.mode === 'validate' && failure === 'terminated' && result.problems.some(p => p.origin === 'process')) {
+    return 'Validation unavailable';
+  }
   const labels: Record<FailureClass, string> = {
     success: 'Success',
     content: 'Content or graph failure',
@@ -312,7 +317,7 @@ export function stateTone(state: 'idle' | 'running' | 'success' | 'failed' | 'st
 }
 
 // `stale` covers two host facts, named by `stale_reason`: output from an
-// earlier build at startup and a failed rebuild that kept the last valid tree.
+// earlier build and a failed rebuild that kept the last valid tree.
 // Only the second is a failure, so only it reads as one. A host without the
 // field leaves the exit code to tell them apart (null → earlier build).
 export function previewTone(state: Pick<PreviewState, 'phase' | 'exit_code' | 'stale_reason'> | null): Tone {
@@ -340,7 +345,7 @@ export function validationStatusLabel(state: ValidateState | null): string {
     case 'idle':
       return 'Validation is idle. Run Validate project to start the daemon.';
     case 'running':
-      return 'Validation is running the first cycle…';
+      return cycle ? 'Waiting for an updated validation report…' : 'Validation is running the first cycle…';
     case 'success':
       return `Validation passed (cycle ${cycle}).`;
     case 'failed':

@@ -115,7 +115,7 @@ export type FailureClass = 'success' | 'content' | 'usage' | 'io' | 'terminated'
 export type PendingResolution =
   | { action: 'open'; target: string }
   | { action: 'command'; mode: CommandMode }
-  | { action: 'preview'; reason: 'save' | 'manual' }
+  | { action: 'preview' }
   | { action: 'restore'; snapshot: RecoverySnapshot };
 
 export type PaletteItem =

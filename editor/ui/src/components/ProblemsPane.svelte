@@ -43,7 +43,7 @@
     </div>
     {#if problems.result}
       <p class="command-result badge" data-tone={problems.result.failure_class === 'success' ? 'ok' : 'danger'}>
-        {failureLabel(problems.result.failure_class, problems.result.exit_code)}
+        {failureLabel(problems.result)}
       </p>
     {/if}
   </div>
@@ -125,7 +125,7 @@
     <p class="notice" data-tone="warn">Boris commands read repository files from disk. Choose Save &amp; run or Discard &amp; run to resolve the unsaved buffer.</p>
   {/if}
   <p class="command-status" class:notice={problems.runError} data-tone={problems.runError ? 'danger' : undefined} role="status" aria-label="Boris command status" aria-live="polite">{problems.status}</p>
-  {#if problems.result?.used_stderr_fallback}
+  {#if problems.result?.used_stderr_fallback && !problems.result.problems.some(problem => problem.origin === 'process')}
     <p class="notice" data-tone="warn">Machine-readable diagnostics were unavailable for this command. Boris stderr was used; reported source positions are labeled best-effort.</p>
   {/if}
   {#if problems.result && problems.result.problems.length === 0 && !problemsNotice().text}

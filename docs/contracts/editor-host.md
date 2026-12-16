@@ -444,6 +444,12 @@ Profile validation runs once per request because the CLI rejects
 managed validation daemon when available (section 7.2). Every other mode uses
 the one-shot runner. The result's `mode` is `validate` on both validation paths.
 
+When the shell is showing validation results, a successful save, create,
+rename, or delete retires that report and requests fresh validation. This
+includes clean reports. A response for an earlier edit cannot replace a newer
+report. One-shot validation stays opt-in until the author runs **Validate
+project**. Preview success does not count as validation.
+
 ### 6.2 Request validation
 
 | Field | Rule |
@@ -586,11 +592,13 @@ boris validate --input content --report .boris/html-build-report.json --watch [-
   validate-mode result built from the report through the same
   structured-diagnostic path as the one-shot runner, so payloads stay
   byte-compatible and `report_version` is `html-build-report-0.2.0`.
-- **A validate demand follows the newest save.** The four mutating file
-  endpoints record the change; a validate demand landing within 3 s of one
-  waits (bounded, 3 s) for the save-triggered cycle to rewrite the report past
-  it, so a manual validate right after a save never answers from before it.
-  No pending cycle means no added latency.
+- **A validate demand follows the newest save.** Successful file changes
+  retire the cached result and the report signature on disk. Until a new
+  report parses, a running daemon reports `running` with the previous cycle
+  number, no failure class or report age, and zero available problems.
+  A validate demand waits up to 3 s for the rewrite. A timeout returns a
+  `process` problem (`terminated`, no exit code) for that request. The daemon
+  keeps running. The old report stays retired even after the deadline.
 - **Reads never spawn.** `GET /api/validate-state` polls liveness and refreshes
   the report but never spawns; only a validate demand does.
 - A daemon that died or cannot be kept running answers with a `process`
@@ -605,6 +613,22 @@ a mid-cycle state. `cycle` counts fully parsed report cycles; `failures` and the
 backoff window reset on one. `report_age_ms` is clamped at zero.
 
 ### 7.3 Watch daemon (dist writer)
+
+At each start or supervised restart, the host checks for a root `boris.json`.
+If present, it runs:
+
+```text
+boris watch --profile boris.json --watch-json
+```
+
+The compiler selects the HTML configuration at startup as specified in
+[Watch mode](watch-mode.md), section 1. Stop and start
+Watch to apply profile edits. Profile errors never trigger a fallback. If
+the compiler rejects the profile before `hello` (exit 2), Watch returns to
+`idle` with `last_error` and waits for an explicit start. The diagnostic is
+not an event and does not advance `seq`.
+
+Without a root profile, the host uses `--cooklang` only for Cooklang-only projects:
 
 ```text
 boris watch --input content --html-dir dist --watch-json [--cooklang]
@@ -669,10 +693,11 @@ silent truncation. On an unsupported compiler both endpoints answer `200` with
   host treats `dist/` as owned by it until an explicit stop or a refusal —
   *including* while it is in a backoff-restart window, because a respawn may
   begin writing at any moment. During that ownership
-  `POST /api/preview/rebuild` refuses with `409
-  {"error":"watch_daemon_active"}` instead of racing the daemon, and
-  `/api/preview/state` carries the additive `watch_active: true`. Stopping the
-  watch daemon re-enables rebuild.
+  `POST /api/preview/rebuild` and the `html_build` command both return
+  `409 {"error":"watch_daemon_active"}`. `/api/preview/state` carries
+  `watch_active: true`. Starting Watch marks a previously current Preview
+  `stale`. Watch events name targets, not output directories, so success
+  does not certify `dist/`. Stop Watch to re-enable both commands.
 
 ## 8. Preview origin
 
@@ -721,7 +746,10 @@ An existing index alone never proves that the selected profile built it.
 Without a profile the command is
 `boris build --input content --incremental --html-dir dist [--cooklang]`.
 Each command runs in the project root with a 120 s timeout and 16 MiB output
-caps. A successful save or **Rebuild preview** requests the rebuild.
+caps. A successful save, create, rename, or delete marks a previously
+successful preview `stale` without advancing `generation`. The shell requests
+a rebuild after each change or when the author selects **Rebuild preview**.
+Watch retains exclusive ownership while active (section 7.4).
 The host never watches or renders source, and it
 never transforms HTML on the way out: the iframe shows the bytes Boris
 committed. Boris's staged commit preserves the last valid `dist/` tree after a
@@ -748,7 +776,7 @@ whenever `phase` is anything else:
 
 | `stale_reason` | Meaning |
 |---|---|
-| `earlier_build` | `dist/index.html` was already on disk when the host started and no rebuild has run since; `exit_code` is `null` |
+| `earlier_build` | Output existed at startup, a file changed, or Watch started since the last successful preview build; `exit_code` is `null` |
 | `failed_rebuild` | A preview request failed or could not confirm the selected `dist/` output. An existing `dist/index.html` remains available. |
 
 A shell talking to a host without the field may fall back to `exit_code`
@@ -810,7 +838,7 @@ file outcomes that carry a body). The mapping is closed:
 | `invalid_boris_version` | 502 | `boris --version` output not a `boris/…` id |
 | `boris_unavailable` | 503 | Compiler could not be spawned |
 | `io_error` | 500 | Any other failure, including a non-regular file where a page is expected |
-| `watch_daemon_active` | 409 | `POST /api/preview/rebuild` while the watch daemon owns the `dist/` writer seat (§7.4) |
+| `watch_daemon_active` | 409 | `POST /api/preview/rebuild` or `html_build` while Watch owns the HTML output (§7.4) |
 | `watch_unsupported` | 409 | `POST /api/watch/start` on a compiler without `--watch-json`, or on Windows |
 | `watch_schema_unsupported` | 409 | `POST /api/watch/start` after a refused `hello` schema handshake (§7.3) |
 

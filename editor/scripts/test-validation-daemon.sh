@@ -27,8 +27,12 @@ editor_bin="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 ui_dir="$(cd "$3" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/boris-editor-daemon.XXXXXX")"
 editor_pid=""
+paused_daemon=""
 cleanup() {
   local rc=$?
+  if [[ -n "$paused_daemon" ]]; then
+    kill -CONT "$paused_daemon" 2>/dev/null || true
+  fi
   if [[ $rc -ne 0 && -d "${work:-}" ]]; then
     local log
     for log in "$work"/*.log; do
@@ -224,6 +228,28 @@ done
 [[ "$recovered_cycle" != "$failed_cycle" ]] || { echo "daemon did not recover after removing the duplicate pair" >&2; exit 1; }
 run_command "$work/validate-recovered-656.json" '{"mode":"validate"}'
 node -e 'const r = require(process.argv[1]); if (r.exit_code !== 0 || r.failure_class !== "success") throw Error("tree not clean after A18 cleanup");' "$work/validate-recovered-656.json"
+
+# Hold this host's daemon past the bounded wait. A timeout must not promote
+# the cached clean result, and the eventual rewrite must still be consumed.
+paused_daemon="$(pgrep -P "$editor_pid" -f 'validate --input content .*--watch')"
+kill -STOP "$paused_daemon"
+create_file "$work/delayed.json" '{"path":"content/delayed.md","content":"[[missing-page]]\n"}'
+run_command "$work/timed-out.json" '{"mode":"validate"}'
+get_api "$work/pending.json" '/api/validate-state'
+kill -CONT "$paused_daemon"
+paused_daemon=""
+node -e '
+  const r = require(process.argv[1]), s = require(process.argv[2]);
+  if (r.failure_class !== "terminated" || r.exit_code !== null || r.problems[0]?.origin !== "process")
+    throw Error("cached validation served after the wait expired: " + r.failure_class);
+  if (s.state !== "running" || s.failure_class !== null || s.problems_count !== 0)
+    throw Error("validate-state advertised an obsolete report");
+' "$work/timed-out.json" "$work/pending.json"
+run_command "$work/delayed-result.json" '{"mode":"validate"}'
+node -e 'if (!require(process.argv[1]).problems.some(p => p.code === "EREFERENCEMISSING")) throw Error("lost delayed report")' "$work/delayed-result.json"
+post_api "$work/removed.json" /api/files/delete '{"path":"content/delayed.md","confirmed":true}'
+run_command "$work/post-delete.json" '{"mode":"validate"}'
+node -e 'if (require(process.argv[1]).failure_class !== "success") throw Error("obsolete error after delete")' "$work/post-delete.json"
 
 # Unexpected daemon death: the next demand reports the process failure, and a
 # later demand (after the bounded backoff) restarts exactly one daemon.

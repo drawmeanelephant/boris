@@ -43,7 +43,6 @@ const max_report_bytes = 32 * 1024 * 1024;
 const poll_interval_ns: u64 = 50 * std.time.ns_per_ms;
 const initial_cycle_timeout_ns: u64 = 120 * std.time.ns_per_s;
 const max_backoff_ns: u64 = 30 * std.time.ns_per_s;
-const activity_window_ns: u64 = 3 * std.time.ns_per_s;
 const pending_cycle_wait_ns: u64 = 3 * std.time.ns_per_s;
 
 pub const Daemon = struct {
@@ -60,8 +59,6 @@ pub const Daemon = struct {
     last_term: ?std.process.Child.Term = null,
     failures: u32 = 0,
     next_spawn_allowed: i96 = 0,
-    activity_at: ?i96 = null,
-    activity_signature: ?Signature = null,
     result_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, config: Config) Daemon {
@@ -292,7 +289,7 @@ pub const Daemon = struct {
     /// Re-read the report when its signature (mtime + size) changed and
     /// re-parse it into the latest result. A torn in-place write from a
     /// mid-cycle daemon simply fails the parse and is retried on the next
-    /// poll, so `last_signature` only advances on a fully parsed report.
+    /// poll. A signature retired by noteSave cannot answer a new request.
     fn refresh(self: *Daemon) void {
         const signature = self.reportSignature() catch return;
         if (self.last_signature) |last| {
@@ -342,63 +339,29 @@ pub const Daemon = struct {
             // of serving a stale success.
             return self.failureResult(allocator);
         }
+        self.refresh();
         if (self.latest == null) {
-            const deadline = self.nowNs() + initial_cycle_timeout_ns;
+            const wait_ns = if (self.last_signature == null) initial_cycle_timeout_ns else pending_cycle_wait_ns;
+            const deadline = self.nowNs() + wait_ns;
             while (self.nowNs() < deadline) {
-                self.poll();
-                if (self.child == null) {
-                    // The daemon died while starting (crash loop): report the
-                    // reaped term instead of respawning mid-request.
-                    return self.failureResult(allocator);
-                }
-                self.refresh();
-                if (self.latest != null) break;
                 Io.sleep(self.io, .{ .nanoseconds = poll_interval_ns }, .awake) catch {};
-            }
-        } else if (self.hasPendingCycle()) {
-            // A save / create / rename / delete landed recently and the daemon
-            // has not yet rewritten the report past it: wait (bounded) for that
-            // cycle so the demand answers from after the change, never before.
-            const deadline = self.nowNs() + pending_cycle_wait_ns;
-            while (self.nowNs() < deadline) {
                 self.poll();
                 if (self.child == null) return self.failureResult(allocator);
                 self.refresh();
-                if (!self.hasPendingCycle()) break;
-                Io.sleep(self.io, .{ .nanoseconds = poll_interval_ns }, .awake) catch {};
+                if (self.latest != null) break;
             }
-        } else {
-            self.refresh();
         }
         if (self.latest) |result| return result.*;
         return self.failureResult(allocator);
     }
 
-    /// Record that the host just changed the tree (save/create/rename/delete).
-    /// The timestamp and the report signature at this moment let a later
-    /// validate demand distinguish "a cycle from this change is still pending"
-    /// (wait for it) from "the cycle already finished" (answer immediately).
+    /// Retire the cached result and any newer, unread report already on disk.
+    /// The deadline bounds a request, not the lifetime of this invalidation.
     pub fn noteSave(self: *Daemon) void {
-        self.activity_at = self.nowNs();
-        self.activity_signature = self.reportSignature() catch null;
-    }
-
-    fn hasPendingCycle(self: *Daemon) bool {
-        const activity = self.activity_at orelse return false;
-        if (self.nowNs() - activity > activity_window_ns) return false;
-        const at = self.activity_signature;
-        if (self.last_signature) |last| {
-            if (at) |saved| {
-                return last.mtime.nanoseconds == saved.mtime.nanoseconds and last.size == saved.size;
-            }
-            const current = self.reportSignature() catch null;
-            if (current == null) return true;
-            return last.mtime.nanoseconds != current.?.mtime.nanoseconds or last.size != current.?.size;
-        }
-        const current = self.reportSignature() catch null;
-        if (at == null) return current == null;
-        if (current == null) return true;
-        return current.?.mtime.nanoseconds == at.?.mtime.nanoseconds and current.?.size == at.?.size;
+        if (self.last_signature == null) return;
+        self.last_signature = self.reportSignature() catch self.last_signature;
+        self.latest = null;
+        if (self.state != .stale) self.state = .running;
     }
 
     /// Read-only validation state for the shell. Polls liveness and refreshes
@@ -419,8 +382,8 @@ pub const Daemon = struct {
         self.refresh();
         const failure_class: ?[]const u8 = if (self.latest) |result| @tagName(result.failure_class) else null;
         const problems_count: usize = if (self.latest) |result| result.problems.len else 0;
-        const report_age_ms: ?u64 = if (self.last_signature) |signature|
-            reportAgeMs(Io.Timestamp.now(self.io, .real).nanoseconds, signature.mtime.nanoseconds)
+        const report_age_ms: ?u64 = if (self.latest != null)
+            reportAgeMs(Io.Timestamp.now(self.io, .real).nanoseconds, self.last_signature.?.mtime.nanoseconds)
         else
             null;
         return std.json.Stringify.valueAlloc(allocator, .{
@@ -433,7 +396,7 @@ pub const Daemon = struct {
         }, .{});
     }
 
-    /// Synthesized process-failure result for a daemon that is not running.
+    /// Process failure for a missed deadline or a daemon that is not running.
     /// The reaped exit term, when present, preserves the compiler's contracted
     /// exit-code convention (so a daemon that died of unrecoverable I/O still
     /// reports exit 3 / failure class io).
@@ -454,7 +417,9 @@ pub const Daemon = struct {
             .exited => |code| code,
             else => null,
         } else null;
-        const message = if (term != null)
+        const message = if (self.child != null)
+            "Timed out waiting for a new validation report. Boris is still running. Retry Validate project if the report does not refresh."
+        else if (term != null)
             "Boris validation daemon stopped and is restarting with backoff."
         else
             "Boris validation daemon could not be started; the one-shot validate fallback is unavailable.";
@@ -570,7 +535,7 @@ test "report signatures advance on rewrite and not on identical reads" {
     try std.testing.expect(second.mtime.nanoseconds != first.mtime.nanoseconds or second.size != first.size);
 }
 
-test "noteSave marks a pending cycle until the report advances past it" {
+test "noteSave retires an unread report as well as the cached result" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var temp = std.testing.tmpDir(.{});
@@ -586,25 +551,23 @@ test "noteSave marks a pending cycle until the report advances past it" {
     });
     defer daemon.deinit();
 
-    // No report yet: a note keeps the cycle pending until a report appears.
-    daemon.noteSave();
-    try std.testing.expect(daemon.hasPendingCycle());
-
+    daemon.compiler_id = try gpa.dupe(u8, "boris/test");
+    const report =
+        \\{"schemaVersion":"html-build-report-0.2.0","compilerId":"boris/test","ok":true,"contentRoot":"content","outDir":"dist","errorCount":0,"diagnostics":[]}
+    ;
     try temp.dir.createDir(io, ".boris", .default_dir);
-    try temp.dir.writeFile(io, .{ .sub_path = ".boris/html-build-report.json", .data = "{\"ok\":true}" });
+    try temp.dir.writeFile(io, .{ .sub_path = ".boris/html-build-report.json", .data = report });
+    daemon.refresh();
+    try std.testing.expect(daemon.latest != null);
+    try temp.dir.writeFile(io, .{ .sub_path = ".boris/html-build-report.json", .data = report ++ "\n" });
     daemon.noteSave();
-
-    // Same report content read back is not a new cycle: still pending.
-    try std.testing.expect(daemon.hasPendingCycle());
-
-    // A rewrite past the note clears the pending state.
-    Io.sleep(io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
-    try temp.dir.writeFile(io, .{ .sub_path = ".boris/html-build-report.json", .data = "{\"ok\":false,\"extra\":1}" });
-    try std.testing.expect(!daemon.hasPendingCycle());
-
-    // A change older than the activity window is never pending.
-    daemon.activity_at = daemon.nowNs() - activity_window_ns - 1;
-    try std.testing.expect(!daemon.hasPendingCycle());
+    daemon.refresh();
+    try std.testing.expect(daemon.latest == null);
+    try std.testing.expectEqual(@as(u64, 1), daemon.cycle);
+    try temp.dir.writeFile(io, .{ .sub_path = ".boris/html-build-report.json", .data = report ++ "\n\n" });
+    daemon.refresh();
+    try std.testing.expect(daemon.latest != null);
+    try std.testing.expectEqual(@as(u64, 2), daemon.cycle);
 }
 
 test "backoff grows geometrically and caps at 30 seconds" {
@@ -691,19 +654,17 @@ test "torn report rewrite preserves the last valid result and stateJson" {
     try std.testing.expect(std.mem.indexOf(u8, failed_json, "\"failure_class\":\"content\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, failed_json, "\"problems_count\":1") != null);
 
-    // Torn write after a failed cycle with diagnostics also keeps the cached
-    // problems slice valid and does not prematurely clear a pending post-save cycle.
+    // A torn write must not bring back diagnostics retired by the save.
     daemon.noteSave();
-    try std.testing.expect(daemon.hasPendingCycle());
+    try std.testing.expect(daemon.latest == null);
     Io.sleep(io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
     try temp.dir.writeFile(io, .{ .sub_path = ".boris/html-build-report.json", .data = "" });
     const torn_after_fail_json = try daemon.stateJson(gpa);
     defer gpa.free(torn_after_fail_json);
     try std.testing.expectEqual(@as(u64, 2), daemon.cycle);
-    try std.testing.expect(std.mem.indexOf(u8, torn_after_fail_json, "\"failure_class\":\"content\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, torn_after_fail_json, "\"problems_count\":1") != null);
-    try std.testing.expectEqualStrings("EDUPLICATEID", daemon.latest.?.problems[0].code.?);
-    try std.testing.expect(daemon.hasPendingCycle());
+    try std.testing.expect(std.mem.indexOf(u8, torn_after_fail_json, "\"failure_class\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, torn_after_fail_json, "\"problems_count\":0") != null);
+    try std.testing.expect(daemon.latest == null);
 
     // Completing the rewrite clears the pending cycle and updates `latest`.
     Io.sleep(io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
@@ -712,5 +673,5 @@ test "torn report rewrite preserves the last valid result and stateJson" {
     defer gpa.free(recovered_json);
     try std.testing.expectEqual(@as(u64, 3), daemon.cycle);
     try std.testing.expectEqual(State.success, daemon.state);
-    try std.testing.expect(!daemon.hasPendingCycle());
+    try std.testing.expect(daemon.latest != null);
 }

@@ -277,6 +277,9 @@ and what is a deliberate non-goal. The developer copy lives in the
 root. They respect the starter's theme, layout rules, and input format.
 Validation runs once per request. Without a profile, both commands use
 `content/` and the default theme, and validation uses the daemon when available.
+While Problems shows a validation report, the editor refreshes it when you
+save, create, rename, or delete a file. If the refresh fails, run **Validate
+project** again.
 
 | Button | Boris command | Status | Reads |
 |---|---|---|---|
@@ -289,7 +292,7 @@ Validation runs once per request. Without a profile, both commands use
 | Scale recipe | `boris recipe-scale --input content --id ID --factor FACTOR` | done | stdout `boris-recipe-scale` |
 | Export graph | `boris graph --input content --format mermaid\|dot` | done | stdout Mermaid or DOT |
 | Verify proof | `boris proof verify --html-dir dist` | done | contracted stderr verdict |
-| Watch daemon | `boris watch --input content --html-dir dist --watch-json` | partial | NDJSON event stream |
+| Watch daemon | `boris watch --profile boris.json --watch-json` or `boris watch --input content --html-dir dist --watch-json` | partial | NDJSON event stream |
 | IR / RAG / context / llms / rss / sitemap | — | missing | stay on the CLI |
 | `standard-site *` / `nostr *` publish or login | — | non-goal | no secrets, no deploy |
 | `init`, full build flag matrix, `watch --serve` | — | non-goal | `watch --serve` is the compiler-owned server |
@@ -329,7 +332,8 @@ displayed as Boris-owned facts — the editor never infers either.
 ## Live preview
 
 Preview serves the **committed `dist/` output** from a separate local origin.
-When you save, the editor requests an incremental build. For a starter with
+When you save, create, rename, or delete a file, the editor requests an
+incremental build. For a starter with
 `boris.json`, the build command is:
 
 ```text
@@ -341,7 +345,11 @@ elsewhere, use **Build HTML** to build those outputs. Preview will not mark
 an older `dist/` page as current. Without a profile, preview builds
 `content/` into `dist/` using the default layout.
 
-You can also trigger it with the **Rebuild preview** button. The UI reports
+Watch reads the project profile at startup. Restart Watch after changing
+`boris.json`. While Watch runs, it owns the HTML output. Stop Watch before
+using **Build HTML** or **Rebuild preview**.
+
+You can also trigger a build with **Rebuild preview**. The UI reports
 `idle`, `running`, `success`, `failed`, and `stale` distinctly. If
 `dist/index.html` already exists when the editor starts, preview is `stale`
 with that content in the iframe rather than an empty idle pane. Boris's staged
@@ -352,8 +360,8 @@ behavior.
 
 `boris watch --serve` is the compiler-owned loopback server with automatic
 browser reload; the editor preview is the authoring-side counterpart: it
-serves the committed `dist/` output and rebuilds only on explicit save or the
-button, and failures show bounded Boris stderr and say so. There is no HMR,
+serves the committed `dist/` output and rebuilds after file changes in the
+editor or on request. Failures show bounded Boris stderr. There is no HMR,
 CSS injection, watcher, or typing-triggered build.
 
 ---
