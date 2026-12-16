@@ -455,7 +455,8 @@ stale and requests a build. Authors can also use **Rebuild preview**.
 file. The host takes the source and output paths from the incremental
 manifest, not the filename or a previous graph. If no route is available,
 the pane explains why it opens the homepage. **Browse site** returns to
-the homepage. The width controls follow the frame. At a fixed width,
+the homepage. Preview follows a renamed page and returns to site browsing
+when that page is deleted. The width controls follow the frame. At a fixed width,
 **Focus preview** returns keyboard focus to the scrollable region.
 The host never watches or renders source,
 and its preview origin terminates with the editor process.

@@ -580,6 +580,29 @@ test('Preview this page uses the compiler route, follows rename and separates si
   await expect(page.locator('#source-editor')).toHaveValue('Unsaved');
 });
 
+test('deleting the previewed page returns to site browsing even if its path is reused (#1284)', async ({ page }) => {
+  const path = 'content/notes/trip.md';
+  const current = {
+    phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test',
+    routes: [{ source_path: path, entity_id: 'trip', output_path: 'trip.html' }]
+  };
+  await installApi(page, {
+    files: [{ path }], lastOpen: path, previewState: current,
+    previewRebuilds: [{ ...current, generation: 2, routes: [] }, { ...current, generation: 3 }]
+  });
+  const frame = page.getByTitle('Boris site preview');
+  await page.getByRole('button', { name: 'Preview this page' }).click();
+  await expect(frame).toHaveAttribute('src', /\/trip\.html\?/);
+  await page.getByRole('button', { name: 'Delete file', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Delete file' }).getByRole('button', { name: /Delete content/ }).click();
+  await expect(frame).toHaveAttribute('src', 'https://preview.invalid/?token=test&generation=2');
+  await expect(page.locator('#preview')).not.toContainText(path);
+  await page.getByRole('button', { name: 'Create file', exact: true }).click();
+  await page.getByRole('textbox', { name: 'New file path' }).fill(path);
+  await page.keyboard.press('Enter');
+  await expect(frame).toHaveAttribute('src', 'https://preview.invalid/?token=test&generation=3');
+});
+
 test('Create file path errors stay inside the dialog (#973)', async ({ page }) => {
   await installApi(page);
   let createRequests = 0;

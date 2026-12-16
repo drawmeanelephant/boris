@@ -409,7 +409,7 @@
         } else {
           const gone = buffer.activePath;
           stopRecoveryTimer();
-          resetBuffer();
+          closeDeletedPage(gone);
           buffer.editorStatus = `${gone} was deleted outside the editor.`;
         }
         return;
@@ -534,11 +534,16 @@
     conflictDialog.close();
   }
 
+  function closeDeletedPage(path: string) {
+    if (preview.destination.source === path) preview.destination = { source: null };
+    resetBuffer();
+  }
+
   async function discardDeletedBuffer() {
     const discardedPath = buffer.activePath;
     await clearRecovery(discardedPath);
     stopRecoveryTimer();
-    resetBuffer();
+    closeDeletedPage(discardedPath);
     buffer.deletedConflict = false;
     dialogs.skipFocusRestore = true;
     conflictDialog.close();
@@ -812,7 +817,7 @@
     if (result.response.ok) {
       dialogs.skipFocusRestore = true;
       deleteDialog.close();
-      resetBuffer();
+      closeDeletedPage(path);
       const listed = await refreshAfterFileChange();
       if (!listed) forgetFile(path);
       buffer.editorStatus = listed
