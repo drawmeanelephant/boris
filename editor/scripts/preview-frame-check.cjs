@@ -49,7 +49,7 @@ const { chromium } = require('playwright');
     await other.goto(appUrl);
     await other.getByRole('button', { name: 'content/notes/trip.md', exact: true }).click();
     await other.getByRole('textbox', { name: 'Source for content/notes/trip.md' })
-      .fill('---\nid: travel/moved\ntitle: Moved\n---\n\n# Moved\n');
+      .fill('---\nid: travel/{city}\ntitle: Moved\n---\n\n# Moved\n');
     const rebuilt = other.waitForResponse('**/api/preview/rebuild');
     await other.getByRole('button', { name: 'Save file', exact: true }).click();
     if ((await (await rebuilt).json()).phase !== 'success') throw new Error('second tab failed to rebuild');

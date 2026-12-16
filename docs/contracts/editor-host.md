@@ -720,8 +720,10 @@ that serves **only** the committed `dist/` bytes.
   origin. The query form exists because iframe subresources cannot carry
   the launch fragment. Every preview response, including refusals, sets
   `Referrer-Policy: no-referrer`.
-- The preview origin accepts percent escapes only for non-ASCII bytes of
-  valid UTF-8 page names. Decoded relative paths reject a leading `/`, `\`,
+- The preview origin accepts percent escapes for non-ASCII bytes of valid
+  UTF-8 page names and the punctuation browsers encode in URL paths
+  (double quote, angle brackets, caret, backtick and braces). Other ASCII
+  escapes are refused. Decoded relative paths reject a leading `/`, `\`,
   `%`, NUL, empty segments, `.` and `..`. `dist/` is opened without following symlinks, and
   files are read with a 32 MiB ceiling. Missing files are `404`; there is no
   directory listing and no other tree is reachable.

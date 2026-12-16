@@ -378,8 +378,8 @@ fn validOrigin(origin_optional: ?[]const u8, port: u16) bool {
     return std.ascii.eqlIgnoreCase(origin, std.fmt.bufPrint(&a, "http://127.0.0.1:{d}", .{port}) catch return false) or std.ascii.eqlIgnoreCase(origin, std.fmt.bufPrint(&b, "http://localhost:{d}", .{port}) catch return false);
 }
 
-// Browsers serialize Unicode page names as UTF-8 escapes. Only decode
-// non-ASCII bytes; separators, dots and other ASCII must remain literal.
+// Accept UTF-8 and the punctuation browsers escape in URL pathnames.
+// Separators, dots and other structural characters must remain literal.
 fn previewPath(target: []const u8, buffer: []u8) ?[]const u8 {
     if (std.mem.eql(u8, target, "/")) return "index.html";
     if (!std.mem.startsWith(u8, target, "/")) return null;
@@ -387,7 +387,10 @@ fn previewPath(target: []const u8, buffer: []u8) ?[]const u8 {
     if (path.len > buffer.len) return null;
     for (path, 0..) |byte, i| {
         if (byte != '%') continue;
-        if (path.len - i < 3 or !std.ascii.isHex(path[i + 1]) or !std.ascii.isHex(path[i + 2]) or path[i + 1] < '8') return null;
+        if (path.len - i < 3) return null;
+        var escaped: [1]u8 = undefined;
+        _ = std.fmt.hexToBytes(&escaped, path[i + 1 ..][0..2]) catch return null;
+        if (escaped[0] < 0x80 and std.mem.indexOfScalar(u8, "\"<>^`{}", escaped[0]) == null) return null;
     }
     const decoded = std.Uri.percentDecodeBackwards(buffer[0..path.len], path);
     return if (safePath(decoded) and std.unicode.utf8ValidateSlice(decoded)) decoded else null;
@@ -417,6 +420,15 @@ test "preview authorization and path guards are exact" {
     try std.testing.expect(safePath("guides/start.html"));
     try std.testing.expect(!safePath("guides/../secret"));
     try std.testing.expect(!safePath("%2e%2e/secret"));
+}
+
+test "preview accepts browser-encoded page punctuation without decoding arbitrary ASCII" {
+    var buffer: [128]u8 = undefined;
+    const path = previewPath("/api/%7Bslug%7d/%22%3C%3E%5E%60.html", &buffer) orelse return error.InvalidPath;
+    try std.testing.expectEqualStrings("api/{slug}/\"<>^`.html", path);
+    for ([_][]const u8{ "/%2e", "/%2F", "/%5c", "/%25", "/%00", "/%41", "/%ff", "/%7", "/%ZZ" }) |invalid| {
+        try std.testing.expect(previewPath(invalid, &buffer) == null);
+    }
 }
 
 test "stale_reason names the earlier build at startup and the failed rebuild after one" {
