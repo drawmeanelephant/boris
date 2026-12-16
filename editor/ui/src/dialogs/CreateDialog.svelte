@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { dialogs } from '../lib/state/dialogs.svelte';
   import { graph } from '../lib/state/graph.svelte';
   import { preview } from '../lib/state/preview.svelte';
@@ -21,6 +22,7 @@
   } = $props();
 
   const page = $derived(dialogs.page);
+  let parentPicker = $state<HTMLSelectElement>();
   const parents = $derived(preview.data?.phase === 'success' && preview.data.routes
     ? preview.data.routes.map(route => ({ id: route.entity_id, title: null }))
     : graph.payload?.graph?.nodes ?? []);
@@ -57,7 +59,7 @@
       <label for="page-title">Title</label>
       <input id="page-title" value={page.title} oninput={event => updateTitle(event.currentTarget.value)} />
       <label for="page-parent">Parent (optional)</label>
-      <select id="page-parent" bind:value={page.parent}>
+      <select id="page-parent" bind:this={parentPicker} bind:value={page.parent}>
         <option value="">No parent</option>
         {#each parents as parent}
           <option value={parent.id}>{parent.title ? `${parent.title} (${parent.id})` : parent.id}</option>
@@ -65,8 +67,12 @@
       </select>
       {#if !parents.length}
         <button type="button" class="compact" disabled={problems.running} onclick={async () => {
+          const current = page;
           await onLoadParents();
-          if (!parents.length && page) dialogs.createError = 'Could not load parents. Check Problems or create a page without a parent.';
+          await tick();
+          if (!dialog?.open || current !== page) return;
+          if (!parents.length) dialogs.createError = 'Could not load parents. Check Problems or create a page without a parent.';
+          else if (document.activeElement === document.body) parentPicker?.focus();
         }}>Load parents from Boris</button>
       {/if}
     {:else}

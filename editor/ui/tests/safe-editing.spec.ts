@@ -532,8 +532,9 @@ test('New page preserves a custom path and parent on collision, then hands off t
   await open.press('Enter');
   await title.fill('Kyoto notes');
   await expect(path).toHaveValue('content/kyoto-notes.md');
-  await page.getByRole('button', { name: 'Load parents from Boris' }).click();
+  await page.getByRole('button', { name: 'Load parents from Boris' }).press('Enter');
   const parent = page.locator('#page-parent');
+  await expect(parent).toBeFocused();
   await parent.selectOption('index');
   await path.fill('content/index.md');
   await title.fill('Kyoto');
@@ -549,6 +550,20 @@ test('New page preserves a custom path and parent on collision, then hands off t
   await page.keyboard.type('Morning.');
   await expect(source).toHaveValue('---\ntitle: Kyoto\nparent: index\n---\n\n# Kyoto\n\nMorning.');
   expect(writes).toBe(2);
+});
+
+test('saving keeps the caret readout and highlight on the insertion line', async ({ page }) => {
+  await installApi(page);
+  const source = page.locator('#source-editor');
+  await source.fill('An opening.\nA second line.');
+  await source.press('ArrowLeft');
+  await expect(page.locator('.source-caret')).toHaveText('Line 2, column 14');
+  await source.press('Control+s');
+  await expect(page.locator('.editing-status')).toContainText('Saved content/index.md');
+  await expect(page.locator('.source-caret')).toHaveText('Line 2, column 14');
+  await expect(page.locator('.source-gutter-line.current')).toHaveText('2');
+  await page.keyboard.type(' here');
+  await expect(source).toHaveValue('An opening.\nA second line here.');
 });
 
 test('Preview this page uses the compiler route, follows rename and separates site browsing (#1284)', async ({ page }) => {

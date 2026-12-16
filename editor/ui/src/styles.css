@@ -268,9 +268,8 @@ button.primary kbd { background: var(--kbd-on-accent-bg); border-color: transpar
 .disclosure ul { margin: var(--space-1) 0 0; padding-left: var(--space-5); }
 
 /* Cards: a top-level pane, and a sub-pane nested inside one. */
-section {
-  /* #941 C: a landed section sits just below the sticky nav instead of
-     flush under it; the JS-measured var keeps the offset honest. */
+/* Section jumps and native keyboard focus both need to clear the sticky nav. */
+section, #workspace :is(a, button, input, select, textarea, summary, [tabindex]) {
   scroll-margin-top: calc(var(--section-nav-h, 3.25rem) + 0.75rem);
 }
 .pane {

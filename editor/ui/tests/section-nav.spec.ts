@@ -418,6 +418,19 @@ for (const width of [1280, 390]) {
   });
 }
 
+test('reverse tabbing from Source keeps Preview this page below the sticky phone nav (#1286)', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installApi(page);
+  const source = page.locator('#source-editor');
+  await source.focus();
+  const button = page.getByRole('button', { name: 'Preview this page' });
+  await button.evaluate(el => window.scrollBy(0, el.getBoundingClientRect().top + 12));
+  await page.keyboard.press('Shift+Tab');
+  await expect(button).toBeFocused();
+  await expect.poll(() => button.evaluate(el => el.getBoundingClientRect().top
+    - document.querySelector('.section-nav')!.getBoundingClientRect().bottom)).toBeGreaterThan(0);
+});
+
 test('nav target ids are unique in both pane states', async ({ page }) => {
   await installApi(page);
   const ids = ['project', 'source', 'graph', 'publication', 'problems', 'preview', 'watch'];

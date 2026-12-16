@@ -47,7 +47,7 @@ export function loadBuffer(next: BufferResponse, status: string) {
   buffer.undoStack = [];
   buffer.redoStack = [];
   breakUndoChunk();
-  buffer.cursor = { line: 1, column: 1 };
+  if (next.status !== 'saved') buffer.cursor = { line: 1, column: 1 };
   buffer.editorStatus = status;
 }
 
