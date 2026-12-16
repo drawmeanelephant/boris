@@ -507,9 +507,15 @@ permanent ownership marker for bytes it never proved it owned.
 
 Manifest entry shape (deterministic field order; entries follow PageDb order):
 
+`source_path` is the content-root-relative path from PageDb. This additive
+field connects a source to its rendered route even when `id` overrides the
+filename. It is not a cache key or deletion authority. Older v7 entries
+without the field remain readable and gain it on the next incremental build.
+
 ```json
 {
   "entity_id": "guides/intro",
+  "source_path": "guides/intro.md",
   "fingerprint": "<64 hex chars>",
   "output_path": "guides/intro.html",
   "selected_layout": "layouts/main.html",
