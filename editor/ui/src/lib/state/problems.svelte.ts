@@ -25,6 +25,7 @@ export const problems = $state({
   impactId: '',
   copiedPacketKey: '',
   validateState: null as ValidateState | null,
+  validationOutdated: false,
   lastValidateCycle: -1,
   scaleFactor: '',
   scaleView: null as RecipeScaleView | null
@@ -43,6 +44,9 @@ export function problemGroups(): ProblemGroup[] {
 // problem list. `clean` marks a claim about a completed report, which is
 // what earns the dirty-buffer caveat.
 export function problemsNotice(): { text: string; clean: boolean } {
+  if (problems.validationOutdated) {
+    return { text: 'Files changed since the last validation report.', clean: false };
+  }
   const results = problems.result?.problems ?? [];
   if (results.length > 0) return { text: '', clean: false };
   if (problems.result && problems.result.mode !== 'validate') return { text: '', clean: false };
@@ -162,12 +166,26 @@ async function watchValidateState() {
 }
 
 let saveRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+let requestId = 0;
 
-// A successful save is the highest-signal moment for validation feedback:
-// fire the existing cycle-aware refresh on a short trailing debounce so
-// rapid saves coalesce, instead of waiting for the next 1 s poll tick (#656).
-export function scheduleValidateRefresh() {
-  if (saveRefreshTimer) clearTimeout(saveRefreshTimer);
+// Manual commands take precedence over scheduled or in-flight refreshes.
+export function beginCommand() {
+  clearTimeout(saveRefreshTimer);
+  const id = ++requestId;
+  return () => id === requestId;
+}
+
+export function filesChangedSinceValidation() {
+  if (problems.result?.mode === 'validate' || problems.runningMode === 'validate') {
+    problems.validationOutdated = true;
+    problems.result = null;
+    problems.status = 'Refreshing validation for the saved files…';
+  }
+  // One-shot projects opt in by running Validate. Never replace the result
+  // of another command with a background one-shot validation.
+  if (!connection.validateDaemon && !problems.validationOutdated) return;
+  ++requestId;
+  clearTimeout(saveRefreshTimer);
   saveRefreshTimer = setTimeout(() => {
     saveRefreshTimer = undefined;
     void refreshValidate();
@@ -177,14 +195,25 @@ export function scheduleValidateRefresh() {
 // Honest state naming for the problems surface (#654): the daemon reports
 // idle/running/success/failed/stale, and the shell names exactly what the
 // validate-state payload says — never a fabricated mid-cycle state.
-export async function refreshValidate() {
+async function refreshValidate() {
+  if (problems.running && (problems.runningMode !== 'validate' || !problems.validationOutdated)) return;
+  const current = beginCommand();
   const started = Date.now();
   const result = await api<CommandResult>('/api/commands/run', {
     method: 'POST',
     body: JSON.stringify({ mode: 'validate' })
   });
-  if (!result.response.ok) return;
+  if (!current()) return;
+  if (!result.response.ok) {
+    if (problems.validationOutdated) {
+      problems.runError = true;
+      problems.status = 'Validation could not refresh. Run Validate project to try again.';
+    }
+    return;
+  }
   problems.result = result.data as CommandResult;
+  problems.validationOutdated = false;
   problems.runError = false;
-  problems.status = `Validation updated from the daemon: ${failureLabel(problems.result.failure_class, problems.result.exit_code)}. (${elapsedLabel(started)})`;
+  const label = connection.validateDaemon ? 'Validation updated from the daemon' : 'Validation updated';
+  problems.status = `${label}: ${failureLabel(problems.result.failure_class, problems.result.exit_code)}. (${elapsedLabel(started)})`;
 }

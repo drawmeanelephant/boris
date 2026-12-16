@@ -312,7 +312,7 @@ export function stateTone(state: 'idle' | 'running' | 'success' | 'failed' | 'st
 }
 
 // `stale` covers two host facts, named by `stale_reason`: output from an
-// earlier build at startup and a failed rebuild that kept the last valid tree.
+// earlier build and a failed rebuild that kept the last valid tree.
 // Only the second is a failure, so only it reads as one. A host without the
 // field leaves the exit code to tell them apart (null → earlier build).
 export function previewTone(state: Pick<PreviewState, 'phase' | 'exit_code' | 'stale_reason'> | null): Tone {

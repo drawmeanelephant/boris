@@ -371,11 +371,10 @@ per-cycle outcomes map to the same convention as the one-shot exit codes
   `noteSave()`; a validate demand that lands within 3 s of one waits (bounded,
   also 3 s) for the daemon's save-triggered cycle to rewrite the report past
   it, so a manual *Validate project* right after a save never answers from
-  before the save. On the shell side a successful save fires the existing
-  cycle-aware refresh on a 300 ms trailing debounce (rapid saves coalesce),
-  so the problems surface follows the newest save instead of waiting for the
-  next poll tick. No pending cycle → zero added latency; one-shot fallback is
-  untouched (no daemon → no note, no wait, no save-triggered refresh).
+  before the save. The shell retires the previous validation report on all
+  four changes and refreshes it after 300 ms without another change. One-shot
+  projects refresh only when validation is the active result or request.
+  A late response cannot restore an obsolete report.
 - **Fallback.** With a pre-daemon compiler (or a refused `--watch`), behavior
   is byte-identical to the one-shot path: the daemon never spawns, and every
   validate request runs `boris validate` once with the bounded 120 s timeout.
@@ -443,15 +442,16 @@ worth keeping a second server — is **open work**. `AGENTS.md` treats the
 compiler's live server as *the* dev server and says not to invent a second one,
 so delegation is the default answer until the posture argument is written down.
 
-An explicit successful save requests that build; authors can also use the
-visibly named Rebuild preview button. The host never watches or renders source,
+Saving, creating, renaming, or deleting a file marks a successful preview
+stale and requests a build. Authors can also use **Rebuild preview**.
+The host never watches or renders source,
 and its preview origin terminates with the editor process.
 
 The UI reports idle, running, success, failed, and stale distinctly. If an
 existing `dist/index.html` is present at startup, it remains `stale` and the
 banner says that the output is from an earlier build; use **Rebuild preview**
 to refresh it. The host names which `stale` it means in `stale_reason`: that
-startup `earlier_build` reads as a warning, and a `failed_rebuild` (a rebuild
+`earlier_build` at startup or after a file change reads as a warning, and a `failed_rebuild` (a rebuild
 that failed, timed out, or could not run, and kept the last valid tree) reads
 as a failure, because it is one. Against an older host without the field, the
 shell falls back to the exit code: none reads as a warning, non-zero as a

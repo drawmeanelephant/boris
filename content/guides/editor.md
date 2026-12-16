@@ -277,6 +277,9 @@ and what is a deliberate non-goal. The developer copy lives in the
 root. They respect the starter's theme, layout rules, and input format.
 Validation runs once per request. Without a profile, both commands use
 `content/` and the default theme, and validation uses the daemon when available.
+While Problems shows a validation report, the editor refreshes it when you
+save, create, rename, or delete a file. If the refresh fails, run **Validate
+project** again.
 
 | Button | Boris command | Status | Reads |
 |---|---|---|---|
@@ -329,7 +332,8 @@ displayed as Boris-owned facts — the editor never infers either.
 ## Live preview
 
 Preview serves the **committed `dist/` output** from a separate local origin.
-When you save, the editor requests an incremental build. For a starter with
+When you save, create, rename, or delete a file, the editor requests an
+incremental build. For a starter with
 `boris.json`, the build command is:
 
 ```text
@@ -352,8 +356,8 @@ behavior.
 
 `boris watch --serve` is the compiler-owned loopback server with automatic
 browser reload; the editor preview is the authoring-side counterpart: it
-serves the committed `dist/` output and rebuilds only on explicit save or the
-button, and failures show bounded Boris stderr and say so. There is no HMR,
+serves the committed `dist/` output and rebuilds after file changes in the
+editor or on request. Failures show bounded Boris stderr. There is no HMR,
 CSS injection, watcher, or typing-triggered build.
 
 ---

@@ -334,6 +334,11 @@ fn serveFileOpen(io: Io, allocator: std.mem.Allocator, request: *http.Server.Req
     return respondBuffer(allocator, request, .ok, "opened", parsed.value.path, buffer);
 }
 
+fn noteFileChange(config: Config) void {
+    config.daemon.noteSave();
+    config.preview.noteFileChange();
+}
+
 fn serveFileSave(io: Io, allocator: std.mem.Allocator, request: *http.Server.Request, config: Config) !void {
     const body = readJsonBody(allocator, request) catch |err| return respondApiError(request, err);
     defer allocator.free(body);
@@ -354,9 +359,7 @@ fn serveFileSave(io: Io, allocator: std.mem.Allocator, request: *http.Server.Req
             recovery.clear(io, config.state_root, parsed.value.path) catch |err| {
                 std.log.warn("could not clear recovery snapshot after save: {s}", .{@errorName(err)});
             };
-            // The daemon re-validates on its own debounce; remembering this
-            // change lets a validate demand wait for that cycle (#656).
-            config.daemon.noteSave();
+            noteFileChange(config);
             return respondBuffer(allocator, request, .ok, "saved", parsed.value.path, buffer);
         },
         .conflict => |buffer| return respondBuffer(allocator, request, .conflict, "conflict", parsed.value.path, buffer),
@@ -371,7 +374,7 @@ fn serveFileCreate(io: Io, allocator: std.mem.Allocator, request: *http.Server.R
     defer parsed.deinit();
     var buffer = file_api.create(allocator, io, config.project_root, parsed.value.path, parsed.value.content) catch |err| return respondApiError(request, err);
     defer buffer.deinit(allocator);
-    config.daemon.noteSave();
+    noteFileChange(config);
     rememberLastOpen(allocator, io, config, parsed.value.path);
     return respondBuffer(allocator, request, .created, "created", parsed.value.path, buffer);
 }
@@ -386,7 +389,7 @@ fn serveFileRename(io: Io, allocator: std.mem.Allocator, request: *http.Server.R
         std.log.warn("could not clear recovery snapshot after rename: {s}", .{@errorName(err)});
     };
     rememberLastOpen(allocator, io, config, parsed.value.new_path);
-    config.daemon.noteSave();
+    noteFileChange(config);
     const bytes = try std.json.Stringify.valueAlloc(allocator, .{ .status = "renamed", .path = parsed.value.new_path }, .{});
     defer allocator.free(bytes);
     return respondJson(request, .ok, bytes);
@@ -402,7 +405,7 @@ fn serveFileDelete(io: Io, allocator: std.mem.Allocator, request: *http.Server.R
         std.log.warn("could not clear recovery snapshot after delete: {s}", .{@errorName(err)});
     };
     forgetLastOpenIfMatch(allocator, io, config, parsed.value.path);
-    config.daemon.noteSave();
+    noteFileChange(config);
     return respondJson(request, .ok, "{\"status\":\"deleted\"}");
 }
 

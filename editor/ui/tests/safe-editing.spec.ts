@@ -985,21 +985,65 @@ test('a successful save fires an immediate cycle-aware validate refresh (#656)',
   await expect(page.getByText('index.md · error · EFRONTMATTER', { exact: true })).toBeVisible();
 });
 
-test('a save does not fire a validate refresh on the one-shot path (#656)', async ({ page }) => {
-  // Default host: no daemon (validate_watch absent), so no validate-state
-  // poller runs and no save-triggered refresh may fire.
-  await installApi(page, {
-    commandByCall: [
-      commandResult('validate'),
-      commandResult('validate', {
-        exit_code: 1, failure_class: 'content',
-        problems: [{
-          severity: 'error', code: 'EFRONTMATTER', message: 'Saved with a bad key.', remediation: 'Remove it.',
-          source_path: 'index.md', line: 1, column: 1, id: null, origin: 'build_report',
-          position_confidence: 'exact', packet: 'code: EFRONTMATTER'
-        }]
-      })
-    ]
+test('one-shot validation follows repairs and ignores a late report from an older save (#1281)', async ({ page }) => {
+  const broken = commandResult('validate', {
+    exit_code: 1, failure_class: 'content',
+    problems: [{
+      severity: 'error', code: 'EREFERENCEMISSING', message: 'Missing cuttingz.', remediation: 'Use cuttings.',
+      source_path: 'index.md', line: 1, column: 1, id: null, origin: 'build_report',
+      position_confidence: 'exact', packet: 'code: EREFERENCEMISSING'
+    }]
+  });
+  await installApi(page, { disk: '[[notes/cuttingz]]', commandByCall: [broken, commandResult('validate')] });
+  const source = page.getByRole('textbox', { name: 'Source for content/index.md' });
+  const save = page.getByRole('button', { name: 'Save file', exact: true });
+  const status = page.getByRole('status', { name: 'Boris command status' });
+  await page.getByRole('button', { name: 'Validate project', exact: true }).click();
+  await expect(page.locator('#problems')).toContainText('Missing cuttingz.');
+  await source.fill('[[notes/cuttings]]');
+  await save.click();
+  await expect(status).toContainText('Success');
+  await expect(page.getByText('Missing cuttingz.', { exact: true })).toHaveCount(0);
+
+  // A clean report is also obsolete on the next save. Hold the response
+  // for that edit until Boris has answered for the subsequent repair.
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/commands/run', async route => {
+    await held;
+    await route.fulfill({ json: broken });
+  }, { times: 1 });
+  const first = page.waitForRequest('**/api/commands/run');
+  await source.fill('[[notes/cuttingz]]');
+  await save.click();
+  const pending = await first;
+  await expect(page.locator('#problems .command-result')).toHaveCount(0);
+  await source.fill('[[notes/cuttings]] again');
+  await save.click();
+  await expect(status).toContainText('Success');
+  release();
+  await (await pending.response())!.finished();
+  await expect(status).toContainText('Success');
+  await expect(page.locator('#problems')).not.toContainText('Missing cuttingz.');
+});
+
+test('a failed validation refresh never borrows a successful preview result (#1281)', async ({ page }) => {
+  await installApi(page);
+  await page.getByRole('button', { name: 'Validate project', exact: true }).click();
+  await expect(page.locator('#problems .command-result')).toContainText('Success');
+  await page.route('**/api/commands/run', route => route.abort());
+  await page.locator('#source-editor').fill('[[notes/cuttingz]]');
+  await page.getByRole('button', { name: 'Save file', exact: true }).click();
+  await expect(page.locator('.preview-state')).toContainText('Preview is current');
+  await expect(page.locator('#problems .command-status')).toContainText('Run Validate project');
+  await expect(page.locator('#problems .command-result')).toHaveCount(0);
+});
+
+test('one-shot validation stays opt-in until the writer validates (#656)', async ({ page }) => {
+  await installApi(page);
+  const commands: Request[] = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/api/commands/run')) commands.push(request);
   });
 
   await page.getByRole('button', { name: 'content/index.md', exact: true }).click();
@@ -1007,10 +1051,9 @@ test('a save does not fire a validate refresh on the one-shot path (#656)', asyn
   await page.getByRole('button', { name: 'Save file', exact: true }).click();
   await expect(page.getByRole('status', { name: 'Editing status' })).toContainText('Saved content/index.md.');
 
-  // Give any (buggy) save-triggered refresh time to land; the queued failure
-  // must stay unconsumed on the one-shot path.
+  // Allow the trailing debounce to fire before checking for unwanted commands.
   await page.waitForTimeout(1200);
-  await expect(page.getByText('Saved with a bad key.', { exact: true })).toHaveCount(0);
+  expect(commands).toHaveLength(0);
 });
 
 test('the problems pane names no-report-yet and the clean newest report (#658)', async ({ page }) => {
@@ -1413,6 +1456,72 @@ test('rebuilding the preview while dirty offers Cancel and Discard & rebuild (#4
   expect(saveRequests).toBe(0);
   await expect(page.locator('.preview-state')).toContainText('Preview is current');
   await expect(page.getByTitle('Boris site preview')).toHaveAttribute('src', /generation=2/);
+});
+
+test('create, rename and delete refresh Preview without another save (#1282)', async ({ page }) => {
+  const current = { phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test' };
+  await installApi(page, {
+    previewState: current,
+    previewRebuilds: [2, 3, 4].map(generation => ({ ...current, generation }))
+  });
+  const frame = page.getByTitle('Boris site preview');
+  await page.getByRole('button', { name: 'Create file', exact: true }).click();
+  await page.getByRole('textbox', { name: 'New file path' }).fill('content/notes/trip.md');
+  await page.keyboard.press('Enter');
+  await expect(frame).toHaveAttribute('src', /generation=2/);
+  await page.getByRole('button', { name: 'Rename file', exact: true }).click();
+  await page.getByRole('textbox', { name: 'New file path' }).fill('content/notes/kyoto.md');
+  await page.keyboard.press('Enter');
+  await expect(frame).toHaveAttribute('src', /generation=3/);
+  await page.getByRole('button', { name: 'Delete file', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Delete file' }).getByRole('button', { name: /Delete content/ }).click();
+  await expect(frame).toHaveAttribute('src', /generation=4/);
+});
+
+test('a late preview success cannot hide a failed rename rebuild (#1282)', async ({ page }) => {
+  const current = { phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test' };
+  await installApi(page, {
+    previewState: current,
+    previewRebuilds: [{ ...current, phase: 'stale', stale_reason: 'failed_rebuild', message: 'Missing link after rename.' }]
+  });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/preview/rebuild', async route => {
+    await held;
+    await route.fulfill({ json: current });
+  }, { times: 1 });
+  const first = page.waitForRequest('**/api/preview/rebuild');
+  await page.getByRole('button', { name: 'Rebuild preview', exact: true }).click();
+  const pending = await first;
+  await page.getByRole('button', { name: 'Rename file', exact: true }).click();
+  await page.getByRole('textbox', { name: 'New file path' }).fill('content/notes/kyoto.md');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.preview-state')).toContainText('Missing link after rename.');
+  release();
+  await (await pending.response())!.finished();
+  await expect(page.locator('.preview-state')).toContainText('stale:');
+  await expect(page.getByTitle('Boris site preview')).toHaveAttribute('src', /generation=1/);
+});
+
+test('a failed rename leaves Preview alone, but a saved rename with an unreachable host is stale (#1282)', async ({ page }) => {
+  await installApi(page, {
+    previewState: { phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test' }
+  });
+  const state = page.locator('.preview-state');
+  await expect(state).toContainText('Preview is current');
+  await page.route('**/api/files/rename', route => route.fulfill({ status: 409, json: { error: 'path_already_exists' } }), { times: 1 });
+  await page.route('**/api/preview/rebuild', route => route.abort());
+  await page.route('**/api/preview/state', route => route.abort());
+  await page.getByRole('button', { name: 'Rename file', exact: true }).click();
+  const field = page.getByRole('textbox', { name: 'New file path' });
+  await field.fill('content/taken.md');
+  await field.press('Enter');
+  await expect(page.getByRole('dialog')).toContainText('a file already exists');
+  await expect(state).toContainText('Preview is current');
+  await field.fill('content/kyoto.md');
+  await field.press('Enter');
+  await expect(state).toContainText('stale:');
+  await expect(state).toContainText('Preview host failed');
 });
 
 test('a host-failed rebuild re-reads preview state instead of sticking on running (#1073)', async ({ page }) => {

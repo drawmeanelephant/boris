@@ -444,6 +444,12 @@ Profile validation runs once per request because the CLI rejects
 managed validation daemon when available (section 7.2). Every other mode uses
 the one-shot runner. The result's `mode` is `validate` on both validation paths.
 
+When the shell is showing validation results, a successful save, create,
+rename, or delete retires that report and requests fresh validation. This
+includes clean reports. A response for an earlier edit cannot replace a newer
+report. One-shot validation stays opt-in until the author runs **Validate
+project**. Preview success does not count as validation.
+
 ### 6.2 Request validation
 
 | Field | Rule |
@@ -721,7 +727,10 @@ An existing index alone never proves that the selected profile built it.
 Without a profile the command is
 `boris build --input content --incremental --html-dir dist [--cooklang]`.
 Each command runs in the project root with a 120 s timeout and 16 MiB output
-caps. A successful save or **Rebuild preview** requests the rebuild.
+caps. A successful save, create, rename, or delete marks a previously
+successful preview `stale` without advancing `generation`. The shell requests
+a rebuild after each change or when the author selects **Rebuild preview**.
+Watch retains exclusive ownership while active (section 7.4).
 The host never watches or renders source, and it
 never transforms HTML on the way out: the iframe shows the bytes Boris
 committed. Boris's staged commit preserves the last valid `dist/` tree after a
@@ -748,7 +757,7 @@ whenever `phase` is anything else:
 
 | `stale_reason` | Meaning |
 |---|---|
-| `earlier_build` | `dist/index.html` was already on disk when the host started and no rebuild has run since; `exit_code` is `null` |
+| `earlier_build` | Output predates the host session or a successful file change since the last successful preview build; `exit_code` is `null` |
 | `failed_rebuild` | A preview request failed or could not confirm the selected `dist/` output. An existing `dist/index.html` remains available. |
 
 A shell talking to a host without the field may fall back to `exit_code`

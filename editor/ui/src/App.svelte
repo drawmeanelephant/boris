@@ -39,10 +39,10 @@
   import { authoring, suggestions, refreshAuthoring, setAuthoring } from './lib/state/authoring.svelte';
   import { graph, activeNode, parentNode, refreshGraph, setGraph } from './lib/state/graph.svelte';
   import { publication, refreshPublication, setPublication } from './lib/state/publication.svelte';
-  import { preview, setPreview, noteWatchRefusal, refreshPreviewState } from './lib/state/preview.svelte';
+  import { preview, setPreview, requestPreviewBuild } from './lib/state/preview.svelte';
   import { focusMode, openFocusMode, closeFocusMode, initFocusLayout, initFocusType, initFocusZen, focusReturnElement, setFocusReturn } from './lib/state/focus.svelte';
   import { density, initDensity, setDensity } from './lib/state/density.svelte';
-  import { problems, copyDiagnosticPacket, scheduleValidateRefresh, startValidateWatch } from './lib/state/problems.svelte';
+  import { problems, beginCommand, copyDiagnosticPacket, filesChangedSinceValidation, startValidateWatch } from './lib/state/problems.svelte';
   import {
     startWatchStateWatch,
     startWatchDaemon,
@@ -229,6 +229,7 @@
       problems.status = 'Build diagnostics to create the Boris graph before exporting.';
       return;
     }
+    const current = beginCommand();
     problems.running = true;
     problems.runningMode = mode;
     const started = Date.now();
@@ -247,12 +248,14 @@
     });
     problems.running = false;
     problems.runningMode = '';
+    if (mode === 'validate' && !current()) return;
     if (!result.response.ok) {
       problems.runError = true;
       problems.status = `Could not run ${commandLabel(mode)}: ${hostErrorLabel((result.data as ErrorResponse).error)}.`;
       return;
     }
     problems.result = result.data as CommandResult;
+    problems.validationOutdated = false;
     problems.status = `${commandLabel(mode)} finished: ${failureLabel(problems.result.failure_class, problems.result.exit_code)}. (${elapsedLabel(started)})`;
     if (problems.result.failure_class === 'terminated') {
       problems.status += ' Run the same command again when Boris is ready.';
@@ -280,35 +283,20 @@
     if (mode === 'html_build' || mode === 'plan') await refreshPublication();
   }
 
-  async function rebuildPreview(reason: 'save' | 'manual' = 'manual') {
+  async function rebuildPreview() {
     if (dirty()) {
-      await requestResolution({ action: 'preview', reason });
+      await requestResolution({ action: 'preview' });
       return;
     }
-    const previousData = preview.data;
-    if (preview.data) preview.data = { ...preview.data, phase: 'running' };
-    const started = Date.now();
-    preview.status = reason === 'save' ? 'Saved. Boris preview build is running…' : 'Boris preview build is running…';
-    const result = await api<PreviewState | ErrorResponse>('/api/preview/rebuild', { method: 'POST', body: '{}' });
-    if (result.response.ok) {
-      setPreview(result.data as PreviewState);
-      preview.status = `${preview.status} (${elapsedLabel(started)})`;
-    } else if ((result.data as ErrorResponse).error === 'watch_daemon_active') {
-      // The managed watch daemon owns the dist/ writer seat: undo the
-      // optimistic running phase and surface the refusal with a pointer to
-      // the Watch pane instead of a generic host failure.
-      if (previousData) preview.data = previousData;
-      noteWatchRefusal();
-    } else {
-      // Any other failure must not leave the optimistic 'running' phase
-      // behind: re-read the authoritative host state (the rebuild may still
-      // have landed, or the host may have recorded a terminal failure), and
-      // fall back to the pre-rebuild payload when the host is unreachable.
-      const error = (result.data as ErrorResponse).error ?? 'request failed';
-      await refreshPreviewState();
-      if (preview.data?.phase === 'running') preview.data = previousData;
-      preview.status = `Preview host failed: ${error}. Existing output is not current.`;
-    }
+    await requestPreviewBuild();
+  }
+
+  function refreshAfterFileChange() {
+    // Queue the file list before the slower build on the single-request host.
+    const listed = refreshFiles();
+    filesChangedSinceValidation();
+    void requestPreviewBuild();
+    return listed;
   }
 
   async function openGraphPath(path: string) {
@@ -465,9 +453,7 @@
         buffer.deletedConflict = false;
         dialogs.skipFocusRestore = true;
         conflictDialog?.close();
-        await refreshFiles();
-        await rebuildPreview('save');
-        if (connection.validateDaemon) scheduleValidateRefresh();
+        await refreshAfterFileChange();
         return true;
       }
       const error = result.data as ErrorResponse;
@@ -507,7 +493,8 @@
     dialogs.skipFocusRestore = true;
     resolutionDialog.close();
     if (await saveFile()) {
-      await proceedAfterResolution(pending);
+      // Saving already requested the preview build.
+      if (pending.action !== 'preview') await proceedAfterResolution(pending);
     } else if (buffer.readOnly) {
       buffer.editorStatus = `${buffer.activePath} is read-only, so it was not saved. Discard the unsaved buffer to continue.`;
     }
@@ -531,7 +518,7 @@
     } else if (pending.action === 'restore') {
       await restoreSnapshot(pending.snapshot);
     } else {
-      await rebuildPreview(pending.reason);
+      await rebuildPreview();
     }
   }
 
@@ -596,7 +583,7 @@
       dialogs.createError = '';
       dialogs.skipFocusRestore = true;
       createDialog.close();
-      const listed = await refreshFiles();
+      const listed = await refreshAfterFileChange();
       if (!listed) rememberFile(path);
       loadBuffer(
         result.data as BufferResponse,
@@ -691,7 +678,7 @@
       deleteDialog.querySelector<HTMLButtonElement>('.dialog-actions .danger')?.focus();
     } else if (item.kind === 'save') void saveFile();
     else if (item.kind === 'command') void runCommand(item.mode);
-    else if (item.kind === 'preview') void rebuildPreview('manual');
+    else if (item.kind === 'preview') void rebuildPreview();
     else if (item.kind === 'source') focusSourcePane();
     else if (item.kind === 'focus-enter') enterFocusMode();
     else if (item.kind === 'focus-exit') exitFocusMode();
@@ -776,7 +763,7 @@
       buffer.activePath = newPath;
       dialogs.skipFocusRestore = true;
       renameDialog.close();
-      const listed = await refreshFiles();
+      const listed = await refreshAfterFileChange();
       if (!listed) rememberRenamedFile(oldPath, newPath);
       buffer.editorStatus = listed
         ? `Renamed ${oldPath} to ${newPath}.`
@@ -796,7 +783,7 @@
       dialogs.skipFocusRestore = true;
       deleteDialog.close();
       resetBuffer();
-      const listed = await refreshFiles();
+      const listed = await refreshAfterFileChange();
       if (!listed) forgetFile(path);
       buffer.editorStatus = listed
         ? `Deleted ${path}.`
@@ -983,7 +970,7 @@
         onRunCommand={runCommand}
         onNavigate={navigateToProblem}
       />
-      <PreviewPane onRebuild={() => rebuildPreview('manual')} />
+      <PreviewPane onRebuild={rebuildPreview} />
       <WatchPane />
       <GraphPane
         onOpenPath={openFile}
@@ -1057,7 +1044,7 @@
 {#if focusMode.open}
   <FocusMode
     onSave={() => void saveFile()}
-    onRebuild={() => void rebuildPreview('manual')}
+    onRebuild={rebuildPreview}
     onExit={exitFocusMode}
   />
 {/if}
