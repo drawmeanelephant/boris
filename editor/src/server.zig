@@ -336,7 +336,7 @@ fn serveFileOpen(io: Io, allocator: std.mem.Allocator, request: *http.Server.Req
 
 fn noteFileChange(config: Config) void {
     config.daemon.noteSave();
-    config.preview.noteFileChange();
+    config.preview.invalidate("Files changed since the last preview build. Rebuild to refresh.");
 }
 
 fn serveFileSave(io: Io, allocator: std.mem.Allocator, request: *http.Server.Request, config: Config) !void {
@@ -461,6 +461,9 @@ fn serveCommandRun(io: Io, allocator: std.mem.Allocator, request: *http.Server.R
     defer allocator.free(body);
     const parsed = std.json.parseFromSlice(runner.Request, allocator, body, .{}) catch return respondApiError(request, error.InvalidJson);
     defer parsed.deinit();
+    if (parsed.value.mode == .html_build and config.watch.distOwned()) {
+        return respondJson(request, .conflict, "{\"error\":\"watch_daemon_active\"}");
+    }
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     // Both commands share the validation report. Decide once per request:
@@ -509,6 +512,8 @@ fn serveWatchStart(allocator: std.mem.Allocator, request: *http.Server.Request, 
     }
     const bytes = try config.watch.startJson(allocator);
     defer allocator.free(bytes);
+    // Watch events name targets, not the output directory Preview serves.
+    if (config.watch.distOwned()) config.preview.invalidate("Watch started. Rebuild preview after stopping Watch to verify dist/.");
     return respondJson(request, .ok, bytes);
 }
 

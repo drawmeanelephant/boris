@@ -43,12 +43,12 @@ pub const Manager = struct {
         return result;
     }
 
-    pub fn noteFileChange(self: *Manager) void {
+    pub fn invalidate(self: *Manager, message: []const u8) void {
         if (self.phase != .success) return;
         self.phase = .stale;
         self.stale_reason = .earlier_build;
         self.exit_code = null;
-        self.setMessage("Files changed since the last preview build. Rebuild to refresh.");
+        self.setMessage(message);
     }
 
     pub fn rebuild(self: *Manager, allocator: std.mem.Allocator, io: Io) void {

@@ -612,6 +612,22 @@ backoff window reset on one. `report_age_ms` is clamped at zero.
 
 ### 7.3 Watch daemon (dist writer)
 
+At each start or supervised restart, the host checks for a root `boris.json`.
+If present, it runs:
+
+```text
+boris watch --profile boris.json --watch-json
+```
+
+The compiler selects the HTML configuration at startup as specified in
+[Watch mode](watch-mode.md), section 1. Stop and start
+Watch to apply profile edits. Profile errors never trigger a fallback. If
+the compiler rejects the profile before `hello` (exit 2), Watch returns to
+`idle` with `last_error` and waits for an explicit start. The diagnostic is
+not an event and does not advance `seq`.
+
+Without a root profile, the host uses `--cooklang` only for Cooklang-only projects:
+
 ```text
 boris watch --input content --html-dir dist --watch-json [--cooklang]
 ```
@@ -675,10 +691,11 @@ silent truncation. On an unsupported compiler both endpoints answer `200` with
   host treats `dist/` as owned by it until an explicit stop or a refusal —
   *including* while it is in a backoff-restart window, because a respawn may
   begin writing at any moment. During that ownership
-  `POST /api/preview/rebuild` refuses with `409
-  {"error":"watch_daemon_active"}` instead of racing the daemon, and
-  `/api/preview/state` carries the additive `watch_active: true`. Stopping the
-  watch daemon re-enables rebuild.
+  `POST /api/preview/rebuild` and the `html_build` command both return
+  `409 {"error":"watch_daemon_active"}`. `/api/preview/state` carries
+  `watch_active: true`. Starting Watch marks a previously current Preview
+  `stale`. Watch events name targets, not output directories, so success
+  does not certify `dist/`. Stop Watch to re-enable both commands.
 
 ## 8. Preview origin
 
@@ -757,7 +774,7 @@ whenever `phase` is anything else:
 
 | `stale_reason` | Meaning |
 |---|---|
-| `earlier_build` | Output predates the host session or a successful file change since the last successful preview build; `exit_code` is `null` |
+| `earlier_build` | Output existed at startup, a file changed, or Watch started since the last successful preview build; `exit_code` is `null` |
 | `failed_rebuild` | A preview request failed or could not confirm the selected `dist/` output. An existing `dist/index.html` remains available. |
 
 A shell talking to a host without the field may fall back to `exit_code`
@@ -819,7 +836,7 @@ file outcomes that carry a body). The mapping is closed:
 | `invalid_boris_version` | 502 | `boris --version` output not a `boris/…` id |
 | `boris_unavailable` | 503 | Compiler could not be spawned |
 | `io_error` | 500 | Any other failure, including a non-regular file where a page is expected |
-| `watch_daemon_active` | 409 | `POST /api/preview/rebuild` while the watch daemon owns the `dist/` writer seat (§7.4) |
+| `watch_daemon_active` | 409 | `POST /api/preview/rebuild` or `html_build` while Watch owns the HTML output (§7.4) |
 | `watch_unsupported` | 409 | `POST /api/watch/start` on a compiler without `--watch-json`, or on Windows |
 | `watch_schema_unsupported` | 409 | `POST /api/watch/start` after a refused `hello` schema handshake (§7.3) |
 

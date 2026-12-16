@@ -292,7 +292,7 @@ project** again.
 | Scale recipe | `boris recipe-scale --input content --id ID --factor FACTOR` | done | stdout `boris-recipe-scale` |
 | Export graph | `boris graph --input content --format mermaid\|dot` | done | stdout Mermaid or DOT |
 | Verify proof | `boris proof verify --html-dir dist` | done | contracted stderr verdict |
-| Watch daemon | `boris watch --input content --html-dir dist --watch-json` | partial | NDJSON event stream |
+| Watch daemon | `boris watch --profile boris.json --watch-json` or `boris watch --input content --html-dir dist --watch-json` | partial | NDJSON event stream |
 | IR / RAG / context / llms / rss / sitemap | — | missing | stay on the CLI |
 | `standard-site *` / `nostr *` publish or login | — | non-goal | no secrets, no deploy |
 | `init`, full build flag matrix, `watch --serve` | — | non-goal | `watch --serve` is the compiler-owned server |
@@ -345,7 +345,11 @@ elsewhere, use **Build HTML** to build those outputs. Preview will not mark
 an older `dist/` page as current. Without a profile, preview builds
 `content/` into `dist/` using the default layout.
 
-You can also trigger it with the **Rebuild preview** button. The UI reports
+Watch reads the project profile at startup. Restart Watch after changing
+`boris.json`. While Watch runs, it owns the HTML output. Stop Watch before
+using **Build HTML** or **Rebuild preview**.
+
+You can also trigger a build with **Rebuild preview**. The UI reports
 `idle`, `running`, `success`, `failed`, and `stale` distinctly. If
 `dist/index.html` already exists when the editor starts, preview is `stale`
 with that content in the iframe rather than an empty idle pane. Boris's staged

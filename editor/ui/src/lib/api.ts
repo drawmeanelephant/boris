@@ -40,6 +40,7 @@ export function hostErrorLabel(code: string | undefined): string {
   if (code === 'payload_too_large') return 'the file exceeds the 8 MiB editor bound';
   if (code === 'too_many_files') return 'the project has more than 50,000 author-owned files';
   if (code === 'host_unavailable') return 'the editor host stopped; restart boris-editor';
+  if (code === 'watch_daemon_active') return 'stop Watch before running Build HTML';
   if (code === 'boris_unavailable') return 'the Boris binary is not available; restart the editor';
   if (code === 'invalid_boris_version') return 'the Boris version string is not usable';
   if (code === 'unsupported_boris_artifact') return 'a generated Boris artifact is stale or unsupported; rebuild it';

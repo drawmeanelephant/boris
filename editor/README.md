@@ -559,12 +559,14 @@ model, or claim an accessibility certification beyond the review aid (see the
 
 ## Watch admin backend
 
-The host can supervise **one managed `boris watch` daemon per project** so a
-future admin UI can watch builds happen instead of spawning one-shot builds.
-The invocation is fixed by the host from project discovery — the UI never
-supplies argv or a working directory:
+The Watch pane controls one managed `boris watch` daemon per project.
+At startup the host selects the first command if the project has a root
+`boris.json`, otherwise the second. Restart Watch to pick up profile edits.
+If Boris rejects the profile, the pane shows the error instead of falling
+back to default settings.
 
 ```text
+boris watch --profile boris.json --watch-json
 boris watch --input content --html-dir dist --watch-json [--cooklang]
 ```
 
@@ -608,11 +610,10 @@ The authenticated endpoints (same session token, loopback `Host`, and
   `/api/watch/state`'s `seq` / `oldest_seq` instead of assuming one
   monotonic stream across restarts.
 
-Dist-writer mutual exclusion: while a watch daemon has been started (including
-its backoff-restart window), `POST /api/preview/rebuild` refuses with
-`409 {"error":"watch_daemon_active"}` instead of racing the daemon for the
-`dist/` writer seat; `/api/preview/state` carries an additive
-`watch_active` flag. Stopping the watch daemon re-enables rebuild.
+While Watch owns the output (including its restart window), Preview rebuild
+and Build HTML return `409 {"error":"watch_daemon_active"}`.
+`/api/preview/state` carries a `watch_active` flag. Stop Watch and rebuild
+Preview to confirm the served `dist/` matches the profile.
 
 Validation-daemon coexistence: both daemons may run. The watch daemon (HTML
 mode) never writes `.boris/html-build-report.json` — `--report` is a usage
