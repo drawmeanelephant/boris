@@ -456,7 +456,7 @@ for (const width of [1200, 1440]) {
     await installApi(page);
     await openHome(page);
     const actions = page.locator('#project .file-actions');
-    const names = ['Create file', 'Rename file', 'Delete file'];
+    const names = ['New page', 'Create file', 'Rename file', 'Delete file'];
     const tops: number[] = [];
     for (const name of names) {
       const button = actions.getByRole('button', { name, exact: true });
@@ -464,7 +464,7 @@ for (const width of [1200, 1440]) {
       await expect(button).toHaveClass(/\bcompact\b/);
       tops.push(Math.round((await button.boundingBox())!.y));
     }
-    expect(tops[0], 'Create file and Rename file share the first row').toBe(tops[1]);
-    expect(new Set(tops).size, `file actions occupy ${new Set(tops).size} rows`).toBeLessThan(names.length);
+    expect(tops[0], 'creation actions share the first row').toBe(tops[1]);
+    expect(tops[2], 'rename and delete stay together').toBe(tops[3]);
   });
 }

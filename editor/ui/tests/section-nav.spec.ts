@@ -385,31 +385,38 @@ test('arrival highlight collapses to a static cue under reduced motion', async (
   await expect(publication).not.toHaveClass(/arrived/, { timeout: 3_000 });
 });
 
-test('mobile pill row scrolls and the active pill stays reachable', async ({ page }) => {
+test('all seven destinations fit without sideways scrolling on a phone (#1286)', async ({ page }) => {
   await installApi(page);
-  await page.setViewportSize({ width: 480, height: 800 });
+  await page.setViewportSize({ width: 390, height: 844 });
   const nav = page.getByRole('navigation', { name: 'Editor sections' });
-  const row = nav.locator('.section-nav-row');
-  await expect(row).toHaveCSS('overflow-x', 'auto');
-  // The narrow viewport must actually need scrolling for this assertion to
-  // mean anything.
-  expect(await row.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+  await expect(nav.getByRole('link')).toHaveCount(7);
+  for (const link of await nav.getByRole('link').all()) await expect(link).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await navLink(page, 'Publication').click();
   await expect(page.locator('#publication')).toHaveClass(/arrived/, { timeout: 2_000 });
-  // The active pill was auto-scrolled into the visible strip. Polled: the
-  // arrival class lands instantly, but the smooth jump is still animating
-  // and currency (hence the row's scroll position) settles only at the
-  // end of the scroll — poll for the end state, not a mid-flight frame.
-  await expect.poll(async () => row.evaluate(el => {
-    const link = el.querySelector('a[href="#publication"]');
-    if (!link) return false;
-    const a = link.getBoundingClientRect();
-    const r = el.getBoundingClientRect();
-    return a.left >= r.left - 1 && a.right <= r.right + 1;
-  })).toBe(true);
-  // An edge bar shows on the untouched side; the worked-through side clears.
-  await expect(nav.locator('.section-nav-fade-start')).toHaveCSS('opacity', '1');
+  await expect(navLink(page, 'Source')).toBeInViewport({ ratio: 1 });
 });
+
+for (const width of [1280, 390]) {
+  test(`Preview exposes the frame and Source restores the caret at ${width}px (#1286)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await installApi(page);
+    await page.getByRole('button', { name: 'Rebuild preview' }).click();
+    const source = page.locator('#source-editor');
+    await source.fill('first line\nsecond line');
+    await source.press('Home');
+    const caret = await source.evaluate((el: HTMLTextAreaElement) => el.selectionStart);
+    await navLink(page, 'Preview').press('Enter');
+    await expect(page.locator('#preview')).toBeFocused();
+    await expect(page.locator('#preview iframe')).toBeInViewport({ ratio: 0.8 });
+    await navLink(page, 'Source').press('Enter');
+    await expect(source).toBeFocused();
+    await expect.poll(() => page.evaluate(() => document.querySelector('#source-editor')!.getBoundingClientRect().top
+      - document.querySelector('.section-nav')!.getBoundingClientRect().bottom)).toBeGreaterThan(0);
+    expect(await source.evaluate((el: HTMLTextAreaElement) => el.selectionStart)).toBe(caret);
+    await expect(source).toHaveValue('first line\nsecond line');
+  });
+}
 
 test('nav target ids are unique in both pane states', async ({ page }) => {
   await installApi(page);

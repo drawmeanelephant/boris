@@ -263,10 +263,10 @@ async function installApi(page: Page, options: MockOptions = {}) {
     }));
   }
   await page.route('**/api/files/create', async route => {
-    const { path } = route.request().postDataJSON() as { path: string };
+    const { path, content } = route.request().postDataJSON() as { path: string; content: string };
     await route.fulfill({
       status: 201, contentType: 'application/json',
-      body: JSON.stringify({ status: 'created', path, content: '', fingerprint: 'd'.repeat(64), read_only: false })
+      body: JSON.stringify({ status: 'created', path, content, fingerprint: 'd'.repeat(64), read_only: false })
     });
   });
   for (const endpoint of ['rename', 'delete']) {
@@ -511,6 +511,73 @@ test('Create and Rename dialogs show visible Enter and Esc key hints (#462)', as
   const rename = page.getByRole('dialog', { name: 'Rename file' });
   await expect(rename.getByRole('button', { name: 'Rename file', exact: true })).toContainText('Enter');
   await expect(rename.getByRole('button', { name: 'Cancel', exact: true })).toContainText('Esc');
+});
+
+test('New page preserves a custom path and parent on collision, then hands off to the body (#1285)', async ({ page }) => {
+  await installApi(page, { graph: [graphPayload(false), graphPayload(true)] });
+  const open = page.getByRole('button', { name: 'New page', exact: true });
+  const title = page.getByRole('textbox', { name: 'Title', exact: true });
+  const path = page.getByRole('textbox', { name: 'New file path' });
+  let writes = 0;
+  await page.route('**/api/files/create', route => {
+    writes++;
+    return writes === 1 ? route.fulfill({ status: 409, json: { error: 'path_already_exists' } }) : route.fallback();
+  });
+  await open.click();
+  await expect(title).toBeFocused();
+  await title.fill('Discard');
+  await page.keyboard.press('Escape');
+  await expect(open).toBeFocused();
+  expect(writes).toBe(0);
+  await open.press('Enter');
+  await title.fill('Kyoto notes');
+  await expect(path).toHaveValue('content/kyoto-notes.md');
+  await page.getByRole('button', { name: 'Load parents from Boris' }).click();
+  const parent = page.locator('#page-parent');
+  await parent.selectOption('index');
+  await path.fill('content/index.md');
+  await title.fill('Kyoto');
+  await title.press('Enter');
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('already exists');
+  await expect(path).toHaveValue('content/index.md');
+  await expect(title).toHaveValue('Kyoto');
+  await expect(parent).toHaveValue('index');
+  await path.fill('content/notes/trip.md');
+  await path.press('Enter');
+  const source = page.locator('#source-editor');
+  await expect(source).toBeFocused();
+  await page.keyboard.type('Morning.');
+  await expect(source).toHaveValue('---\ntitle: Kyoto\nparent: index\n---\n\n# Kyoto\n\nMorning.');
+  expect(writes).toBe(2);
+});
+
+test('Preview this page uses the compiler route, follows rename and separates site browsing (#1284)', async ({ page }) => {
+  const current = {
+    phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test',
+    routes: [{ source_path: 'content/notes/trip.md', entity_id: 'travel/japan', output_path: 'travel/japan.html' }]
+  };
+  await installApi(page, {
+    density: 'author', files: [{ path: 'content/notes/trip.md' }, { path: 'boris.json' }],
+    lastOpen: 'content/notes/trip.md', previewState: current,
+    previewRebuilds: [{ ...current, generation: 2, routes: [{ source_path: 'content/notes/kyoto.md', entity_id: 'guide', output_path: 'guide.html' }] }]
+  });
+  const jump = page.getByRole('button', { name: 'Preview this page' });
+  const frame = page.getByTitle('Boris site preview');
+  await jump.press('Enter');
+  await expect(frame).toHaveAttribute('src', 'https://preview.invalid/travel/japan.html?token=test&generation=1');
+  await page.getByRole('button', { name: 'Rename file', exact: true }).click();
+  await page.locator('#rename-path').fill('content/notes/kyoto.md');
+  await page.keyboard.press('Enter');
+  await expect(frame).toHaveAttribute('src', /\/guide\.html\?token=test&generation=2/);
+  await page.getByRole('button', { name: 'Browse site' }).click();
+  await expect(frame).toHaveAttribute('src', 'https://preview.invalid/?token=test&generation=2');
+  await page.getByRole('button', { name: 'boris.json', exact: true }).click();
+  await jump.click();
+  await expect(page.locator('#preview')).toContainText('No rendered page for boris.json');
+  await page.locator('#source-editor').fill('Unsaved');
+  await jump.click();
+  await expect(page.locator('#preview')).toContainText('Unsaved edits are not in Preview');
+  await expect(page.locator('#source-editor')).toHaveValue('Unsaved');
 });
 
 test('Create file path errors stay inside the dialog (#973)', async ({ page }) => {
@@ -2935,8 +3002,8 @@ for (const theme of ['light', 'dark']) {
         await page.keyboard.press('Space');
         await page.keyboard.press('Tab');
         const viewport = page.getByRole('region', { name: 'Scrollable site preview', exact: true });
-        await expect(page.getByText('Accessibility review aid', { exact: true })).toBeFocused();
-        await page.keyboard.press('Tab');
+        await expect(page.getByRole('button', { name: 'Focus preview' })).toBeFocused();
+        await page.keyboard.press('Enter');
         await expect(viewport).toBeFocused();
         const ring = await viewport.evaluate(el => {
           const style = getComputedStyle(el);

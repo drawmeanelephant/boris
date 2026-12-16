@@ -486,6 +486,9 @@ fn serveCommandRun(io: Io, allocator: std.mem.Allocator, request: *http.Server.R
             .editor_id = editor_id,
             .use_profile = use_profile,
         }, parsed.value) catch |err| return respondApiError(request, err);
+    if (parsed.value.mode == .html_build) {
+        config.preview.invalidate("Build HTML ran separately. Rebuild Preview to refresh page links.");
+    }
     const bytes = try std.json.Stringify.valueAlloc(allocator, result, .{});
     defer allocator.free(bytes);
     return respondJson(request, .ok, bytes);

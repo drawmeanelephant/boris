@@ -9,10 +9,6 @@
   //    section (CSS keyframes; collapsed by the reduced-motion block);
   //  - scrollspy: keeps aria-current="true" and the active pill on the link
   //    whose section is nearest the reading top;
-  //  - edge affordances: edge bars hint a scrollable pill row on narrow
-  //    viewports, and the active pill scrolls into view. The bars are
-  //    siblings of the scrollable row (not children) so they never scroll
-  //    away or clip with the content.
   //  - unavailable targets: a nav link whose pane is currently absent is
   //    presented disabled and explains itself on activation instead of
   //    silently doing nothing. Graph stays available with no file open
@@ -65,13 +61,10 @@
   const ARRIVAL_MS = 1600;
 
   let nav = $state() as HTMLElement | undefined;
-  let row = $state() as HTMLElement | undefined;
   // Mirror of the DOM .arrived class for assertion and cleanup; the class on
   // the section element is what the CSS pulse keys on.
   let arrived = $state<string | null>(null);
   let current = $state<string | null>(null);
-  let canScrollStart = $state(false);
-  let canScrollEnd = $state(false);
 
   // The destination of the most recent nav jump. Panes in different columns
   // can land at the same reading offset (Project, Source and Problems share a
@@ -160,7 +153,8 @@
     const section = sectionFor(id);
     if (!section) return;
     clearArrival();
-    section.focus({ preventScroll: true });
+    const target = id === 'source' ? document.getElementById('source-editor') ?? section : section;
+    target.focus({ preventScroll: true });
     // Force a style flush so a rapid second click restarts the keyframes.
     void section.offsetWidth;
     section.classList.add('arrived');
@@ -192,12 +186,16 @@
   // URL and behavior in one place; href remains the no-JS fallback.
   async function handleNav(event: MouseEvent, id: string) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    await jump(id);
+  }
+
+  export async function jump(id: string) {
     // An absent target never jumps and never touches the URL (#944); the
     // reason goes to the App's live region so the no-op says why. Enter on
     // a focused link lands here too.
     const reason = unavailable[id];
     if (reason) {
-      event.preventDefault();
       onBlockedNav?.(reason);
       return;
     }
@@ -205,7 +203,6 @@
     // first, then take the ordinary jump so focus, URL, and currency land on
     // the real pane instead of a no-op.
     if (modeGated[id]) {
-      event.preventDefault();
       await onReveal?.(id);
       await tick();
       // The reveal resizes the band (density padding): republish before
@@ -215,7 +212,6 @@
     }
     const section = sectionFor(id);
     if (!section) return;
-    event.preventDefault();
     history.replaceState(null, '', `#${sectionFragment(id)}`);
     // Honor the reduced-motion contract in JS too: the CSS block collapses
     // transitions/animations, but scrollIntoView('smooth') is scripted and
@@ -230,13 +226,6 @@
     jumpTarget = id;
     clearTimeout(resyncTimer);
     resyncTimer = setTimeout(syncCurrent, 600);
-  }
-
-  function updateEdges() {
-    const el = row;
-    if (!el) return;
-    canScrollStart = el.scrollLeft > 1;
-    canScrollEnd = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
   }
 
   // Tolerance for the reading line: a landed section can rest a subpixel
@@ -319,8 +308,7 @@
 
   $effect(() => {
     const navEl = nav;
-    const rowEl = row;
-    if (!navEl || !rowEl) return;
+    if (!navEl) return;
     // A ResizeObserver owns the published height: the band resizes on
     // density switches, font loading, and pill-row wrapping — none of
     // which fire window resize (#1078). border-box matches the offsetHeight
@@ -329,19 +317,15 @@
     const navObserver = new ResizeObserver(publishNavHeight);
     navObserver.observe(navEl, { box: 'border-box' });
     publishNavHeight();
-    updateEdges();
     syncCurrent();
     const onScroll = () => syncCurrent();
-    const onRowScroll = () => updateEdges();
     const onResize = () => { publishNavHeight(); onScroll(); };
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onResize, { passive: true });
-    rowEl.addEventListener('scroll', onRowScroll, { passive: true });
     return () => {
       navObserver.disconnect();
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
-      rowEl.removeEventListener('scroll', onRowScroll);
       document.documentElement.style.removeProperty('--section-nav-h');
     };
   });
@@ -368,28 +352,6 @@
     return () => rail.removeEventListener('scroll', onScroll);
   });
 
-  // Keep the active pill reachable on narrow viewports: when the current
-  // section changes (through scrolling or a jump), bring its link into the
-  // clipped pill row instead of leaving it scrolled out of reach. This
-  // adjusts the row's scrollLeft directly — link.scrollIntoView() would
-  // also scroll ancestor viewports, and a sticky nav's link layout position
-  // sits above the viewport when scrolled down, so it would fight the very
-  // scroll that changed the current section.
-  $effect(() => {
-    if (!current || !row) return;
-    const link = row.querySelector<HTMLAnchorElement>(`a[href="#${current}"]`);
-    if (link) {
-      const left = link.offsetLeft;
-      const right = left + link.offsetWidth;
-      if (left < row.scrollLeft + parseFloat(getComputedStyle(link).marginLeft || '0')) {
-        row.scrollLeft = left;
-      } else if (right > row.scrollLeft + row.clientWidth) {
-        row.scrollLeft = right - row.clientWidth;
-      }
-    }
-    updateEdges();
-  });
-
   // A density-mode switch mounts or unmounts whole panes (#990): re-run the
   // spy after the DOM settles so aria-current cannot point at a pane that is
   // no longer on screen, or miss one that just appeared.
@@ -409,14 +371,12 @@
 
 <nav
   class="section-nav"
-  class:scroll-start={canScrollStart}
-  class:scroll-end={canScrollEnd}
   class:author-quiet={mode === 'author'}
   data-arrived={arrived ?? ''}
   aria-label="Editor sections"
   bind:this={nav}
 >
-  <div class="section-nav-row" bind:this={row}>
+  <div class="section-nav-row">
     {#each links as { id, label } (id)}
       {#if mode === 'author' && id === reviewBoundary}
         <!-- Group caption for the receded cluster. Decorative: the links
@@ -436,6 +396,4 @@
       >{label}</a>
     {/each}
   </div>
-  <span class="section-nav-fade section-nav-fade-start" aria-hidden="true"></span>
-  <span class="section-nav-fade section-nav-fade-end" aria-hidden="true"></span>
 </nav>

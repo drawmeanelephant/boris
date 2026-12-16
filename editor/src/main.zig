@@ -80,6 +80,7 @@ pub fn main(init: std.process.Init) u8 {
         return 3;
     };
     var preview_manager = preview.Manager.init(init.io, canonical_project, boris_path, preview_port);
+    defer preview_manager.clearRoutes();
 
     // One zero-write validation daemon per project (#652); deinit on host exit
     // SIGTERM-reaps the child so no orphan compiler process survives.

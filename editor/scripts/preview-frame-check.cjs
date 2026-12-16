@@ -35,6 +35,12 @@ const { chromium } = require('playwright');
     if (!text.includes(expectedFragment)) {
       throw new Error(`preview frame did not render committed dist bytes (expected "${expectedFragment}")`);
     }
+    await page.getByRole('button', { name: 'content/notes/trip.md', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Source for content/notes/trip.md' }).waitFor();
+    await page.getByRole('button', { name: 'Preview this page' }).press('Enter');
+    await frameBody.locator('h1').filter({ hasText: 'Kyoto' }).waitFor({ timeout: 5000 });
+    await frameBody.getByRole('link', { name: 'Home', exact: true }).first().click();
+    await frameBody.filter({ hasText: expectedFragment }).waitFor();
     if (violations.length > 0) throw new Error('CSP violations while framing preview: ' + violations.join(' | '));
     console.log(`preview frame renders committed dist bytes (${expectedFragment})`);
   } finally {

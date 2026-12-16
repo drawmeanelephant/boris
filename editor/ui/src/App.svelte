@@ -39,7 +39,7 @@
   import { authoring, suggestions, refreshAuthoring, setAuthoring } from './lib/state/authoring.svelte';
   import { graph, activeNode, parentNode, refreshGraph, setGraph } from './lib/state/graph.svelte';
   import { publication, refreshPublication, setPublication } from './lib/state/publication.svelte';
-  import { preview, setPreview, requestPreviewBuild } from './lib/state/preview.svelte';
+  import { preview, setPreview, requestPreviewBuild, refreshPreviewState } from './lib/state/preview.svelte';
   import { focusMode, openFocusMode, closeFocusMode, initFocusLayout, initFocusType, initFocusZen, focusReturnElement, setFocusReturn } from './lib/state/focus.svelte';
   import { density, initDensity, setDensity } from './lib/state/density.svelte';
   import { problems, beginCommand, copyDiagnosticPacket, filesChangedSinceValidation, startValidateWatch } from './lib/state/problems.svelte';
@@ -76,6 +76,7 @@
   let renameDialog = $state() as HTMLDialogElement;
   let deleteDialog = $state() as HTMLDialogElement;
   let paletteDialog = $state() as HTMLDialogElement;
+  let sections: SectionNav;
 
   let hostTimer: ReturnType<typeof setInterval> | undefined;
   let diskTimer: ReturnType<typeof setInterval> | undefined;
@@ -260,11 +261,7 @@
     if (problems.result.failure_class === 'terminated') {
       problems.status += ' Run the same command again when Boris is ready.';
     }
-    if (mode === 'html_build') {
-      preview.status = problems.result.failure_class === 'success'
-        ? 'The last HTML build succeeded. Live preview serving arrives in the preview slice.'
-        : 'The HTML build failed. Existing dist output, if any, is previous and stale.';
-    }
+    if (mode === 'html_build') await refreshPreviewState();
     if (mode === 'ir_build' && problems.result.failure_class === 'success') {
       await refreshAuthoring();
       await refreshGraph();
@@ -281,6 +278,12 @@
       publication.lastProofReport = problems.result.proof_report ?? null;
     }
     if (mode === 'html_build' || mode === 'plan') await refreshPublication();
+  }
+
+  function previewPage() {
+    preview.destination = { source: buffer.activePath };
+    void sections.jump('preview');
+    if (!dirty() && preview.data?.phase === 'idle' && !preview.data.watch_active) void requestPreviewBuild();
   }
 
   async function rebuildPreview() {
@@ -568,28 +571,43 @@
     }
   }
 
-  async function createFile() {
+  async function createFile(content: string) {
     const path = dialogs.createPath.trim();
-    if (!path) return;
+    if (!path || dialogs.creating) return;
+    const guided = dialogs.page !== null;
+    if (guided && (!path.startsWith('content/') || !path.endsWith('.md'))) {
+      dialogs.createError = 'Choose a Markdown path under content/ ending in .md.';
+      return;
+    }
     const localIssue = authorPathIssue(path);
     if (localIssue) {
       dialogs.createError = `Could not create ${path}: ${hostErrorLabel(localIssue)}.`;
       return;
     }
+    dialogs.creating = true;
     const result = await api<BufferResponse | ErrorResponse>('/api/files/create', {
-      method: 'POST', body: JSON.stringify({ path, content: '' })
+      method: 'POST', body: JSON.stringify({ path, content })
     });
     if (result.response.ok) {
       dialogs.createError = '';
       dialogs.skipFocusRestore = true;
-      createDialog.close();
       const listed = await refreshAfterFileChange();
       if (!listed) rememberFile(path);
+      dialogs.creating = false;
       loadBuffer(
         result.data as BufferResponse,
         listed ? `Created ${path}.` : `Created ${path}. The project file list could not be refreshed.`
       );
+      createDialog.close();
+      if (guided) {
+        await tick();
+        await sections.jump('source');
+        const editor = document.getElementById('source-editor') as HTMLTextAreaElement;
+        editor.setSelectionRange(buffer.content.length, buffer.content.length);
+        trackCursor();
+      }
     } else {
+      dialogs.creating = false;
       dialogs.createError = `Could not create ${path}: ${hostErrorLabel((result.data as ErrorResponse).error)}.`;
     }
   }
@@ -597,6 +615,17 @@
   function openCreateDialog() {
     dialogs.createPath = defaultCreatePath(connection.inputMode);
     dialogs.createError = '';
+    openModal(createDialog);
+  }
+
+  async function openNewPage() {
+    const folder = buffer.activePath.startsWith('content/')
+      ? buffer.activePath.slice(0, buffer.activePath.lastIndexOf('/') + 1)
+      : 'content/';
+    dialogs.page = { title: '', parent: '', folder, pathEdited: false };
+    dialogs.createPath = '';
+    dialogs.createError = '';
+    await tick();
     openModal(createDialog);
   }
 
@@ -761,6 +790,7 @@
     if (result.response.ok) {
       dialogs.renameError = '';
       buffer.activePath = newPath;
+      if (preview.destination.source === oldPath) preview.destination = { source: newPath };
       dialogs.skipFocusRestore = true;
       renameDialog.close();
       const listed = await refreshAfterFileChange();
@@ -936,6 +966,7 @@
 <Header />
 
 <SectionNav
+  bind:this={sections}
   unavailable={navUnavailable()}
   modeGated={navModeGated()}
   mode={density.mode}
@@ -949,12 +980,14 @@
   <ProjectPane
     onOpen={openFile}
     onCreate={openCreateDialog}
+    onNewPage={openNewPage}
     onRename={openRenameDialog}
     onDelete={openDeleteDialog}
   />
 
   <SourcePane
     onSave={() => saveFile()}
+    onPreview={previewPage}
     onNavigate={navigateToProblem}
     onOpenFile={openFile}
     onOpenGraphNode={openGraphNode}
@@ -1006,7 +1039,8 @@
 <CreateDialog
   bind:dialog={createDialog}
   onKeydown={handleDialogKeydown}
-  onClose={() => { dialogs.createPath = defaultCreatePath(connection.inputMode); dialogs.createError = ''; restoreDialogFocus(); }}
+  onClose={() => { dialogs.page = null; dialogs.createPath = defaultCreatePath(connection.inputMode); dialogs.createError = ''; restoreDialogFocus(); }}
+  onLoadParents={() => runCommand('ir_build')}
   onCreate={createFile}
   onCancel={() => createDialog.close()}
 />

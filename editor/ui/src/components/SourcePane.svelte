@@ -11,6 +11,7 @@
 
   let {
     onSave,
+    onPreview,
     onNavigate,
     onOpenFile,
     onOpenGraphNode,
@@ -20,6 +21,7 @@
     onBuildDiagnostics
   }: {
     onSave: () => void;
+    onPreview: () => void;
     onNavigate: (problem: Problem) => void;
     onOpenFile: (path: string) => void;
     onOpenGraphNode: (node: GraphNode | null) => void;
@@ -341,6 +343,7 @@
       <button type="button" class="ghost" disabled={buffer.undoStack.length === 0 || buffer.readOnly} onclick={undo}>Undo</button>
       <button type="button" class="ghost" disabled={buffer.redoStack.length === 0 || buffer.readOnly} onclick={redo}>Redo</button>
       <button type="button" class="primary" disabled={!dirty() || buffer.readOnly || buffer.saveInFlight} onclick={onSave}>Save file</button>
+      <button type="button" disabled={!buffer.activePath} onclick={onPreview}>Preview this page</button>
     </div>
   </div>
   {#if buffer.activePath}

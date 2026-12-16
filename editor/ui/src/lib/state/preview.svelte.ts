@@ -18,6 +18,8 @@ export const preview = $state({
   get data() { return displayed; },
   status: 'Preview is not running.',
   width: 'full' as PreviewWidth,
+  // Explicit jumps only. Selecting a file must not interrupt site browsing.
+  destination: { source: null as string | null },
   // True after the host refused a rebuild with watch_daemon_active. Cleared
   // by a fresh authoritative preview payload or by the watch state module
   // when the daemon is observed stopping.

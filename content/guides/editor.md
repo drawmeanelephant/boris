@@ -74,6 +74,12 @@ anything.
 
 ## Safe project editing
 
+Choose **New page** in Project to start a Markdown page. Enter a title,
+choose a parent if you want one, and check the suggested file path.
+On a fresh project, **Load parents from Boris** builds the graph for the
+parent list. Press Enter to create the file and start typing below the
+heading. Escape cancels. **Create file** still opens a blank file by path.
+
 Saving is explicit and never automatic. The host compares the open-time
 fingerprint (mtime, size, and content hash) against disk before writing: it
 writes a temporary file in the destination directory, flushes and fsyncs it,
@@ -330,6 +336,12 @@ displayed as Boris-owned facts — the editor never infers either.
 ---
 
 ## Live preview
+
+Choose **Preview this page** in Source to open the saved page, even when
+its ID differs from the filename. **Browse site** starts at the homepage.
+You can follow links inside the preview. Choose **Source** in the sticky
+navigation to return to your caret. On small screens the links wrap so
+you can see every destination. Width presets are below the rendered page.
 
 Preview serves the **committed `dist/` output** from a separate local origin.
 When you save, create, rename, or delete a file, the editor requests an

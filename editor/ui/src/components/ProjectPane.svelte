@@ -15,11 +15,13 @@
   let {
     onOpen,
     onCreate,
+    onNewPage,
     onRename,
     onDelete
   }: {
     onOpen: (path: string) => void;
     onCreate: () => void;
+    onNewPage: () => void;
     onRename: () => void;
     onDelete: () => void;
   } = $props();
@@ -50,6 +52,9 @@
       <p>{connection.compiler}</p>
     </div>
     <div class="file-actions toolbar" aria-label="File actions">
+      {#if connection.inputMode !== 'cooklang' && connection.inputMode !== 'textile'}
+        <button type="button" class="compact primary" disabled={dirty()} onclick={onNewPage}>New page</button>
+      {/if}
       <button type="button" class="compact" disabled={dirty()} onclick={onCreate}>Create file</button>
       <button type="button" class="compact" disabled={!buffer.activePath || dirty()} onclick={onRename}>Rename file</button>
       <button type="button" class="compact danger" disabled={!buffer.activePath || dirty()} onclick={onDelete}>Delete file</button>
