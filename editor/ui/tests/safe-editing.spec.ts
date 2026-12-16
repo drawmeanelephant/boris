@@ -1607,6 +1607,25 @@ test('rebuilding the preview while dirty offers Cancel and Discard & rebuild (#4
   await expect(page.getByTitle('Boris site preview')).toHaveAttribute('src', /generation=2/);
 });
 
+test('saving while Watch owns output refreshes state without requesting a competing build', async ({ page }) => {
+  await installApi(page, { previewState: {
+    phase: 'stale', generation: 1, message: 'Rebuild to refresh.', watch_active: true,
+    preview_url: 'https://preview.invalid/?token=test', routes: null
+  } });
+  await page.locator('#source-editor').fill('More writing');
+  const requests: string[] = [];
+  page.on('request', request => {
+    if (request.url().includes('/api/preview/')) requests.push(new URL(request.url()).pathname);
+  });
+  await page.getByRole('button', { name: 'Save file', exact: true }).click();
+  await expect.poll(() => requests).toEqual(['/api/preview/state']);
+  await page.getByRole('button', { name: 'Preview this page' }).click();
+  await expect(page.locator('.preview-state')).toContainText('stale');
+  await expect(page.locator('#preview')).not.toContainText(/Rebuild to refresh|Rebuild Preview to locate/);
+  await expect(page.getByRole('status', { name: 'Watch daemon active note' })).toContainText('Watch pane');
+  await expect(page.getByRole('button', { name: 'Rebuild preview' })).toBeDisabled();
+});
+
 test('create, rename and delete refresh Preview and active validation without another save (#1281, #1282)', async ({ page }) => {
   const current = { phase: 'success', generation: 1, message: 'Preview is current.', preview_url: 'https://preview.invalid/?token=test' };
   await installApi(page, {

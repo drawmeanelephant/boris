@@ -16,6 +16,8 @@ const displayed = $derived<PreviewState | null>(
 
 export const preview = $state({
   get data() { return displayed; },
+  get watchActive(): boolean { return !!hostState?.watch_active || this.watchRefusal; },
+  get canRebuild(): boolean { return !this.watchActive && displayed?.phase !== 'running'; },
   status: 'Preview is not running.',
   width: 'full' as PreviewWidth,
   // Explicit jumps only. Selecting a file must not interrupt site browsing.
@@ -43,6 +45,7 @@ export function previewSource(source: string) {
 }
 
 export async function requestPreviewBuild() {
+  if (preview.watchActive) return refreshPreviewState();
   const id = ++requestId;
   const started = Date.now();
   pending = true;
@@ -82,8 +85,7 @@ export async function refreshPreviewState(error?: string) {
     preview.status = 'Preview state unavailable. Rebuild to refresh.';
   }
   if (error === 'watch_daemon_active') {
-    preview.watchRefusal = true;
-    preview.status = 'Preview rebuild was refused: the watch daemon owns the dist/ writer while it runs. Stop the watch daemon in the Watch pane to rebuild manually.';
+    preview.watchRefusal = !state.response.ok || state.data.watch_active === undefined;
   } else if (error) {
     preview.status = `Preview host failed: ${error}. Existing output is not current.`;
   }

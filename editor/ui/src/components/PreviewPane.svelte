@@ -14,7 +14,7 @@
   const tone = $derived(previewTone(preview.data));
   let viewport = $state<HTMLDivElement>();
   const source = $derived(preview.destination.source);
-  const route = $derived(preview.data?.phase === 'success' && !preview.data.watch_active
+  const route = $derived(preview.data?.phase === 'success' && !preview.watchActive
     ? preview.data.routes?.find(entry => entry.source_path === source)
     : undefined);
   const destination = $derived.by(() => {
@@ -32,18 +32,27 @@
       {#if preview.data?.phase === 'success' || preview.data?.phase === 'stale'}
         <button type="button" class="compact" onclick={() => preview.destination = { source: null }}>Browse site</button>
       {/if}
-      <button type="button" class="compact" disabled={preview.data?.phase === 'running'} onclick={onRebuild}>Rebuild preview</button>
+      <button type="button" class="compact" disabled={!preview.canRebuild} onclick={onRebuild}>Rebuild preview</button>
     </div>
   </div>
   {#key preview.data?.phase ?? 'idle'}
     <p class="preview-state notice" data-tone={tone} in:fade={{ duration: motionMs('fast') }}>
-      <strong class="badge" data-tone={tone}>{preview.data?.phase ?? 'idle'}<span class="visually-hidden-text">:</span></strong> {preview.status}
+      <strong class="badge" data-tone={tone}>{preview.data?.phase ?? 'idle'}<span class="visually-hidden-text">:</span></strong>
+      {#if preview.watchActive}
+        <span role="status" aria-label="Watch daemon active note">
+          Watch controls HTML output.
+          {#if source && preview.data?.phase === 'stale'}Preview opens at the homepage.{/if}
+          To verify the saved page, stop Watch in the Watch pane and rebuild Preview.
+        </span>
+      {:else}
+        {preview.status}
+      {/if}
     </p>
   {/key}
   {#if source === buffer.activePath && dirty()}
     <p class="notice" data-tone="warn">Unsaved edits are not in Preview. Save to see your changes.</p>
   {/if}
-  {#if source && !route && (preview.data?.phase === 'success' || preview.data?.phase === 'stale')}
+  {#if source && !route && !preview.watchActive && (preview.data?.phase === 'success' || preview.data?.phase === 'stale')}
     <p class="notice" data-tone="warn" role="status">
       {#if preview.data.phase === 'stale'}
         Rebuild Preview to locate this page. The site opens at the previous homepage.
@@ -53,9 +62,6 @@
         No rendered page for {source} in this build. Opening the site homepage instead.
       {/if}
     </p>
-  {/if}
-  {#if preview.data?.watch_active || preview.watchRefusal}
-    <p class="notice" data-tone="warn" role="status" aria-label="Watch daemon active note">The watch daemon is active: Boris builds run on the daemon's cycle and manual rebuild is refused. Stop the watch daemon in the Watch pane to rebuild by hand.</p>
   {/if}
   {#if preview.data?.used_stderr_fallback}
     <p class="notice" data-tone="warn">Rich HTML diagnostics are unavailable; this failure message comes from bounded Boris stderr.</p>

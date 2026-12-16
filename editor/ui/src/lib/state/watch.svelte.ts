@@ -126,13 +126,7 @@ function applyState(state: WatchStatePayload): void {
 }
 
 async function pollEvents(state: WatchStatePayload): Promise<void> {
-  const seq = state.seq ?? 0;
-  let after: number;
-  if (cursor === null) {
-    after = Math.max(-1, seq - watchEventWindow);
-  } else {
-    after = cursor;
-  }
+  const after = cursor ?? Math.max(0, (state.seq ?? 0) - watchEventWindow);
   const result = await api<WatchEventsResponse | ErrorResponse>(`/api/watch/events?after=${after}`);
   if (!result.response.ok) return;
   const payload = result.data as WatchEventsResponse;
@@ -151,7 +145,7 @@ async function pollEvents(state: WatchStatePayload): Promise<void> {
 
 function appendEvents(events: WatchEventRecord[]): void {
   for (const record of events) {
-    if (record.seq <= (cursor ?? -1)) continue;
+    if (record.seq <= (cursor ?? 0)) continue;
     const summary = watchEventSummary(record.event);
     watch.feed.unshift({
       key: `event:${record.seq}`,
@@ -166,7 +160,7 @@ function appendEvents(events: WatchEventRecord[]): void {
 
 function resyncFeed(events: WatchEventRecord[], oldestSeq: number | null): void {
   watch.feed = [];
-  cursor = oldestSeq !== null ? oldestSeq - 1 : -1;
+  cursor = oldestSeq === null ? null : oldestSeq - 1;
   appendEvents(events);
   if (oldestSeq !== null && oldestSeq > 0) {
     watch.feed.push({

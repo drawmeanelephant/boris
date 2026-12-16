@@ -1,4 +1,3 @@
 ### Added
 
-- In the [editor](/docs/contracts/editor-host.md), create a Markdown page by title, start typing below the heading, and open the saved page directly in Preview. Section links wrap on narrow screens, and Source returns to the caret.
-- The [incremental HTML manifest](/docs/contracts/html-output.md) records each page's content-relative `source_path` alongside its ID and output path.
+- In the [editor](/docs/contracts/editor-host.md), create a Markdown page by title and preview it directly using the [HTML manifest's source paths](/docs/contracts/html-output.md). Section links wrap on narrow screens, Source keeps your caret and the Watch feed shows builds from the first save.

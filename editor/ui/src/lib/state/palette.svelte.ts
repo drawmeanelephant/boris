@@ -98,7 +98,7 @@ export function paletteEnabled(): Map<string, boolean> {
       if (item.kind === 'parent') return [paletteItemKey(item), parentNode() !== null] as const;
       if (item.kind === 'impact-here') return [paletteItemKey(item), activeNode() !== null && !problems.running] as const;
       if (item.kind === 'save') return [paletteItemKey(item), dirty() && !buffer.readOnly && !buffer.saveInFlight] as const;
-      if (item.kind === 'preview') return [paletteItemKey(item), preview.data?.phase !== 'running'] as const;
+      if (item.kind === 'preview') return [paletteItemKey(item), preview.canRebuild] as const;
       if (item.kind === 'command' && item.mode === 'graph_export') {
         return [paletteItemKey(item), !problems.running && graph.payload?.graph_status === 'ready'] as const;
       }

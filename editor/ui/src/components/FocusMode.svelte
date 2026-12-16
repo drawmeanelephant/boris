@@ -441,7 +441,7 @@
       <button
         type="button"
         class="chrome-button"
-        disabled={preview.data?.phase === 'running'}
+        disabled={!preview.canRebuild}
         onclick={onRebuild}
         title="Rebuild the compiled Boris preview (live in the workspace Preview pane)"
       >Rebuild preview</button>

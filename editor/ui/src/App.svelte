@@ -653,7 +653,7 @@
     if (item.kind === 'parent') return parentNode() !== null;
     if (item.kind === 'impact-here') return activeNode() !== null && !problems.running;
     if (item.kind === 'save') return dirty() && !buffer.readOnly && !buffer.saveInFlight;
-    if (item.kind === 'preview') return preview.data?.phase !== 'running';
+    if (item.kind === 'preview') return preview.canRebuild;
     if (item.kind === 'command') return !problems.running;
     if (item.kind === 'watch-start') return watchStartEnabled();
     if (item.kind === 'watch-stop') return watchStopEnabled();

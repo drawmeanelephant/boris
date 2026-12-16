@@ -752,7 +752,8 @@ Each command runs in the project root with a 120 s timeout and 16 MiB output
 caps. A successful save, create, rename, or delete marks a previously
 successful preview `stale` without advancing `generation`. The shell requests
 a rebuild after each change or when the author selects **Rebuild preview**.
-Watch retains exclusive ownership while active (section 7.4).
+While Watch owns the output (section 7.4), the shell refreshes Preview state
+after changes instead of requesting a build and disables manual rebuilds.
 The host never watches or renders source, and it
 never transforms HTML on the way out: the iframe shows the bytes Boris
 committed. Boris's staged commit preserves the last valid `dist/` tree after a

@@ -626,7 +626,9 @@ The authenticated endpoints (same session token, loopback `Host`, and
 
 While Watch owns the output (including its restart window), Preview rebuild
 and Build HTML return `409 {"error":"watch_daemon_active"}`.
-`/api/preview/state` carries a `watch_active` flag. Stop Watch and rebuild
+`/api/preview/state` carries a `watch_active` flag. While it is set, the
+editor disables manual Preview rebuilds and checks Preview state on save
+instead of starting a competing build. Stop Watch and rebuild
 Preview to confirm the served `dist/` matches the profile.
 
 Validation-daemon coexistence: both daemons may run. The watch daemon (HTML

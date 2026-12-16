@@ -358,8 +358,9 @@ an older `dist/` page as current. Without a profile, preview builds
 `content/` into `dist/` using the default layout.
 
 Watch reads the project profile at startup. Restart Watch after changing
-`boris.json`. While Watch runs, it owns the HTML output. Stop Watch before
-using **Build HTML** or **Rebuild preview**.
+`boris.json`. While Watch runs, it owns the HTML output. Check the Watch
+event feed for the result of a save. Stop Watch before using **Build HTML**
+or **Rebuild preview** to verify the saved page.
 
 You can also trigger a build with **Rebuild preview**. The UI reports
 `idle`, `running`, `success`, `failed`, and `stale` distinctly. If
