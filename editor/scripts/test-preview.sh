@@ -60,7 +60,13 @@ curl --fail --silent --show-error --dump-header "$work/initial-headers" --cookie
 grep -qi '^referrer-policy: no-referrer' "$work/initial-headers"
 cmp "$work/initial.html" "$work/project/dist/index.html"
 
+mkdir -p "$work/project/content/notes"
+printf '%s\n' '---' 'title: Kyoto' 'id: travel/京都' '---' '' '# Kyoto' '[[index|Home]]' >"$work/project/content/notes/trip.md"
 current="$(api_post /api/preview/rebuild '{}')"
+node -e '
+  const route=JSON.parse(process.argv[1]).routes?.find(r=>r.source_path==="content/notes/trip.md");
+  if (route?.output_path!=="travel/京都.html" || route.entity_id!=="travel/京都") throw Error("explicit id lost in Preview routes");
+' "$current"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null||r.generation!==1||r.exit_code!==0) throw Error("first preview build failed or kept a stale reason")' "$current"
 preview_url="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).preview_url)' "$current")"
 preview_origin="$(node -e 'process.stdout.write(new URL(process.argv[1]).origin)' "$preview_url")"
@@ -79,6 +85,7 @@ bad_origin="$(curl --silent --output /dev/null --write-out '%{http_code}' -H 'Or
 [[ "$bad_origin" == "403" ]]
 curl --fail --silent --show-error --cookie-jar "$work/cookies" "$preview_url" >"$work/served.html"
 cmp "$work/served.html" "$work/project/dist/index.html"
+curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/travel/%E4%BA%AC%E9%83%BD.html" | grep -q 'Kyoto'
 
 (cd "$work/project" && "$boris_bin" build --input content --html-dir expected >/dev/null)
 cmp "$work/project/dist/index.html" "$work/project/expected/index.html"
@@ -88,14 +95,14 @@ traversal="$(curl --path-as-is --silent --output /dev/null --write-out '%{http_c
 opened="$(api_post /api/files/open '{"path":"content/index.md"}')"
 fingerprint="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).fingerprint)' "$opened")"
 saved="$(api_post /api/files/save "{\"path\":\"content/index.md\",\"content\":\"# Preview changed\\n\",\"fingerprint\":\"$fingerprint\"}")"
+node -e 'if (JSON.parse(process.argv[1]).routes !== null) throw Error("stale routes")' "$(api_get /api/preview/state)"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.status!=="saved") throw Error("source save failed")' "$saved"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="stale"||r.stale_reason!=="earlier_build"||r.generation!==1||r.exit_code!==null) throw Error("old output reported as current after save")' "$(api_get /api/preview/state)"
 current="$(api_post /api/preview/rebuild '{}')"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null||r.generation!==2) throw Error("save rebuild did not advance")' "$current"
+NODE_PATH="$(dirname "$3")/node_modules" node "$(dirname "$0")/preview-frame-check.cjs" "$base_url/#token=$token" "Preview changed"
 curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/" >"$work/last-good.html"
 grep -q 'Preview changed' "$work/last-good.html"
-
-NODE_PATH="$(dirname "$3")/node_modules" node "$(dirname "$0")/preview-frame-check.cjs" "$base_url/#token=$token" "Preview changed"
 
 stale_state="$(api_get /api/preview/state)"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null) throw Error("successful preview state kept a stale reason")' "$stale_state"
@@ -142,6 +149,8 @@ recovered="$(api_post /api/preview/rebuild '{}')"
 node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="success"||r.stale_reason!==null||r.generation!==Number(process.argv[2])+1||r.exit_code!==0) throw Error("multi-target preview did not recover: "+r.message)' "$recovered" "$stale_generation"
 curl --fail --silent --show-error --cookie "$work/cookies" "$preview_origin/" >"$work/recovered.html"
 cmp "$work/project/dist/index.html" "$work/recovered.html"
+api_post /api/commands/run '{"mode":"html_build"}' >/dev/null
+node -e 'const r=JSON.parse(process.argv[1]); if(r.phase!=="stale"||r.routes!==null) throw Error("Build HTML retained preview routes")' "$(api_get /api/preview/state)"
 grep -q 'Changed after switching outputs' "$work/recovered.html"
 grep -q 'Changed after switching outputs' "$work/project/public/index.html"
 

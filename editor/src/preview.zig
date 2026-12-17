@@ -18,6 +18,11 @@ pub const Phase = enum { idle, running, success, failed, stale };
 
 pub const StaleReason = enum { earlier_build, failed_rebuild };
 
+const RouteManifest = struct {
+    format_version: []const u8,
+    entries: []struct { source_path: []const u8, output_path: []const u8, entity_id: []const u8 },
+};
+
 pub const Manager = struct {
     project_root: []const u8,
     boris_path: []const u8,
@@ -29,6 +34,12 @@ pub const Manager = struct {
     used_stderr_fallback: bool = false,
     message: [1024]u8 = undefined,
     message_len: usize = 0,
+    routes: ?std.json.Parsed(RouteManifest) = null,
+
+    pub fn clearRoutes(self: *Manager) void {
+        if (self.routes) |routes| routes.deinit();
+        self.routes = null;
+    }
 
     pub fn init(io: Io, project_root: []const u8, boris_path: []const u8, port: u16) Manager {
         const existing = hasIndex(io, project_root);
@@ -45,6 +56,7 @@ pub const Manager = struct {
 
     pub fn invalidate(self: *Manager, message: []const u8) void {
         if (self.phase != .success) return;
+        self.clearRoutes();
         self.phase = .stale;
         self.stale_reason = .earlier_build;
         self.exit_code = null;
@@ -52,6 +64,7 @@ pub const Manager = struct {
     }
 
     pub fn rebuild(self: *Manager, allocator: std.mem.Allocator, io: Io) void {
+        self.clearRoutes();
         self.phase = .running;
         self.stale_reason = null;
         self.exit_code = null;
@@ -71,6 +84,7 @@ pub const Manager = struct {
             return;
         };
         if (!hasIndex(io, self.project_root)) {
+            self.clearRoutes();
             self.phase = .failed;
             self.setMessage("Boris reported a successful build but did not produce dist/index.html.");
             return;
@@ -93,11 +107,13 @@ pub const Manager = struct {
             const before = try self.profileFingerprint(allocator, io);
             const plan = try self.run(allocator, io, &.{ self.boris_path, "plan", "--profile", "boris.json" });
             defer allocator.free(plan);
-            if (!try targetsDist(allocator, plan)) return error.NoPreviewTarget;
+            const input = try previewInput(allocator, plan);
+            defer allocator.free(input);
 
             allocator.free(try self.run(allocator, io, &.{ self.boris_path, "build", "--profile", "boris.json", "--incremental" }));
             const after = try self.profileFingerprint(allocator, io);
             if (!std.mem.eql(u8, &before, &after)) return error.ProfileChanged;
+            self.routes = readRoutes(allocator, io, self.project_root, input) catch null;
             return;
         }
         const argv: []const []const u8 = if (discovered.input_mode == .cooklang)
@@ -105,6 +121,7 @@ pub const Manager = struct {
         else
             &.{ self.boris_path, "build", "--input", "content", "--incremental", "--html-dir", "dist" };
         allocator.free(try self.run(allocator, io, argv));
+        self.routes = readRoutes(allocator, io, self.project_root, "content") catch null;
     }
 
     fn profileFingerprint(self: *const Manager, allocator: std.mem.Allocator, io: Io) !file_api.Fingerprint {
@@ -141,6 +158,7 @@ pub const Manager = struct {
             .used_stderr_fallback = self.used_stderr_fallback,
             .message = self.message[0..self.message_len],
             .preview_url = url,
+            .routes = if (self.routes) |routes| routes.value.entries else null,
             // Honest coexistence signal: while a managed watch daemon owns
             // the dist/ writer seat, rebuild requests are refused with
             // `watch_daemon_active` and the tree refreshes come from the
@@ -168,12 +186,13 @@ pub const Manager = struct {
     }
 };
 
-fn targetsDist(allocator: std.mem.Allocator, bytes: []const u8) !bool {
+fn previewInput(allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     // Plan schemas 1-3 share this projection. Boris builds every HTML target,
     // not just the public one or the first one in canonical order.
     const Plan = struct {
         format: []const u8,
         schema_version: u8,
+        input: []const u8,
         targets: []const struct { output: []const u8, projections: struct { html: bool } },
     };
     const plan = std.json.parseFromSlice(Plan, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidPreviewPlan;
@@ -181,9 +200,35 @@ fn targetsDist(allocator: std.mem.Allocator, bytes: []const u8) !bool {
     if (!std.mem.eql(u8, plan.value.format, "boris-publication-plan") or
         plan.value.schema_version < 1 or plan.value.schema_version > 3) return error.InvalidPreviewPlan;
     for (plan.value.targets) |target| {
-        if (target.projections.html and std.mem.eql(u8, target.output, "dist")) return true;
+        if (target.projections.html and std.mem.eql(u8, target.output, "dist")) return allocator.dupe(u8, plan.value.input);
     }
-    return false;
+    return error.NoPreviewTarget;
+}
+
+// Snapshot only the mapping from this incremental build. Never consult a
+// prior graph or infer a route from a filename when the compiler lacks it.
+fn readRoutes(allocator: std.mem.Allocator, io: Io, project_root: []const u8, input: []const u8) !std.json.Parsed(RouteManifest) {
+    var root = try Io.Dir.cwd().openDir(io, project_root, .{ .follow_symlinks = false });
+    defer root.close(io);
+    var dist = try root.openDir(io, "dist", .{ .follow_symlinks = false });
+    defer dist.close(io);
+    var cache = try dist.openDir(io, ".boris-cache", .{ .follow_symlinks = false });
+    defer cache.close(io);
+    var file = try cache.openFile(io, "manifest.json", .{ .allow_directory = false, .follow_symlinks = false });
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const bytes = try reader.interface.allocRemaining(allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(RouteManifest, allocator, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    errdefer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.format_version, "boris-cache-v7-doclink-resolution")) return error.UnsupportedArtifact;
+    for (parsed.value.entries) |*entry| {
+        if (!safePath(entry.output_path) or !std.mem.endsWith(u8, entry.output_path, ".html") or
+            std.mem.indexOfAny(u8, entry.output_path, "?#\r\n\t") != null) return error.InvalidPath;
+        entry.source_path = try std.fmt.allocPrint(parsed.arena.allocator(), "{s}/{s}", .{ input, entry.source_path });
+        try file_api.validatePath(entry.source_path);
+    }
+    return parsed;
 }
 
 const StaticContext = struct {
@@ -237,8 +282,8 @@ fn handleStatic(context: *StaticContext, stream: net.Stream) !void {
     const query_authorized = queryHasToken(request.head.target, &context.token);
     if (!query_authorized and !cookieHasToken(cookie, context.port, &context.token)) return staticResponse(&request, .forbidden, "Forbidden", "text/plain", null);
     const target = stripQuery(request.head.target);
-    const relative = if (std.mem.eql(u8, target, "/")) "index.html" else target[1..];
-    if (!safePath(relative)) return staticResponse(&request, .bad_request, "Invalid path", "text/plain", null);
+    var decoded: [4096]u8 = undefined;
+    const relative = previewPath(target, &decoded) orelse return staticResponse(&request, .bad_request, "Invalid path", "text/plain", null);
     var root = Io.Dir.cwd().openDir(context.io, context.project_root, .{ .follow_symlinks = false }) catch return staticResponse(&request, .service_unavailable, "Preview unavailable", "text/plain", null);
     defer root.close(context.io);
     var dist = root.openDir(context.io, "dist", .{ .follow_symlinks = false }) catch return staticResponse(&request, .not_found, "Not found", "text/plain", null);
@@ -333,6 +378,24 @@ fn validOrigin(origin_optional: ?[]const u8, port: u16) bool {
     return std.ascii.eqlIgnoreCase(origin, std.fmt.bufPrint(&a, "http://127.0.0.1:{d}", .{port}) catch return false) or std.ascii.eqlIgnoreCase(origin, std.fmt.bufPrint(&b, "http://localhost:{d}", .{port}) catch return false);
 }
 
+// Accept UTF-8 and the punctuation browsers escape in URL pathnames.
+// Separators, dots and other structural characters must remain literal.
+fn previewPath(target: []const u8, buffer: []u8) ?[]const u8 {
+    if (std.mem.eql(u8, target, "/")) return "index.html";
+    if (!std.mem.startsWith(u8, target, "/")) return null;
+    const path = target[1..];
+    if (path.len > buffer.len) return null;
+    for (path, 0..) |byte, i| {
+        if (byte != '%') continue;
+        if (path.len - i < 3) return null;
+        var escaped: [1]u8 = undefined;
+        _ = std.fmt.hexToBytes(&escaped, path[i + 1 ..][0..2]) catch return null;
+        if (escaped[0] < 0x80 and std.mem.indexOfScalar(u8, "\"<>^`{}", escaped[0]) == null) return null;
+    }
+    const decoded = std.Uri.percentDecodeBackwards(buffer[0..path.len], path);
+    return if (safePath(decoded) and std.unicode.utf8ValidateSlice(decoded)) decoded else null;
+}
+
 fn safePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/' or std.mem.indexOfAny(u8, path, "\\%\x00") != null) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
@@ -357,6 +420,15 @@ test "preview authorization and path guards are exact" {
     try std.testing.expect(safePath("guides/start.html"));
     try std.testing.expect(!safePath("guides/../secret"));
     try std.testing.expect(!safePath("%2e%2e/secret"));
+}
+
+test "preview accepts browser-encoded page punctuation without decoding arbitrary ASCII" {
+    var buffer: [128]u8 = undefined;
+    const path = previewPath("/api/%7Bslug%7d/%22%3C%3E%5E%60.html", &buffer) orelse return error.InvalidPath;
+    try std.testing.expectEqualStrings("api/{slug}/\"<>^`.html", path);
+    for ([_][]const u8{ "/%2e", "/%2F", "/%5c", "/%25", "/%00", "/%41", "/%ff", "/%7", "/%ZZ" }) |invalid| {
+        try std.testing.expect(previewPath(invalid, &buffer) == null);
+    }
 }
 
 test "stale_reason names the earlier build at startup and the failed rebuild after one" {

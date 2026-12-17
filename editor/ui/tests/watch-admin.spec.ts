@@ -107,14 +107,12 @@ function mockWatchDaemon() {
 
 type WatchApiOptions = {
   watchMode?: WatchMode;
-  startRunning?: boolean;
   rebuildResponse?: { status: number; body: Record<string, unknown> };
 };
 
 async function installWatchApi(page: Page, options: WatchApiOptions = {}): Promise<ReturnType<typeof mockWatchDaemon>> {
   const watchMode = options.watchMode ?? 'supported';
   const daemon = mockWatchDaemon();
-  if (options.startRunning) daemon.start();
   const refuseBody = JSON.stringify({ error: 'watch_unsupported' });
 
   await page.route('**/api/health', route => route.fulfill({
@@ -194,8 +192,9 @@ async function installWatchApi(page: Page, options: WatchApiOptions = {}): Promi
       contentType: 'application/json', body: JSON.stringify(daemon.state())
     }));
     await page.route(/\/api\/watch\/events/, route => {
-      const after = Number(new URL(route.request().url()).searchParams.get('after') ?? '-1');
-      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(daemon.events(after)) });
+      const after = new URL(route.request().url()).searchParams.get('after') ?? '0';
+      if (!/^\d{1,20}$/.test(after)) return route.fulfill({ status: 400, json: { error: 'invalid_query' } });
+      return route.fulfill({ json: daemon.events(Number(after)) });
     });
     await page.route('**/api/watch/start', route => route.fulfill({
       contentType: 'application/json',
@@ -345,9 +344,9 @@ test('starting Watch supersedes an older Preview response (#1283)', async ({ pag
 });
 
 test('stopping Watch supersedes a delayed rebuild refusal (#1283)', async ({ page }) => {
-  await installWatchApi(page, { startRunning: true });
+  await installWatchApi(page);
   const note = page.getByRole('status', { name: 'Watch daemon active note' });
-  await expect(note).toBeVisible();
+  await expect(page.locator('.watch-state')).toContainText('idle');
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route('**/api/preview/rebuild', async route => {
@@ -357,6 +356,8 @@ test('stopping Watch supersedes a delayed rebuild refusal (#1283)', async ({ pag
   const build = page.waitForRequest('**/api/preview/rebuild');
   await page.getByRole('button', { name: 'Rebuild preview' }).click();
   const pending = await build;
+  await page.getByRole('button', { name: 'Start watch daemon' }).click();
+  await expect(note).toBeVisible();
   await page.getByRole('button', { name: 'Stop watch daemon' }).click();
   await expect(note).toBeHidden();
   release();
@@ -367,28 +368,27 @@ test('stopping Watch supersedes a delayed rebuild refusal (#1283)', async ({ pag
 
 test('a rebuild refused by the active daemon points at the Watch pane and recovers after stop', async ({ page }) => {
   const daemon = await installWatchApi(page, {
-    startRunning: true,
     rebuildResponse: { status: 409, body: { error: 'watch_daemon_active' } }
   });
   const stateLine = page.getByRole('status', { name: 'Watch daemon state' });
-  await expect(stateLine).toHaveText('Watch daemon is running.');
-  // The additive watch_active flag from /api/preview/state drives the note.
+  await expect(stateLine).toContainText('idle');
+  // Another tab starts Watch between this tab's polls.
+  daemon.start();
+  await page.getByRole('button', { name: 'Rebuild preview', exact: true }).click();
   const note = page.getByRole('status', { name: 'Watch daemon active note' });
-  await expect(note).toContainText('The watch daemon is active');
   await expect(note).toContainText('Watch pane');
 
-  await page.getByRole('button', { name: 'Rebuild preview', exact: true }).click();
   const previewState = page.locator('.preview-state');
-  await expect(previewState).toContainText('refused');
-  await expect(previewState).toContainText('Watch pane');
   // The optimistic running phase is undone: the preview is honestly idle again.
   await expect(previewState).toContainText('idle:');
-  await expect(page.getByRole('button', { name: 'Rebuild preview', exact: true })).toBeEnabled();
+  const rebuild = page.getByRole('button', { name: 'Rebuild preview', exact: true });
+  await expect(rebuild).toBeDisabled();
 
+  await expect(stateLine).toHaveText('Watch daemon is running.', { timeout: 8000 });
   await page.getByRole('button', { name: 'Stop watch daemon', exact: true }).click();
   await expect(stateLine).toHaveText('Watch daemon is idle. Start it to build on change.');
   await expect(note).toBeHidden();
-  void daemon;
+  await expect(rebuild).toBeEnabled();
 });
 
 test('watch controls are visibly named and reachable by keyboard and palette', async ({ page }) => {

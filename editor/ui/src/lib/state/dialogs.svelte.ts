@@ -11,6 +11,8 @@ import type { PendingResolution } from '../types';
 export const dialogs = $state({
   pendingResolution: null as PendingResolution | null,
   createPath: 'content/new-page.md',
+  page: null as { title: string; parent: string; folder: string; pathEdited: boolean } | null,
+  creating: false,
   createError: '',
   renamePath: '',
   renameError: '',

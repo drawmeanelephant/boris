@@ -4543,6 +4543,7 @@ fn writeIncrementalCaches(
         const verified = &verified_outputs[page_idx];
         cache_entries[page_idx] = .{
             .entity_id = page.entity_id,
+            .source_path = page.source_path,
             .fingerprint = fingerprints[page_idx],
             .output_path = page.output_path,
             .selected_layout = page_sel_paths[page_idx],

@@ -284,6 +284,7 @@ export type PreviewState = {
   used_stderr_fallback: boolean;
   message: string;
   preview_url: string;
+  routes?: Array<{ source_path: string; output_path: string; entity_id: string }> | null;
   watch_active?: boolean;
   stale_reason?: 'earlier_build' | 'failed_rebuild' | null;
 };

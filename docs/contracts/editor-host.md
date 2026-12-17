@@ -47,7 +47,7 @@ version negotiation and no `Accept`-style content negotiation; the API is
   every affected spec in `editor/ui/tests/` in the same change;
 - additive fields are allowed, but must be documented here as additive so a
   consumer knows they may be absent (existing examples: `watch_active` and
-  `stale_reason` on `/api/preview/state`,
+  `stale_reason` and `routes` on `/api/preview/state`,
   `supported`/`validate_watch`/`watch_json` on `/api/version`, `skipped` on
   `/api/recovery`);
 - changing a fixed Boris invocation in §6 or §7 is also a contract change:
@@ -720,8 +720,11 @@ that serves **only** the committed `dist/` bytes.
   origin. The query form exists because iframe subresources cannot carry
   the launch fragment. Every preview response, including refusals, sets
   `Referrer-Policy: no-referrer`.
-- Paths are guarded exactly as the shell's static paths are (no leading `/`, no
-  `\`, `%`, NUL, `.`, `..`), `dist/` is opened without following symlinks, and
+- The preview origin accepts percent escapes for non-ASCII bytes of valid
+  UTF-8 page names and the punctuation browsers encode in URL paths
+  (double quote, angle brackets, caret, backtick and braces). Other ASCII
+  escapes are refused. Decoded relative paths reject a leading `/`, `\`,
+  `%`, NUL, empty segments, `.` and `..`. `dist/` is opened without following symlinks, and
   files are read with a 32 MiB ceiling. Missing files are `404`; there is no
   directory listing and no other tree is reachable.
 - Responses are `no-store` with `nosniff` and a content type from the file
@@ -731,8 +734,8 @@ that serves **only** the committed `dist/` bytes.
 ### 8.2 Fixed rebuild command
 
 With a root `boris.json`, the host runs `boris plan --profile boris.json`
-before `boris build --profile boris.json --incremental`. Preview reads only
-the HTML output selection from [publication plans](publication-plan.md) of
+before `boris build --profile boris.json --incremental`. Preview reads
+the input root and HTML output selection from [publication plans](publication-plan.md) of
 schema 1, 2 or 3. This does not widen the forwarded `plan` command's schema
 support (section 6). At least one HTML target must have normalized `output`
 equal to `dist`. It need not be first or public.
@@ -749,14 +752,15 @@ Each command runs in the project root with a 120 s timeout and 16 MiB output
 caps. A successful save, create, rename, or delete marks a previously
 successful preview `stale` without advancing `generation`. The shell requests
 a rebuild after each change or when the author selects **Rebuild preview**.
-Watch retains exclusive ownership while active (section 7.4).
+While Watch owns the output (section 7.4), the shell refreshes Preview state
+after changes instead of requesting a build and disables manual rebuilds.
 The host never watches or renders source, and it
 never transforms HTML on the way out: the iframe shows the bytes Boris
 committed. Boris's staged commit preserves the last valid `dist/` tree after a
 failed rebuild.
 
 `GET /api/preview/state` returns `{phase, generation, exit_code,
-used_stderr_fallback, message, preview_url, watch_active, stale_reason}`, and a
+used_stderr_fallback, message, preview_url, watch_active, stale_reason, routes}`, and a
 `200` from `POST /api/preview/rebuild` returns the same object after the build:
 
 | `phase` | Meaning |
@@ -771,12 +775,25 @@ If `dist/index.html` is present when the host process starts, the first
 `/api/preview/state` is `stale` (generation `0`) rather than empty `idle`, so
 the shell can frame the existing bytes.
 
+`routes` (additive) is a snapshot from the successful Preview generation's
+[incremental manifest](html-output.md). Each entry carries `entity_id`, the
+project-relative `source_path` (plan input or `content` plus PageDb source),
+and the target-relative `output_path`. The host reads at most 32 MiB from
+`dist/.boris-cache/manifest.json` after the build. It returns `null` for
+unavailable, unsupported or invalid mappings, including v7 entries without
+source paths, and when Preview is not current. A separate `html_build`
+invalidates a current Preview because it can replace the tree independently.
+The shell never substitutes a filename-derived route. **Preview this page**
+checks the host's current state before opening the mapped path on the same
+preview origin. If a rebuild is already pending, it uses that result instead
+of the previous generation's routes. **Browse site** opens `/`.
+
 `stale_reason` (additive) names the host fact behind `stale`, and is `null`
 whenever `phase` is anything else:
 
 | `stale_reason` | Meaning |
 |---|---|
-| `earlier_build` | Output existed at startup, a file changed, or Watch started since the last successful preview build; `exit_code` is `null` |
+| `earlier_build` | Output existed at startup, a file changed, Build HTML ran, or Watch started since the last successful preview build; `exit_code` is `null` |
 | `failed_rebuild` | A preview request failed or could not confirm the selected `dist/` output. An existing `dist/index.html` remains available. |
 
 A shell talking to a host without the field may fall back to `exit_code`

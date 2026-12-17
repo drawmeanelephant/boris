@@ -8,16 +8,20 @@ import type { ErrorResponse, PreviewState } from '../types';
 export type PreviewWidth = 'full' | '375' | '768' | '1440';
 
 let hostState = $state.raw<PreviewState | null>(null);
-let building = $state(false);
+let pending = $state(false);
 let requestId = 0;
 const displayed = $derived<PreviewState | null>(
-  building && hostState ? { ...hostState, phase: 'running' } : hostState
+  pending && hostState ? { ...hostState, phase: 'running' } : hostState
 );
 
 export const preview = $state({
   get data() { return displayed; },
+  get watchActive(): boolean { return !!hostState?.watch_active || this.watchRefusal; },
+  get canRebuild(): boolean { return !this.watchActive && displayed?.phase !== 'running'; },
   status: 'Preview is not running.',
   width: 'full' as PreviewWidth,
+  // Explicit jumps only. Selecting a file must not interrupt site browsing.
+  destination: { source: null as string | null },
   // True after the host refused a rebuild with watch_daemon_active. Cleared
   // by a fresh authoritative preview payload or by the watch state module
   // when the daemon is observed stopping.
@@ -30,15 +34,26 @@ export function setPreview(state: PreviewState) {
   preview.watchRefusal = false;
 }
 
+export function previewSource(source: string) {
+  preview.destination = { source };
+  // Another tab may have reassigned the previous route. Do not frame it
+  // while checking the host, or supersede a rebuild already in flight.
+  if (pending) return;
+  pending = true;
+  preview.status = 'Checking the saved page with Boris...';
+  return refreshPreviewState();
+}
+
 export async function requestPreviewBuild() {
+  if (preview.watchActive) return refreshPreviewState();
   const id = ++requestId;
   const started = Date.now();
-  building = true;
+  pending = true;
   preview.status = 'Boris preview build is running…';
   const result = await api<PreviewState | ErrorResponse>('/api/preview/rebuild', { method: 'POST', body: '{}' });
   if (id !== requestId) return;
   if (result.response.ok) {
-    building = false;
+    pending = false;
     setPreview(result.data as PreviewState);
     preview.status += ` (${elapsedLabel(started)})`;
     return;
@@ -60,7 +75,7 @@ export async function refreshPreviewState(error?: string) {
   const id = ++requestId;
   const state = await api<PreviewState>('/api/preview/state');
   if (id !== requestId) return;
-  building = false;
+  pending = false;
   if (state.response.ok) {
     setPreview(state.data);
   } else {
@@ -70,9 +85,9 @@ export async function refreshPreviewState(error?: string) {
     preview.status = 'Preview state unavailable. Rebuild to refresh.';
   }
   if (error === 'watch_daemon_active') {
-    preview.watchRefusal = true;
-    preview.status = 'Preview rebuild was refused: the watch daemon owns the dist/ writer while it runs. Stop the watch daemon in the Watch pane to rebuild manually.';
+    preview.watchRefusal = !state.response.ok || state.data.watch_active === undefined;
   } else if (error) {
     preview.status = `Preview host failed: ${error}. Existing output is not current.`;
   }
+  if (state.response.ok) return state.data;
 }

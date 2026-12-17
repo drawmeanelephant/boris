@@ -204,6 +204,14 @@ and Rename dialogs disable their submit action while the path field is empty,
 so a cleared field and Enter state the condition (native form invalidity)
 instead of failing silently.
 
+**New page** creates a Markdown file with a title, optional parent ID and
+matching heading. It suggests a path in the open content folder and stops
+changing the suggestion once you edit it. Parents come from the latest
+successful Preview's page IDs or the Boris graph. **Load parents from Boris**
+runs Build diagnostics when neither is available. Creation uses the same
+no-clobber endpoint as **Create file**. Enter places the caret below the
+heading. A collision keeps the form open with your choices intact.
+
 Dirty buffers are periodically snapshotted to the disposable OS user-cache
 state root. A later editor process labels them as recovered and requires an
 explicit Restore or Discard action; recovery data never becomes repository
@@ -443,6 +451,13 @@ so delegation is the default answer until the posture argument is written down.
 
 Saving, creating, renaming, or deleting a file marks a successful preview
 stale and requests a build. Authors can also use **Rebuild preview**.
+**Preview this page** in Source opens the compiler's route for the saved
+file. The host takes the source and output paths from the incremental
+manifest, not the filename or a previous graph. If no route is available,
+the pane explains why it opens the homepage. **Browse site** returns to
+the homepage. Preview follows a renamed page and returns to site browsing
+when that page is deleted. The width controls follow the frame. At a fixed width,
+**Focus preview** returns keyboard focus to the scrollable region.
 The host never watches or renders source,
 and its preview origin terminates with the editor process.
 
@@ -611,7 +626,9 @@ The authenticated endpoints (same session token, loopback `Host`, and
 
 While Watch owns the output (including its restart window), Preview rebuild
 and Build HTML return `409 {"error":"watch_daemon_active"}`.
-`/api/preview/state` carries a `watch_active` flag. Stop Watch and rebuild
+`/api/preview/state` carries a `watch_active` flag. While it is set, the
+editor disables manual Preview rebuilds and checks Preview state on save
+instead of starting a competing build. Stop Watch and rebuild
 Preview to confirm the served `dist/` matches the profile.
 
 Validation-daemon coexistence: both daemons may run. The watch daemon (HTML
@@ -1055,11 +1072,11 @@ layers feedback on top:
   scroll container, and the spy listens to it as well as the window — bound
   whenever Review mounts the rail, including after a cold Author open; a
   rail scroll releases a jump target outside the rail. On narrow viewports
-  the active pill scrolls into the visible strip of the pill row, and edge
-  bars hint content beyond the clip.
+  links wrap rather than scrolling out of view.
 - **Focus hand-off.** Every nav target is a programmatic focus target
   (`tabindex="-1"`); after a jump, the next Tab continues from the landed
-  section. Modifier-clicks keep native hash-link behavior.
+  section. Source focuses the open textarea at the existing caret.
+  Modifier-clicks keep native hash-link behavior.
 - **Launch fragment is preserved.** The fragment is the editor's launch
   channel (the session token rides in it), so a nav click rewrites it as
   `#token=…&section=<id>` instead of a bare `#<id>` — reloading after a

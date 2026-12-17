@@ -12,6 +12,7 @@ const DurablePage = page_mod.DurablePage;
 
 pub const CacheEntry = struct {
     entity_id: []const u8,
+    source_path: []const u8 = "",
     fingerprint: []const u8,
     output_path: []const u8,
     /// Effective selected layout path for this target/page (workspace-relative).
@@ -29,6 +30,7 @@ pub const CacheManifest = struct {
 
 pub const ParsedCacheEntry = struct {
     entity_id: []const u8,
+    source_path: []const u8 = "",
     fingerprint: []const u8,
     output_path: []const u8,
     /// Effective selected layout; missing on older manifests forces re-render via format bump.
@@ -196,6 +198,8 @@ pub fn writeCacheManifest(allocator: std.mem.Allocator, writer: anytype, manifes
     for (manifest.entries, 0..) |entry, i| {
         try buf.appendSlice(allocator, "    {\n      \"entity_id\": ");
         try json_out.writeString(&buf, allocator, entry.entity_id);
+        try buf.appendSlice(allocator, ",\n      \"source_path\": ");
+        try json_out.writeString(&buf, allocator, entry.source_path);
         try buf.appendSlice(allocator, ",\n      \"fingerprint\": ");
         try json_out.writeString(&buf, allocator, entry.fingerprint);
         try buf.appendSlice(allocator, ",\n      \"output_path\": ");

@@ -268,9 +268,8 @@ button.primary kbd { background: var(--kbd-on-accent-bg); border-color: transpar
 .disclosure ul { margin: var(--space-1) 0 0; padding-left: var(--space-5); }
 
 /* Cards: a top-level pane, and a sub-pane nested inside one. */
-section {
-  /* #941 C: a landed section sits just below the sticky nav instead of
-     flush under it; the JS-measured var keeps the offset honest. */
+/* Section jumps and native keyboard focus both need to clear the sticky nav. */
+section, #workspace :is(a, button, input, select, textarea, summary, [tabindex]) {
   scroll-margin-top: calc(var(--section-nav-h, 3.25rem) + 0.75rem);
 }
 .pane {
@@ -451,10 +450,7 @@ header[data-density='author'] h1 { font-size: var(--text-2xl-compact); }
 /* #941 C: the nav stays reachable after any jump. The header is not sticky,
    so this sticks cleanly below the viewport top. */
 .section-nav { position: sticky; top: 0; z-index: var(--layer-nav); }
-/* The inner row is the scroller: flex 1 + min-width 0 let it shrink below
-   its content so overflow-x can engage on narrow viewports; the fade bars
-   stay anchored to the non-scrolling nav. */
-.section-nav-row { display: flex; gap: var(--space-1); align-items: center; flex: 1 1 auto; min-width: 0; }
+.section-nav-row { display: flex; flex-wrap: wrap; gap: var(--space-1); align-items: center; flex: 1 1 auto; min-width: 0; }
 .section-nav a { padding: var(--space-1) var(--space-3); border-radius: var(--radius-pill); font-size: var(--text-sm); font-weight: 600; text-decoration: none; transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out); }
 .section-nav a:hover { background: var(--color-accent-soft); text-decoration: underline; }
 /* #941 B: scrollspy active pill mirrors the file-tree active treatment. */
@@ -496,26 +492,6 @@ header[data-density='author'] h1 { font-size: var(--text-2xl-compact); }
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
-/* #941 E: edge affordance for the scrollable mobile pill row — the edge
-   hint is a visible bar, not a silent clip. Bars are positioned against the
-   non-scrolling nav (the row inside is the scroller), come up only on the
-   side that still has content to reach, and only exist ≤52rem. */
-.section-nav-fade {
-  display: none;
-  position: absolute;
-  top: 0.55rem;
-  bottom: 0.55rem;
-  width: 0.15rem;
-  border-radius: var(--radius-pill);
-  background: var(--color-accent-border);
-  opacity: 0;
-  transition: opacity var(--motion-base) var(--ease-out);
-  pointer-events: none;
-}
-.section-nav-fade-start { left: 0.35rem; }
-.section-nav-fade-end { right: 0.35rem; }
-.section-nav.scroll-start .section-nav-fade-start,
-.section-nav.scroll-end .section-nav-fade-end { opacity: 1; }
 
 /* #941 A: arrival highlight. The class is applied by SectionNav on nav
    activation and removed after the pulse; keyframes collapse under the
@@ -844,7 +820,10 @@ main.author-mode .source-surface textarea:focus-visible { outline: none; }
 
 /* --- Preview --------------------------------------------------------------- */
 
-.preview-viewport { overflow-x: auto; border: 1px solid var(--color-border-strong); border-radius: var(--radius-md); }
+#preview { padding: var(--space-3); }
+#preview .pane-heading { align-items: center; gap: var(--space-2); }
+#preview .preview-state { margin: var(--space-2) 0; padding: var(--space-2); }
+.preview-viewport { margin-bottom: var(--space-3); overflow-x: auto; border: 1px solid var(--color-border-strong); border-radius: var(--radius-md); }
 .preview-viewport:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus); outline-offset: calc(-1 * var(--focus-ring-width)); }
 .preview-frame { margin-inline: auto; }
 #preview iframe { display: block; width: 100%; min-height: 36rem; border: 0; background: var(--color-surface); }
@@ -933,6 +912,9 @@ dialog {
   color: var(--color-text);
   box-shadow: var(--shadow-3);
 }
+dialog.new-page { width: min(30rem, calc(100% - 2rem)); }
+.new-page #create-path { font: var(--text-sm)/var(--leading-normal) var(--font-mono); }
+.new-page select + button { margin-top: var(--space-2); }
 dialog::backdrop { background: var(--color-backdrop); }
 /* Native showModal()/close() cannot drive Svelte in/out transitions on the
    dialog element itself, so the fade/scale entrance is a CSS animation keyed
@@ -1246,8 +1228,11 @@ dialog.command-palette .dialog-actions { margin-top: var(--space-3); }
   /* Stacked below its title, the status keeps a real gap; the header is a
      block container here so the flex gap no longer applies. */
   .header-identity, .recovery-banner ul { margin-bottom: var(--space-4); }
-  .section-nav-row { overflow-x: auto; }
-  .section-nav-fade { display: block; }
+  .section-nav { padding: var(--space-2); }
+  .section-nav-row { justify-content: center; }
+  .section-nav a { padding: var(--space-2); }
+  .section-nav-divider, .section-nav-group { display: none; }
+  #source { padding: var(--space-3); }
   main, main.author-mode, .comparison { grid-template-columns: 1fr; }
   .project-pane, .source-pane, .problems-pane { min-height: auto; }
   .analysis-results li { display: block; }
@@ -1271,13 +1256,13 @@ dialog.command-palette .dialog-actions { margin-top: var(--space-3); }
      two columns, with the writing surface taking the freed width. */
   main { grid-template-columns: minmax(17.5rem, 0.5fr) minmax(28rem, 1.8fr) minmax(22rem, 1.15fr); }
   main.author-mode { grid-template-columns: minmax(15rem, 0.5fr) minmax(28rem, 2.2fr); }
-  .workspace-rail { grid-column: auto; max-height: calc(100vh - 14rem); overflow-y: auto; }
+  .workspace-rail { grid-column: auto; max-height: calc(100vh - var(--section-nav-h, 3.25rem) - 2rem); overflow-y: auto; }
   /* Keep rail panes from shrinking below their content: a shrunken box spills
      its controls under the later-painted sibling pane, which covers clicks on
      the boundary buttons (#658; re-hit by the Watch pane over the preview
      viewport radios). The rail itself still scrolls. */
   .workspace-rail > .pane { min-height: 0; flex-shrink: 0; }
-  #preview iframe { min-height: max(20rem, calc(100vh - 30rem)); }
+  #preview iframe { min-height: max(20rem, calc(100vh - 21rem)); }
 }
 
 /* The one reduced-motion gate: every transition and animation collapses, the
