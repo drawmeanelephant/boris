@@ -51,7 +51,7 @@ existence is validated on the **HTML** path only (requires Oliver-rendered ids);
 IR still projects page→page `reference` edges without heading membership checks.
 
 The repository-root [`../../../fixtures/`](../../../fixtures/) remains the
-milestone-2 inventory corpus checked by `src/fixtures_test.zig`.
+compiler test corpus consumed by parser, pipeline, and export tests.
 
 Normative contracts: [../README.md](../README.md),
 [../heading-ids.md](../heading-ids.md).

@@ -1,6 +1,6 @@
 # Acceptance (v0.1)
 
-**Status:** planning / checklist — **not** a second normative contract.  
+**Status:** planning / checklist — **not** a second normative contract.
 Behavior rules live in the [canonical contracts](README.md). Living phase
 snapshot: [`docs/STATUS.md`](../STATUS.md). Release mechanics:
 [`docs/RELEASE-GATE.md`](../RELEASE-GATE.md) and `./scripts/release-gate.sh`.
@@ -13,7 +13,7 @@ Early contracts-and-fixtures bar (kept for archaeology):
 
 1. Normative contracts exist and use a single parent key name (`parent`).
 2. Fixture inventory covers critical graph and parser error categories.
-3. `src/fixtures_test.zig` passes (manifest + file presence).
+3. The historical fixture inventory check passes (retired after compiler coverage).
 4. `zig build test` passes.
 5. README distinguishes implemented vs planned behavior.
 
@@ -77,6 +77,5 @@ Cite these — not redirects or this checklist — for acceptance rules:
 
 Index and redirects: [README.md](README.md).
 
-Root fixture inventory (categories / paths):
-[`../../fixtures/manifest.json`](../../fixtures/manifest.json).  
+Root compiler fixtures: [`../../fixtures/`](../../fixtures/).
 Contract IR goldens: [`fixtures/`](fixtures/).

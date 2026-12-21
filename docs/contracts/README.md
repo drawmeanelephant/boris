@@ -177,19 +177,8 @@ Supporting / historical drafts may also remain in this tree. Prefer linking the
 
 ## Fixture corpus
 
-Machine-oriented content fixtures live at the **repository root**:
-
-```text
-fixtures/
-  manifest.json          # inventory + expected invalid categories
-  content/valid/         # pages that must compile cleanly (when implemented)
-  content/invalid/       # pages that must fail with a documented category
-  expected/              # stable notes useful before IR goldens exist
-```
-
-Tests: `src/fixtures_test.zig` — inventory only (paths + categories). Compiler
-runs against contract fixtures / hardening suites separately (`pipeline`,
-`hardening_test`, release-gate).
+Root [`fixtures/`](../../fixtures/) provides inputs and independent goldens for
+parser, pipeline, scanner, RAG, llms, and publication conformance tests.
 
 ## Rules of use
 

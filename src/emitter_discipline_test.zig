@@ -216,7 +216,6 @@ const modules = [_]Module{
     .{ .name = "emitter_hostile_test.zig", .class = .other },
     .{ .name = "encode.zig", .class = .other },
     .{ .name = "export_scope.zig", .class = .other },
-    .{ .name = "fixtures_test.zig", .class = .other },
     .{ .name = "fuzz.zig", .class = .other },
     .{ .name = "graph.zig", .class = .other },
     .{

@@ -539,18 +539,6 @@ pub fn build(b: *std.Build) void {
     run_unit_tests.setCwd(b.path("."));
     run_unit_tests.step.dependOn(b.getInstallStep());
 
-    // --- Fixture inventory tests (milestone 2) -----------------------------
-    const fixtures_mod = b.createModule(.{
-        .root_source_file = b.path("src/fixtures_test.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const fixtures_tests = b.addTest(.{
-        .root_module = fixtures_mod,
-    });
-    const run_fixtures_tests = b.addRunArtifact(fixtures_tests);
-    run_fixtures_tests.setCwd(b.path("."));
-
     // --- Scanner + identity tests (milestone 4) ----------------------------
     const scanner_mod = b.createModule(.{
         .root_source_file = b.path("src/scanner.zig"),
@@ -1925,7 +1913,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_standard_site_tests.step);
     test_step.dependOn(&run_standard_site_emit_tests.step);
     test_step.dependOn(&run_unit_tests.step);
-    test_step.dependOn(&run_fixtures_tests.step);
     test_step.dependOn(&run_scanner_tests.step);
     test_step.dependOn(&run_source_provider_tests.step);
     test_step.dependOn(&run_artifact_sink_tests.step);
