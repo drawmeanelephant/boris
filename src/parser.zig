@@ -1454,6 +1454,7 @@ test "fixture: valid empty-no-fm" {
     const gpa = std.testing.allocator;
     const raw = try readFixture(gpa, "fixtures/content/valid/empty-no-fm.md");
     defer gpa.free(raw);
+    try std.testing.expectEqual(@as(usize, 0), raw.len);
     const r = parse(raw);
     try std.testing.expect(r.isOk());
     try std.testing.expect(!r.doc.has_frontmatter);
