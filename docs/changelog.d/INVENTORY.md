@@ -2,12 +2,12 @@
 
 **Note (2026-12-11):** the `incremental-search-document-ownership` fragment was
 assembled into the `[2026.12.2]` section of
-[`CHANGELOG.md`](../../CHANGELOG.md) and removed from the queue.
+[the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md) and removed from the queue.
 
 **Note (2026-12-10):** the 23 fragments queued since the v2026.12.0 cut
 (`allocation-light-dirty-expansion` through `wikilink-target-index` in the
 deterministic lexical list) were assembled into the `[2026.12.1]` section of
-[`CHANGELOG.md`](../../CHANGELOG.md) at the v2026.12.1 release cut. Categories
+[the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md) at the v2026.12.1 release cut. Categories
 follow the documented order (Added 5, Changed 9, Fixed 8, Security 1
 bullets) and the fragments are removed from this queue.
 
@@ -15,14 +15,14 @@ bullets) and the fragments are removed from this queue.
 (`benchmark-harness`, `canonical-source-model`, `init-profile-build-guidance`,
 `oliver-cooklang-braced-names`, and
 `remove-html4-redesign-review-screenshots`) were assembled into the
-`[2026.12.0]` section of [`CHANGELOG.md`](../../CHANGELOG.md) at the
+`[2026.12.0]` section of [the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md) at the
 v2026.12.0 release cut. Categories follow the documented order (Added 2,
 Fixed 2, Docs 1 bullets) and the fragments are removed from this queue.
 
 **Note (2026-11-25):** the 35 fragments queued since the v0.9.0 cut
 (`1115-*` through `1167-*` and the slug-named fragments from
 `blueprint-content-resilience` through `watch-json-consumer-recipe`) were
-assembled into the `[2026.11.0]` section of [`CHANGELOG.md`](../../CHANGELOG.md)
+assembled into the `[2026.11.0]` section of [the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md)
 at the v2026.11.0 release cut, the first calendar-versioned release. Categories
 follow the documented order (Added 5, Changed 10, Fixed 13, Security 1, Docs 8
 bullets) and the fragments are removed from this queue. Three bullets were
@@ -35,7 +35,7 @@ release.
 six named fragments (`dialog-empty-submit-disabled`, `focus-writing-mode`,
 `graph-nav-disabled`, `nav-token-preserve`, `section-nav-feedback`,
 `watch-daemon-stop-park`) queued since the v0.8.2 cut were assembled into the
-`[0.9.0]` section of [`CHANGELOG.md`](../../CHANGELOG.md) at the v0.9.0 release
+`[0.9.0]` section of [the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md) at the v0.9.0 release
 cut — categories in the documented order (Added 43, Changed 31, Fixed 69,
 Docs 8 bullets) — and removed from this queue.
 
@@ -48,11 +48,11 @@ Docs 8 bullets) — and removed from this queue.
 `832-html-report-phantom-eio`, `832-remove-dependency-renderjson`,
 `839-docs-publishing-and-cooklang-guides`, `841-parser-package-module`,
 `842-migration-lab-cutover`) were assembled into the `[0.8.2]` section of
-[`CHANGELOG.md`](../../CHANGELOG.md) at the v0.8.2 release cut and removed from
+[the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md) at the v0.8.2 release cut and removed from
 this queue.
 
 **Note (2026-08-25):** the fragments inventoried below were assembled into the
-`[0.8.1]` section of [`CHANGELOG.md`](../../CHANGELOG.md) by the release owner;
+`[0.8.1]` section of [the archive](../archived/CHANGELOG-0.8.0-2026.12.2.md) by the release owner;
 the fragment files themselves are removed from the queue. This table remains as
 release bookkeeping evidence.
 

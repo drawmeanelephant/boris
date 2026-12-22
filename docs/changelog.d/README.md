@@ -33,15 +33,23 @@ notes.
 
 ## Release-owner procedure
 
-1. List fragments with the command above. Process categories in this order:
+1. Keep only **Unreleased** and the latest dated release at the root. Before
+   adding a new version, move the previous dated section verbatim to
+   `docs/archived/CHANGELOG-<version>.md`. Split large releases at category
+   or bullet boundaries into numbered parts below the default 512 KiB
+   source-RAG file limit. Link each file from the root history list and
+   link back to the root. Repair relative destinations and incoming anchors.
+   When revising the same release, update it in place.
+2. List fragments with the command above. Process categories in this order:
    `Added`, `Changed`, `Fixed`, `Security`, `Docs`; within each category, retain
    the lexical filename order from that list.
-2. Copy each bullet into the matching heading in the dated release section of
+3. Copy each bullet into the matching heading in the dated release section of
    `CHANGELOG.md`, preserving its links. Create a heading only when that release
    has bullets for it.
-3. Review the assembled notes, run `git diff --check`, then remove the assembled
-   fragments or move them to the release archive location if the release process
-   keeps one. Leave the template and this README in place.
+4. Reset Unreleased to the fragment pointer. Check the version appears once,
+   review the notes and run `git diff --check` and `zig build test-doc-links`.
+   Remove or archive the assembled fragments. Keep the template, inventory
+   and this README.
 
 Fragments are deliberately plain Markdown: no generator, dependency, or product
 build change is required.

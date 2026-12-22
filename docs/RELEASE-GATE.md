@@ -19,7 +19,8 @@ cut:
    (`build.zig.zon`, `src/pipeline.zig`, `src/job_runner.zig`, and the
    `docs/contracts/cli.md` pin example), then advance the remaining tool ids,
    fixtures, and contract prose that name the previous version.
-4. Name every breaking CLI or output change under **Upgrade notes** in the
+4. [Roll over the changelog and assemble fragments](changelog.d/README.md#release-owner-procedure).
+   Name every breaking CLI or output change under **Upgrade notes** in the
    release section, because the version number does not signal it.
 5. Bump IR `schemaVersion` and other contract versions only by their own
    rules, never because the product version moved.
@@ -159,9 +160,7 @@ Platform-qualified (do not overclaim):
 
 ## Historical milestones (pointer only)
 
-m7–m10 / Feature 1–2 campaign detail lives in `CHANGELOG.md` and optional
-Historical campaign notes formerly under `archive/` were removed from the tree;
-living contracts + STATUS are authoritative.
+For m7–m10 and Features 1–2, see the [early release history](archived/CHANGELOG-pre-0.8.md).
 
 **Still deferred:** mmap, child-process markdown (forbidden).
 

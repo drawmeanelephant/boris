@@ -3,10 +3,7 @@
 > **Archived 2026-08-21 — issue [#691](https://github.com/drawmeanelephant/boris/issues/691).**
 > This file was moved from [`CHANGELOG.md`](../../CHANGELOG.md) to
 > `docs/archived/CHANGELOG-pre-0.8.md` as a historical record.
-> `CHANGELOG.md` now keeps only `[Unreleased]` and `[0.8.0]` (latest release)
-> to reduce agent context. Do not load this file as standing agent context.
-> Git history preserves the full file; this snapshot keeps pre-0.8.0 history
-> reachable without restoring the whole document.
+> See [0.8.0 through 2026.12.2](CHANGELOG-0.8.0-2026.12.2.md) for the next releases.
 
 **As of:** 2026-07-21 · `v0.8.1 candidate` / `boris/0.8.1` · base IR `0.2.0` ·
 historical record · source revision: `CHANGELOG.md` as of 2026-08-21,
@@ -76,14 +73,14 @@ packs, and calibrated zero-dependency theme examples.
 
 - Added deterministic `boris --llms` export with graph-ordered page links,
   bounded first-paragraph summaries, safe URL fallbacks, and a normative
-  [`llms.txt` contract](docs/contracts/llms-txt.md).
+  [`llms.txt` contract](/docs/contracts/llms-txt.md).
 - Added bounded `boris-source-rag --profile=core|docs|tools` exports while
   preserving the complete `all` profile, with deterministic profile metadata
   and path manifests for targeted LLM uploads. See the
-  [source-RAG tool guide](tools/source-rag/README.md).
+  [source-RAG tool guide](/tools/source-rag/README.md).
 - Added Milligram-inspired and modern corporate Stitch-calibrated theme
   prototypes with slot mappings, manual-review notes, and deterministic
-  manifests. See the [theme examples](examples/).
+  manifests. See the [theme examples](/examples/).
 
 ### Docs
 
@@ -104,7 +101,7 @@ Tag `v0.5.1` remains at the certified PR #127 merge commit.
   page-sibling `{stem}.assets/` trees, rewrite matching references, and emit a
   deterministic `media_manifest.json` audit (unresolved media stay review items;
   no network). See
-  [migration-lab WordPress mode](/tools/migration-lab/README.md) and
+  [migration-lab WordPress mode](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md) and
   [content-local assets](/docs/contracts/content-local-assets.md).
 - Filed migration lab normalizes legacy `parentEntry` / `parent_entry` to
   canonical `parent` under `--out` only, with conflict/invalid human review and
@@ -113,21 +110,21 @@ Tag `v0.5.1` remains at the certified PR #127 merge commit.
 - Improved Starlight component-mapping parser in standalone migration
   laboratory. Translates custom MDX tags (Tabs, TabItem, Aside, Card, Steps,
   Badge, Icon, LinkCard) to their Boris fallback visual equivalents. Links:
-  [migration-lab README](/tools/migration-lab/README.md).
+  [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 
 ### Changed
 
 - WordPress migration-lab media materialization: percent-decoded local lookup,
   `srcset`/`data-src` harvest, `REPORT.md` materialization summary, and
   deterministic wipe of lab-owned `--out` trees on re-run. See
-  [migration-lab WordPress mode](/tools/migration-lab/README.md).
+  [migration-lab WordPress mode](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 
 ### Fixed
 
 - Starlight migration-lab resolves proven relative and public Markdown images
   into page `{stem}.assets/` (F-L1); missing or escape paths fail loud with
-  `EASSET`. Links: [migration-lab README](/tools/migration-lab/README.md),
-  [image-path fixture](/tools/migration-lab/fixtures/image-path-starlight/README.md).
+  `EASSET`. Links: [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md),
+  [image-path fixture](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/fixtures/image-path-starlight/README.md).
 
 ### Docs
 
@@ -136,7 +133,7 @@ Tag `v0.5.1` remains at the certified PR #127 merge commit.
   page-local image asset, absolute links/metadata, Broside/:::note/Limerick
   hard page) with conversion/unmapped/asset/route reports and a next-importer
   recommendation. No product code changes; not full-site conversion.
-  Links: [migration guide](/docs/MIGRATION.md).
+  Links: [migration guide](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/docs/MIGRATION.md).
 - Align the v0.5.1 tag, status, release gate, changelog, RAG default-mode
   contract, and judge path with the released product; remove stale archive
   pointers and clarify the polished reference-theme link. Links:
@@ -147,8 +144,8 @@ Tag `v0.5.1` remains at the certified PR #127 merge commit.
   dogfood fixtures; missing/escape still fail loud with `EASSET`; F-L2 Unicode
   asset-filename sanitization remains separate and non-blocking. No product
   code changes.
-  Links: [migration-lab README](/tools/migration-lab/README.md),
-  [image-path fixture](/tools/migration-lab/fixtures/image-path-starlight/README.md).
+  Links: [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md),
+  [image-path fixture](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/fixtures/image-path-starlight/README.md).
 - Record independent post-merge verification that Starlight **F-L1** image-path
   migration remains **CLOSED** on `main` (dogfood fixture compiles, migration-lab
   tests and release gate green); F-L2 stays separate and non-blocking. No product
@@ -168,8 +165,8 @@ semantic-relation IR `0.3.0`; it updates product/compiler/RAG versioning to
 
 - Added secure content-local sibling asset publishing for page-owned
   `{stem}.assets/` trees, including safe Markdown image rewriting, stale asset
-  cleanup, target isolation, and a normative [content-local assets contract](docs/contracts/content-local-assets.md).
-- Added an accessibility-forward, framework-free [reference theme example](examples/reference-theme/README.md)
+  cleanup, target isolation, and a normative [content-local assets contract](/docs/contracts/content-local-assets.md).
+- Added an accessibility-forward, framework-free [reference theme example](https://github.com/drawmeanelephant/boris/blob/eeaf1637001096e459e436878ba9258ed80ff77f/examples/reference-theme/README.md)
   and a documented first real-site adoption path for bounded migrations.
 - Added deterministic migration-lab asset filename sanitization for spaces,
   Unicode, and percent-encoded names, preserving original names, destinations,
@@ -204,19 +201,19 @@ IR schema change.
   preserves evidence boundaries. (Historical path; the agent-lore tree was
   later retired from the product documentation spine.)
 - Added a developer-only, reversible Filed.fyi changelog/releases first slice in
-  the [migration laboratory](/tools/migration-lab/README.md), with raw
+  the [migration laboratory](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md), with raw
   provenance, explicit unmapped-field reports, and mechanical stripping reports
   for delimited untrusted instruction blocks.
 - Locked down the trusted-author Apex boundary: raw HTML passes through while
   HTML-looking fenced code remains escaped. Links:
-  [Apex ABI contract](/docs/contracts/apex-abi.md).
+  [Apex ABI contract](https://github.com/drawmeanelephant/boris/blob/a141b50428f0be6d5406cc7db33b47650ed46c85/docs/contracts/apex-abi.md).
 - Added a developer-only Starlight/Astro English proof slice in the
-  [migration laboratory](/tools/migration-lab/README.md) (`--mode=starlight`),
-  with synthetic [`mini-starlight`](/tools/migration-lab/fixtures/mini-starlight/)
+  [migration laboratory](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md) (`--mode=starlight`),
+  with synthetic [`mini-starlight`](https://github.com/drawmeanelephant/boris/tree/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/fixtures/mini-starlight)
   fixtures, route/link/nav/asset manifests, proven wiki rewrites only, source
   immutability checks, and an optional Boris compile report.
 - Added the optional, local-only
-  [friendly static docs theme example](examples/daisy-static-theme/README.md)
+  [friendly static docs theme example](https://github.com/drawmeanelephant/boris/blob/a3332dfab945e220e4a637f4949ddf7f01e524ea/examples/daisy-static-theme/README.md)
   with Boris layout slots, responsive CSS, and no framework or runtime
   dependency.
 - Added the fixed native `<Details>` disclosure component with closed
@@ -230,7 +227,7 @@ IR schema change.
   (historical path; later retired from the product documentation spine).
 - Added a compact, hand-authored archive-theme example showing the deterministic
   `{{children}}` layout slot for future visual imports. See the
-  [archive-theme example](/examples/archive-theme/).
+  [archive-theme example](https://github.com/drawmeanelephant/boris/tree/eeaf1637001096e459e436878ba9258ed80ff77f/examples/archive-theme).
 - Added opt-in deterministic 200-page incremental HTML smoke coverage with
   sequential and bounded-parallel output comparison. Notes:
   [scale smoke fixture](/test/scale-smoke/README.md).
@@ -240,11 +237,11 @@ IR schema change.
 - Added bounded Obsidian vault migration (`--mode=obsidian` / `--vault`) with
   deterministic discovery, unambiguous wiki/asset rewrites, manifests, and
   review reports for unsupported or ambiguous constructs; it remains a
-  developer tool. See [migration-lab README](tools/migration-lab/README.md).
+  developer tool. See [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 - Added bounded Notion Markdown/CSV export migration (`--mode=notion` /
   `--export`) with deterministic discovery, safe local rewrites, media
   inventory, and review reports; it remains a developer tool. See
-  [migration-lab README](tools/migration-lab/README.md).
+  [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 
 ### Changed
 
@@ -256,7 +253,7 @@ IR schema change.
 - Strengthened the developer-only Starlight migration proof: deterministic
   discovery supports both locale-dir and root-locale trees; link/asset review
   manifests are explicit; no Boris core asset copy or runtime dependency is
-  introduced. See [migration-lab README](tools/migration-lab/README.md).
+  introduced. See [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 - HTML publication and heading harvesting now share one source-to-body renderer,
   preserving the documented [HTML body pipeline](/docs/contracts/html-output.md).
 
@@ -275,19 +272,19 @@ IR schema change.
   [source-RAG usage](/tools/source-rag/README.md).
 - Instagram migration-lab archive indexes link child records with published
   HTML paths instead of source Markdown paths. See
-  [`instagram.zig`](/tools/migration-lab/instagram.zig).
+  [`instagram.zig`](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/instagram.zig).
 - Obsidian migration resolves unambiguous path-suffix wiki targets, classifies
   Templater targets, and disambiguates colliding entity ids. See
-  [migration-lab README](tools/migration-lab/README.md).
+  [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 - WordPress migration preserves WPTT-class artifacts and status/taxonomy edge
   cases with redistributable fixtures. See
-  [migration-lab README](tools/migration-lab/README.md).
+  [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 - Astro migration archaeology discovers root-level `content/` and classifies
   site-root absolute hrefs as routes rather than blind public assets. See
-  [migration-lab README](/tools/migration-lab/README.md).
+  [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 - WordPress migration no longer silently drops WXR excerpts, sticky flags, or
   empty slugs; it records their preservation in its review report. See
-  [migration-lab README](tools/migration-lab/README.md).
+  [migration-lab README](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/tools/migration-lab/README.md).
 - Context Bundle staging directories are removed after failed writes or
   publishes while preserving prior output. Contract:
   [Context Bundle](/docs/contracts/context-bundle.md).
@@ -298,18 +295,18 @@ IR schema change.
   matching targeted aggregate command documented in the
   [release gate](/docs/RELEASE-GATE.md).
 - Added an honest MkDocs Material preflight and manual conversion checklist to
-  the [migration guide](/docs/MIGRATION.md), without adding an importer or
+  the [migration guide](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/docs/MIGRATION.md), without adding an importer or
   runtime dependency.
 - Documented stable landmark and list semantics for generated navigation,
   direct-child, and in-page TOC fragments in the
   [HTML output contract](/docs/contracts/html-output.md).
 - Made Documentation Intelligence, Context Bundles, layout rules, and Boris’s
   local JSON-IR pipeline recipe discoverable from the [README](/README.md) and
-  [migration guide](/docs/MIGRATION.md).
+  [migration guide](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/docs/MIGRATION.md).
 - Reconciled the living [project status](/docs/STATUS.md), post-F8 planning
   header, and [RAG export contract](/docs/contracts/rag-export.md) with the
   tagged Boris v0.4.0 release.
-- Restructured the [README](/README.md) and [migration guide](/docs/MIGRATION.md)
+- Restructured the [README](/README.md) and [migration guide](https://github.com/drawmeanelephant/boris/blob/f6a4973efad379334f8dc922cd984438ae8021b2/docs/MIGRATION.md)
   for first-time and hackathon readers: outcomes first, five-minute quickstart,
   evidence-backed differentiators, and honest AI/migration boundaries.
 - Verified the README quickstart against a clean checkout; corrected copy/paste
@@ -329,24 +326,24 @@ IR schema.
 
 - Bounded semantic `relations: [kind=target]` validate against the page graph
   and emit conditional IR 0.3 artifacts; relation-free IR 0.2 output is
-  unchanged. Contract: [semantic relations](docs/contracts/semantic-relations.md).
+  unchanged. Contract: [semantic relations](/docs/contracts/semantic-relations.md).
 - Deterministic AI Context Bundles via `--context` / `--context-dir`, with
   source-relative provenance, SHA-256 hashes, validated graph output, and one
   uploadable Markdown bundle. Contract:
-  [context bundle](docs/contracts/context-bundle.md).
+  [context bundle](/docs/contracts/context-bundle.md).
 - Read-only `boris check` and `boris impact ID` Documentation Intelligence
   commands with deterministic human/JSON reports and optional report files.
-  Contract: [Documentation Intelligence](docs/contracts/documentation-intelligence.md).
+  Contract: [Documentation Intelligence](/docs/contracts/documentation-intelligence.md).
 - Heading-target wiki links resolve `[[entity-id#heading-id]]` against exact
   Apex-rendered ids and fail loud on missing entities or headings. Contract:
-  [heading ids](docs/contracts/heading-ids.md).
+  [heading ids](/docs/contracts/heading-ids.md).
 - Closed theme plans add metadata, footer, and validated asset slots; target-owned
   assets, per-page `--layout-rule` selection, deterministic precedence, and
   hostile path/isolation coverage keep layouts bounded. Contract:
-  [templating and themes](docs/contracts/templating-and-themes.md).
+  [templating and themes](/docs/contracts/templating-and-themes.md).
 - Explicit `--textile` mode adds a bounded, fail-closed whole-tree adapter
   through the existing Boris pipeline. Contract:
-  [Textile compatibility](docs/contracts/textile-compatibility.md).
+  [Textile compatibility](/docs/contracts/textile-compatibility.md).
 - Developer-only migration laboratories cover Astro archaeology, WordPress
   conversion, and Instagram Takeout conversion, with adversarial Astro/WXR
   preservation fixtures; they add no Boris runtime dependency.
@@ -377,7 +374,7 @@ IR schema.
 - Added the per-PR changelog-fragment workflow; release cuts consume numbered
   fragments while retaining the directory README and template.
 - Optional static theme showcase under
-  [`examples/static-theme-showcase/`](/examples/static-theme-showcase/)
+  [`examples/static-theme-showcase/`](https://github.com/drawmeanelephant/boris/tree/eeaf1637001096e459e436878ba9258ed80ff77f/examples/static-theme-showcase)
   (multi-layout theme demo; hand-authored CSS; not product chrome).
 
 ## [0.3.1] — 2026-07-15
@@ -644,7 +641,7 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
   flat source snapshot under `vendor/apex-markdown/` @ **v1.1.11**
   (`47d25d594b04143cdd747922d7fee8d66b3c5082`), including cmark-gfm and libyaml
   trees at recorded SHAs. Pin record:
-  [`vendor/apex-markdown/VENDOR.md`](vendor/apex-markdown/VENDOR.md).
+  [`vendor/apex-markdown/VENDOR.md`](https://github.com/drawmeanelephant/boris/blob/a141b50428f0be6d5406cc7db33b47650ed46c85/vendor/apex-markdown/VENDOR.md).
 - **Chat 2:** `scripts/build-apex-markdown.sh` + `zig build build-apex` build
   static `libapex.a` (and cmark-gfm) via CMake; `build.zig` links them into
   product modules. Hostile path does not link real Apex. CI installs CMake.
@@ -762,7 +759,7 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
   satellites. Computed only from the frozen Trunk/Satellite graph
   (`parent_index`); no filesystem re-walk, no frontmatter re-parse, no HTML /
   RAG / CLI changes. Sort = entity id order (same as nodes).
-  Contract: [docs/contracts/ir-schema.md](docs/contracts/ir-schema.md).
+  Contract: [docs/contracts/ir-schema.md](/docs/contracts/ir-schema.md).
   Implementation: `graph.buildNav` + `pipeline.renderGraph`.
 
 ### Quiet mode suppresses diagnostic stderr
@@ -772,7 +769,7 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
   artifacts (including `build-report.json` diagnostics) are unchanged. Unit
   tests already used `quiet: true`, so `zig build test` no longer prints
   expected failure diagnostics as if the suite failed.
-  Contract: [docs/contracts/diagnostics.md](docs/contracts/diagnostics.md).
+  Contract: [docs/contracts/diagnostics.md](/docs/contracts/diagnostics.md).
 
 ### Opt-in HTML CLI mode
 
@@ -794,7 +791,7 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
   `parentEntry` / `parent_entry` are rejected as unknown keys (`EFRONTMATTER`)
   on the product parse path (IR + RAG input share `parser.zig`). RAG catalog
   field `parent_entry` remains export packaging only.
-  See [docs/contracts/frontmatter.md](docs/contracts/frontmatter.md)
+  See [docs/contracts/frontmatter.md](/docs/contracts/frontmatter.md)
   (migration / compatibility note); README + STATUS + AGENTS aligned.
 - Focused parser tests: canonical `parent` accepted; legacy
   `parentEntry` / `parent_entry` rejected with `EFRONTMATTER` (not aliased).
@@ -805,42 +802,42 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
 ### Contracts navigation cleanup
 
 - Explicit non-normative redirect banners on
-  [`parent-relationships.md`](docs/contracts/parent-relationships.md),
-  [`source-path-and-id.md`](docs/contracts/source-path-and-id.md), and
-  [`json-ir-and-manifest.md`](docs/contracts/json-ir-and-manifest.md);
-  [`docs/contracts/README.md`](docs/contracts/README.md) ownership map lists one
+  [`parent-relationships.md`](/docs/contracts/parent-relationships.md),
+  [`source-path-and-id.md`](/docs/contracts/source-path-and-id.md), and
+  [`json-ir-and-manifest.md`](/docs/contracts/json-ir-and-manifest.md);
+  [`docs/contracts/README.md`](/docs/contracts/README.md) ownership map lists one
   canonical normative document per topic (no competing sources of truth).
-- Planning notes refreshed: [`acceptance.md`](docs/contracts/acceptance.md) and
-  [`v0.1-overview.md`](docs/contracts/v0.1-overview.md) match m10 reality;
+- Planning notes refreshed: [`acceptance.md`](/docs/contracts/acceptance.md) and
+  [`v0.1-overview.md`](/docs/contracts/v0.1-overview.md) match m10 reality;
   stale “CLI still stubs pipeline” status lines cleared on frontmatter /
   identity contracts; README RAG Aside export note corrected.
-- Post-m10 priority list reevaluated in [`docs/STATUS.md`](docs/STATUS.md)
+- Post-m10 priority list reevaluated in [`docs/STATUS.md`](/docs/STATUS.md)
   (P0 hygiene → P1 opt-in HTML / graph nav / Apex fidelity → P2 dependency
   indexes → P3 concurrency last).
 
 ### Milestone 10 — v0.1 hardening (Aside + CI + audit)
 
-- Constrained `<Aside>` tokenizer in [`src/aside.zig`](src/aside.zig): kind
+- Constrained `<Aside>` tokenizer in [`src/aside.zig`](/src/aside.zig): kind
   allowlist (`note|tip|info|warning|danger`), optional safe-anchor `id`, quoted
   attributes only, nested Aside rejected, unknown PascalCase tags hard-error,
   recognition **outside** fenced code only.
-- Shared pipeline validation emits `ECOMPONENT` ([`docs/contracts/diagnostics.md`](docs/contracts/diagnostics.md)).
+- Shared pipeline validation emits `ECOMPONENT` ([`docs/contracts/diagnostics.md`](/docs/contracts/diagnostics.md)).
 - Experimental HTML stream: Apex(markdown) + `aside.renderHtml` in document order.
 - RAG export representation: `:::kind` / `:::kind{id="…"}` (non-round-trippable);
   raw `<Aside>` does not remain in exported pages.
 - Hardening tests: IR/RAG dual-run determinism, matching graph categories, scanner
   order independence, duplicate-id non-masking, path escape rejection, component
-  fixtures ([`src/hardening_test.zig`](src/hardening_test.zig)).
+  fixtures ([`src/hardening_test.zig`](/src/hardening_test.zig)).
 - CI matrix: Linux + macOS; Apex sanitizer remains opt-in local
   (`zig build test-apex-sanitize`).
-- Contract: [`docs/contracts/components.md`](docs/contracts/components.md).
+- Contract: [`docs/contracts/components.md`](/docs/contracts/components.md).
 - The historical v0.1 self-audit was later removed from the tree.
 - Docs/seeds synchronized; publishing-workshop analogies paired with invariants.
 
 ### Milestone 9 — experimental HTML path (Whiteboard + layout splice)
 
-- Experimental single-threaded HTML path in [`src/compile.zig`](src/compile.zig)
-  + [`src/assemble.zig`](src/assemble.zig): document-local Whiteboard arena,
+- Experimental single-threaded HTML path in [`src/compile.zig`](/src/compile.zig)
+  + [`src/assemble.zig`](/src/assemble.zig): document-local Whiteboard arena,
   long-lived PageDb metadata, Apex body render, immutable layout prefix/suffix,
   Zig 0.16 `createFileAtomic` + `Atomic.replace` publication.
 - **Not** default CLI (IR/RAG unchanged). `compile.experimental == true`.
@@ -850,31 +847,31 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
   fails; production order flush → publish → `free_all`.
 - Error paths: render failure does not publish; write failure preserves prior
   final and cleans temp. PageDb survives each Whiteboard reset.
-- Fixtures: [`test/fixtures/html/`](test/fixtures/html/) content + expected.
-- Contract: [`docs/contracts/html-output.md`](docs/contracts/html-output.md).
+- Fixtures: [`test/fixtures/html/`](/test/fixtures/html/) content + expected.
+- Contract: [`docs/contracts/html-output.md`](/docs/contracts/html-output.md).
 - Release gate: Whiteboard flush/reset item checked for experimental path.
 
 ### Milestone 8 — in-process Apex C ABI + defensive Zig wrapper
 
-- Native Apex C engine under [`vendor/apex/`](vendor/apex/) (`apex.h` / `apex.c`)
+- Native Apex C engine under [`vendor/apex/`](https://github.com/drawmeanelephant/boris/tree/a141b50428f0be6d5406cc7db33b47650ed46c85/vendor/apex) (`apex.h` / `apex.c`)
   compiled and linked into the Boris process (no child-process renderer).
-- Defensive Zig wrapper [`src/apex.zig`](src/apex.zig): `@cImport` of
+- Defensive Zig wrapper [`src/apex.zig`](https://github.com/drawmeanelephant/boris/blob/6365ce15e2770e014cecddff48560450d83c03a4/src/apex.zig): `@cImport` of
   `apex.h`, stack-lifetime `ApexAllocator`, status-before-outputs,
   null+nonzero rejection, arena free no-op, `Html` borrowed lifetime,
   `forbidApexFree` guard. **Not** wired into default IR or RAG CLI paths.
-- Hostile C double [`vendor/apex/apex_hostile.c`](vendor/apex/apex_hostile.c)
-  + [`src/apex_hostile_test.zig`](src/apex_hostile_test.zig); step
+- Hostile C double [`vendor/apex/apex_hostile.c`](https://github.com/drawmeanelephant/boris/blob/a141b50428f0be6d5406cc7db33b47650ed46c85/vendor/apex/apex_hostile.c)
+  + [`src/apex_hostile_test.zig`](https://github.com/drawmeanelephant/boris/blob/6365ce15e2770e014cecddff48560450d83c03a4/src/apex_hostile_test.zig); step
   `zig build test-apex-hostile`.
 - Optional ASan+UBSan smoke: `zig build test-apex-sanitize` (documents skip if
   sanitizers unavailable on the host).
-- Contract: [`docs/contracts/apex-abi.md`](docs/contracts/apex-abi.md)
+- Contract: [`docs/contracts/apex-abi.md`](https://github.com/drawmeanelephant/boris/blob/a141b50428f0be6d5406cc7db33b47650ed46c85/docs/contracts/apex-abi.md)
   (mechanically checked / tested / vendor assumptions).
 - Build: `build.zig` links Apex for product binary + Apex unit tests.
 
 ### Milestone 7 — optional deterministic RAG export
 
-- Product RAG export in [`src/rag.zig`](src/rag.zig): reuses
-  [`pipeline.compile`](src/pipeline.zig) (scanner → parser → PageDb →
+- Product RAG export in [`src/rag.zig`](/src/rag.zig): reuses
+  [`pipeline.compile`](/src/pipeline.zig) (scanner → parser → PageDb →
   `graph.validate` → freeze). No second parser or graph implementation.
 - CLI: `--rag` → corpus under `rag/`; `--rag-dir DIR` implies RAG-only;
   `--out` remains invalid with RAG flags (exit 2).
@@ -891,89 +888,89 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
 - Asides deferred: do **not** fabricate `:::kind` (documented in contract).
 - Tests: dual-export byte-identity, catalog parse/field order, H1 rule, system
   seed order, IR/RAG identical diagnostic categories on invalid graph.
-- Contract finalized: [`docs/contracts/rag-export.md`](docs/contracts/rag-export.md).
+- Contract finalized: [`docs/contracts/rag-export.md`](/docs/contracts/rag-export.md).
 - Golden samples: `fixtures/expected/rag/`.
 
 ### Milestone 6 — IR vertical slice (scan → parse → graph → JSON)
 
-- End-to-end content compiler pipeline in [`src/pipeline.zig`](src/pipeline.zig):
+- End-to-end content compiler pipeline in [`src/pipeline.zig`](/src/pipeline.zig):
   scanner → bounded frontmatter parser → **PageDb** promote → graph validate →
   freeze → deterministic JSON IR.
-- Graph validation in [`src/graph.zig`](src/graph.zig): duplicate id, missing
+- Graph validation in [`src/graph.zig`](/src/graph.zig): duplicate id, missing
   parent, self-parent, satellite-of-satellite, cycles; freeze only when clean.
-- Durable metadata ownership in [`src/page.zig`](src/page.zig) (`PageDb` /
+- Durable metadata ownership in [`src/page.zig`](/src/page.zig) (`PageDb` /
   `DurablePage`); no retained parser slices after source buffers free.
 - Emit under `--out` (default `.boris`): `manifest.json`, `graph.json`,
-  `build-report.json` with stable field order ([`src/json_out.zig`](src/json_out.zig)).
+  `build-report.json` with stable field order ([`src/json_out.zig`](/src/json_out.zig)).
 - Publication: stage to `{out}.boris-stage` then per-file rename on success;
   content failure writes only `build-report.json` and removes graph-dependent
   artifacts. Cross-volume atomicity not claimed.
-- CLI IR mode wired in [`src/main.zig`](src/main.zig); exit `1` content, `2`
+- CLI IR mode wired in [`src/main.zig`](/src/main.zig); exit `1` content, `2`
   usage, `3` I/O. `--quiet` suppresses progress only.
 - Diagnostic codes match contracts (`EDUPLICATEID`, `EPARENTMISSING`, …) in
-  [`src/diag.zig`](src/diag.zig).
+  [`src/diag.zig`](/src/diag.zig).
 - Integration tests: valid e2e + JSON parse, invalid categories, dual-build
   determinism, no staging paths in IR, promote-after-free.
-- Contracts finalized: [`docs/contracts/ir-schema.md`](docs/contracts/ir-schema.md),
-  [`docs/contracts/diagnostics.md`](docs/contracts/diagnostics.md).
+- Contracts finalized: [`docs/contracts/ir-schema.md`](/docs/contracts/ir-schema.md),
+  [`docs/contracts/diagnostics.md`](/docs/contracts/diagnostics.md).
 - Golden samples: `fixtures/expected/valid/`,
   `docs/contracts/fixtures/valid/expected/`.
 
 ### Name and metaphor (narrative / roll-forward)
 
 - Document project namesake and compile rhythm **Load → Roll → Ignite → Reset**
-  in [`docs/rag/system/10-name-and-metaphor.md`](docs/rag/system/10-name-and-metaphor.md)
+  in [`docs/rag/system/10-name-and-metaphor.md`](/docs/rag/system/10-name-and-metaphor.md)
   (folk Zouave / Boris temperament; no commercial brand affiliation). Wired into
   system seeds + light identity notes in `AGENTS.md`.
 - Forward notes under **To be implemented / roll forward** in
-  [`docs/STATUS.md`](docs/STATUS.md) so later milestones can fold metaphor into
+  [`docs/STATUS.md`](/docs/STATUS.md) so later milestones can fold metaphor into
   real surfaces gradually. Local `SUPPORT/` gitignored (private scratch).
 - Track curated seeds under `docs/rag/system/` (gitignore now only ignores root
   `/rag/` generated corpus, not `docs/rag/`).
 
 ### Milestone 5 — bounded frontmatter parser and body splitter
 
-- Strict, iterative frontmatter + body parser in [`src/parser.zig`](src/parser.zig)
+- Strict, iterative frontmatter + body parser in [`src/parser.zig`](/src/parser.zig)
   (not YAML; closed key set only). UTF-8 gate; **reject** leading BOM
   (`EINVALIDUTF8`); LF/CRLF fences and fields; body slice after closing fence
   preserved verbatim.
 - Source-view metadata ownership: field values and body are slices into the
   caller buffer; `FrontmatterView` / bounds constants on
-  [`src/page.zig`](src/page.zig). Absent `title` stays `null` (no heading/filename
+  [`src/page.zig`](/src/page.zig). Absent `title` stays `null` (no heading/filename
   guess).
 - Explicit bounds: source 1 MiB, frontmatter 64 KiB, 32 fields, title 512,
   id/parent 255, 32 tags × 64 bytes — limit overflows → `EFRONTMATTER`.
 - Unit + fixture-driven tests assert diagnostic **categories** (`EFRONTMATTER`,
   `EINVALIDUTF8`, `EINVALIDPATH`); exercises `fixtures/content/valid/*` and
   parser-invalid suites under `fixtures/content/invalid/`.
-- Contract precision: [`docs/contracts/frontmatter.md`](docs/contracts/frontmatter.md)
+- Contract precision: [`docs/contracts/frontmatter.md`](/docs/contracts/frontmatter.md)
   (BOM policy, ownership, limits).
 
 ### Milestone 4 — content discovery and identity
 
-- Deterministic recursive scanner [`src/scanner.zig`](src/scanner.zig): content
+- Deterministic recursive scanner [`src/scanner.zig`](/src/scanner.zig): content
   root walk, case-sensitive `.md`/`.mdx` only, sort by `entity_id` then
   `source_path`, reject directory and page-file symlinks (never follow).
-- Centralized identity/path derivation [`src/identity.zig`](src/identity.zig):
+- Centralized identity/path derivation [`src/identity.zig`](/src/identity.zig):
   single `canonicalEntityId`; `safeOutputRelativePath` cannot escape output
   roots. Logical metadata uses `/` only (no host absolute paths).
-- Discovery-only [`src/page.zig`](src/page.zig) records (`source_path`,
+- Discovery-only [`src/page.zig`](/src/page.zig) records (`source_path`,
   `entity_id`, `output_path`, `kind`) with explicit retain vs list ownership.
 - Fixture + unit tests for recursive scan, sort stability, path rejection,
   `.txt`/`.MD` ignore, and symlink policy (skip on Windows / denied create).
-- Contracts: [`docs/contracts/scanner.md`](docs/contracts/scanner.md); updates to
-  [`identity-and-paths.md`](docs/contracts/identity-and-paths.md).
+- Contracts: [`docs/contracts/scanner.md`](/docs/contracts/scanner.md); updates to
+  [`identity-and-paths.md`](/docs/contracts/identity-and-paths.md).
 
 ### Milestone 3 — typed CLI and exit codes
 
-- Typed CLI parser in [`src/cli.zig`](src/cli.zig): single canonical `Options`
+- Typed CLI parser in [`src/cli.zig`](/src/cli.zig): single canonical `Options`
   (`mode: ir | rag`, `input_dir`, optional `out_dir` / `rag_dir`, `quiet`,
   `help`). Defaults: `--input content`, `--out .boris`, RAG dir `rag`.
 - Mode rules: default and `--no-rag` → IR; `--rag` and `--rag-dir` → RAG-only;
   conflicts (`--rag`+`--no-rag`, `--no-rag`+`--rag-dir`, explicit `--out` with
   RAG flags) exit **2** (never silently ignore `--out`). Empty values, unknown
   flags, missing values, positionals, and duplicate flags are usage errors.
-- Exit-code model in [`src/diagnostic.zig`](src/diagnostic.zig): `0` success,
+- Exit-code model in [`src/diagnostic.zig`](/src/diagnostic.zig): `0` success,
   `1` content, `2` usage, `3` I/O. Valid modes print “pipeline not implemented”
   and exit 0 until the content pipeline lands.
 - `--help` / `-h` exit 0 without filesystem access (injectable runner in tests).
@@ -983,16 +980,16 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
 
 ### Milestone 2 — contracts and fixture corpus
 
-- Normative contracts under [`docs/contracts/`](docs/contracts/):
+- Normative contracts under [`docs/contracts/`](/docs/contracts/):
   `frontmatter.md`, `identity-and-paths.md`, `diagnostics.md`, `ir-schema.md`,
   `rag-export.md` (plus contracts README). Author-facing parent key is only
   **`parent`** (no `parentEntry`). Closed frontmatter key set; stable diagnostic
   categories (`EDUPLICATEID`, `EPARENTMISSING`, `EPARENTSELF`, `EPARENTNOTTRUNK`,
   `EPARENTCYCLE`, `EFRONTMATTER`, `EINVALIDUTF8`, `EINVALIDPATH`, `EUSAGE`, `EIO`).
-- Fixture inventory at [`fixtures/`](fixtures/): `content/valid/`,
+- Fixture inventory at [`fixtures/`](/fixtures/): `content/valid/`,
   `content/invalid/`, `expected/`, and `manifest.json` documenting expected
   invalid categories. Critical graph/parser error cases covered.
-- Fixture discovery tests: [`src/fixtures_test.zig`](src/fixtures_test.zig)
+- Fixture discovery tests: [`src/fixtures_test.zig`](https://github.com/drawmeanelephant/boris/blob/ca0422d2b3394c1dbe839f43157fbec44dae6e2e/src/fixtures_test.zig)
   (inventory + manifest consistency only; no compiler validation yet).
 - README / STATUS distinguish **implemented** (CLI help stub) from **planned**
   (scanner, IR, RAG, HTML). Old contract filenames redirect to the new names.
@@ -1003,7 +1000,7 @@ path. **IR `schemaVersion` remains `"0.1.0"`** (emit shape unchanged).
   packs project sources/docs into an LLM upload corpus under `source-rag/`
   (`files/**`, `INDEX.md`, `catalog.jsonl`). Separate from product content RAG;
   does not wire into the milestone-1 `boris` CLI.
-- Document source RAG: [`tools/source-rag/README.md`](tools/source-rag/README.md);
+- Document source RAG: [`tools/source-rag/README.md`](/tools/source-rag/README.md);
   link from README and `docs/STATUS.md`.
 
 ### Milestone 1 — project foundation
@@ -1041,9 +1038,9 @@ Doc↔code reconciliation release. **IR `schemaVersion` remains `"0.1.0"`**
   marked experimental; qualified claims for atomic HTML publish, Apex
   non-retention (assumptions list), whiteboard arena model, no full YAML,
   no cross-OS determinism without multi-OS CI.
-- **Release gate:** [`docs/RELEASE-GATE.md`](docs/RELEASE-GATE.md) +
-  [`scripts/release-gate.sh`](scripts/release-gate.sh); CI runs the script.
-- Root [`README.md`](README.md), [`docs/STATUS.md`](docs/STATUS.md) refreshed.
+- **Release gate:** [`docs/RELEASE-GATE.md`](/docs/RELEASE-GATE.md) +
+  [`scripts/release-gate.sh`](/scripts/release-gate.sh); CI runs the script.
+- Root [`README.md`](/README.md), [`docs/STATUS.md`](/docs/STATUS.md) refreshed.
 - Demo `content/` uses compiler-dialect `parent` (not `parentEntry`).
 
 ### Added
