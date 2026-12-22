@@ -539,19 +539,6 @@ pub fn build(b: *std.Build) void {
     run_unit_tests.setCwd(b.path("."));
     run_unit_tests.step.dependOn(b.getInstallStep());
 
-    // --- Scanner + identity tests (milestone 4) ----------------------------
-    const scanner_mod = b.createModule(.{
-        .root_source_file = b.path("src/scanner.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(scanner_mod, oliver_mod);
-    const scanner_tests = b.addTest(.{
-        .root_module = scanner_mod,
-    });
-    const run_scanner_tests = b.addRunArtifact(scanner_tests);
-    run_scanner_tests.setCwd(b.path("."));
-
     const source_provider_mod = b.createModule(.{
         .root_source_file = b.path("src/source_provider.zig"),
         .target = target,
@@ -595,11 +582,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     linkOliver(parser_mod, oliver_mod);
-    const parser_tests = b.addTest(.{
-        .root_module = parser_mod,
-    });
-    const run_parser_tests = b.addRunArtifact(parser_tests);
-    run_parser_tests.setCwd(b.path("."));
 
     // Pinned-API test: consume the parser module by its registered package
     // name, exactly as a dependent build would, so the package surface cannot
@@ -615,49 +597,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_parser_package_tests = b.addRunArtifact(parser_package_tests);
     run_parser_package_tests.setCwd(b.path("."));
-
-    // --- Explicit bounded Textile-to-Markdown adapter ---------------------
-    const textile_mod = b.createModule(.{
-        .root_source_file = b.path("src/textile.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(textile_mod, oliver_mod);
-    const textile_tests = b.addTest(.{
-        .root_module = textile_mod,
-    });
-    const run_textile_tests = b.addRunArtifact(textile_tests);
-    run_textile_tests.setCwd(b.path("."));
-
-    // --- Explicit Cooklang seam (parse via Oliver, render/validate here) ---
-    // Oliver's Cooklang stack shares the single `.oliver` pin; the seam module
-    // imports the shared module as `oliver` and owns Markdown rendering, the IR
-    // recipe facet, and output-safety validation (docs/contracts/oliver-renderer.md).
-    const cooklang_mod = b.createModule(.{
-        .root_source_file = b.path("src/cooklang_seam.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "oliver", .module = oliver_mod },
-        },
-    });
-    const cooklang_tests = b.addTest(.{
-        .root_module = cooklang_mod,
-    });
-    const run_cooklang_tests = b.addRunArtifact(cooklang_tests);
-    run_cooklang_tests.setCwd(b.path("."));
-
-    const recipe_scale_mod = b.createModule(.{
-        .root_source_file = b.path("src/recipe_scale.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(recipe_scale_mod, oliver_mod);
-    const recipe_scale_tests = b.addTest(.{
-        .root_module = recipe_scale_mod,
-    });
-    const run_recipe_scale_tests = b.addRunArtifact(recipe_scale_tests);
-    run_recipe_scale_tests.setCwd(b.path("."));
 
     // Black-box regression for seam warning printing: the load-time
     // validation pass is the only printer, so plain and incremental HTML
@@ -1182,46 +1121,6 @@ pub fn build(b: *std.Build) void {
     );
     test_publication_proof_pack_fixture_step.dependOn(&run_publication_proof_pack_fixture_tests.step);
 
-    const graph_mod = b.createModule(.{
-        .root_source_file = b.path("src/graph.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(graph_mod, oliver_mod);
-    const graph_tests = b.addTest(.{
-        .root_module = graph_mod,
-    });
-    const run_graph_tests = b.addRunArtifact(graph_tests);
-    run_graph_tests.setCwd(b.path("."));
-
-    // --- Aside component tokenizer + HTML render (milestone 10) ------------
-    // aside now imports include.zig for inline-code-span awareness, which
-    // reaches the Oliver Cooklang seam via parser → page → cooklang_seam.
-    const aside_mod = b.createModule(.{
-        .root_source_file = b.path("src/aside.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(aside_mod, oliver_mod);
-    const aside_tests = b.addTest(.{
-        .root_module = aside_mod,
-    });
-    const run_aside_tests = b.addRunArtifact(aside_tests);
-    run_aside_tests.setCwd(b.path("."));
-
-    // --- RAG export tests (milestone 7 + m10 :::kind) ----------------------
-    const rag_mod = b.createModule(.{
-        .root_source_file = b.path("src/rag.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(rag_mod, oliver_mod);
-    const rag_tests = b.addTest(.{
-        .root_module = rag_mod,
-    });
-    const run_rag_tests = b.addRunArtifact(rag_tests);
-    run_rag_tests.setCwd(b.path("."));
-
     // --- Oliver rendering seam tests -------------------------------------
     const render_tests = b.addTest(.{
         .root_module = render_mod,
@@ -1280,66 +1179,6 @@ pub fn build(b: *std.Build) void {
     );
     test_embed_wasm_step.dependOn(check_embed_wasm);
     test_embed_wasm_step.dependOn(&run_embed_wasm_tests.step);
-
-    // --- Experimental HTML assemble + whiteboard compile (milestone 9) -----
-    // Not on the default IR/RAG CLI path; tests only.
-    const assemble_mod = b.createModule(.{
-        .root_source_file = b.path("src/assemble.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const assemble_tests = b.addTest(.{
-        .root_module = assemble_mod,
-    });
-    const run_assemble_tests = b.addRunArtifact(assemble_tests);
-    run_assemble_tests.setCwd(b.path("."));
-
-    const theme_mod = b.createModule(.{
-        .root_source_file = b.path("src/theme.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    // theme.zig emits diagnostics via diag.zig, whose test closure reaches
-    // the Oliver dependency; link it so the focused theme test compiles.
-    linkOliver(theme_mod, oliver_mod);
-    const theme_tests = b.addTest(.{
-        .root_module = theme_mod,
-    });
-    const run_theme_tests = b.addRunArtifact(theme_tests);
-    run_theme_tests.setCwd(b.path("."));
-
-    const content_asset_mod = b.createModule(.{
-        .root_source_file = b.path("src/content_asset.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(content_asset_mod, oliver_mod);
-    const content_asset_tests = b.addTest(.{
-        .root_module = content_asset_mod,
-    });
-    const run_content_asset_tests = b.addRunArtifact(content_asset_tests);
-    run_content_asset_tests.setCwd(b.path("."));
-
-    const svg_policy_mod = b.createModule(.{
-        .root_source_file = b.path("src/svg_policy.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const svg_policy_tests = b.addTest(.{ .root_module = svg_policy_mod });
-    const run_svg_policy_tests = b.addRunArtifact(svg_policy_tests);
-    run_svg_policy_tests.setCwd(b.path("."));
-
-    const layout_select_mod = b.createModule(.{
-        .root_source_file = b.path("src/layout_select.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(layout_select_mod, oliver_mod);
-    const layout_select_tests = b.addTest(.{
-        .root_module = layout_select_mod,
-    });
-    const run_layout_select_tests = b.addRunArtifact(layout_select_tests);
-    run_layout_select_tests.setCwd(b.path("."));
 
     const compile_mod = b.createModule(.{
         .root_source_file = b.path("src/compile.zig"),
@@ -1529,87 +1368,6 @@ pub fn build(b: *std.Build) void {
     const run_job_runner_tests = b.addRunArtifact(job_runner_tests);
     run_job_runner_tests.setCwd(b.path("."));
     run_job_runner_tests.step.dependOn(b.getInstallStep());
-
-    // --- Dependency & Cache tests (Milestone P2.1 & P2.3) ------------------
-    const include_mod = b.createModule(.{
-        .root_source_file = b.path("src/include.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(include_mod, oliver_mod);
-    const include_tests = b.addTest(.{
-        .root_module = include_mod,
-    });
-    const run_include_tests = b.addRunArtifact(include_tests);
-    run_include_tests.setCwd(b.path("."));
-
-    const wikilink_mod = b.createModule(.{
-        .root_source_file = b.path("src/wikilink.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(wikilink_mod, oliver_mod);
-    const wikilink_tests = b.addTest(.{
-        .root_module = wikilink_mod,
-    });
-    const run_wikilink_tests = b.addRunArtifact(wikilink_tests);
-    run_wikilink_tests.setCwd(b.path("."));
-
-    const dependency_mod = b.createModule(.{
-        .root_source_file = b.path("src/dependency.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const dependency_tests = b.addTest(.{
-        .root_module = dependency_mod,
-    });
-    const run_dependency_tests = b.addRunArtifact(dependency_tests);
-    run_dependency_tests.setCwd(b.path("."));
-
-    // --- Documentation Intelligence analysis core ------------------------
-    // Pure graph analysis; CLI wiring remains a separate product slice.
-    const intelligence_mod = b.createModule(.{
-        .root_source_file = b.path("src/intelligence.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const intelligence_tests = b.addTest(.{
-        .root_module = intelligence_mod,
-    });
-    const run_intelligence_tests = b.addRunArtifact(intelligence_tests);
-    run_intelligence_tests.setCwd(b.path("."));
-
-    const cache_mod = b.createModule(.{
-        .root_source_file = b.path("src/cache.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    linkOliver(cache_mod, oliver_mod);
-    const cache_tests = b.addTest(.{
-        .root_module = cache_mod,
-    });
-    const run_cache_tests = b.addRunArtifact(cache_tests);
-    run_cache_tests.setCwd(b.path("."));
-
-    // --- Ingest-time Unicode policy ---------------------------------------
-    const unicode_policy_mod = b.createModule(.{
-        .root_source_file = b.path("src/unicode_policy.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const unicode_policy_tests = b.addTest(.{ .root_module = unicode_policy_mod });
-    const run_unicode_policy_tests = b.addRunArtifact(unicode_policy_tests);
-    run_unicode_policy_tests.setCwd(b.path("."));
-
-    // --- Portable filesystem Unicode case-fold keys ------------------------
-    const unicode_caseless_mod = b.createModule(.{
-        .root_source_file = b.path("src/unicode_caseless.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const unicode_caseless_tests = b.addTest(.{ .root_module = unicode_caseless_mod });
-    const run_unicode_caseless_tests = b.addRunArtifact(unicode_caseless_tests);
-    run_unicode_caseless_tests.setCwd(b.path("."));
 
     // --- Output-encoding layer + its regression gate ----------------------
     // encode/structured_out are pure; artifact_invariants reads published
@@ -1904,56 +1662,22 @@ pub fn build(b: *std.Build) void {
     test_github_pages_audit_step.dependOn(&github_pages_audit_test.step);
 
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(test_atproto_oauth);
-    test_step.dependOn(test_atproto_discovery);
-    test_step.dependOn(test_atproto_handles);
-    test_step.dependOn(test_atproto_authorization);
-    test_step.dependOn(test_atproto_xrpc);
-    test_step.dependOn(test_atproto_password_step);
-    test_step.dependOn(&run_standard_site_tests.step);
-    test_step.dependOn(&run_standard_site_emit_tests.step);
+    // main.zig explicitly imports the native unit suites. Keep focused steps
+    // available without running their transitive tests again in this aggregate.
+    test_step.dependOn(check_atproto_oauth_freestanding);
     test_step.dependOn(&run_unit_tests.step);
-    test_step.dependOn(&run_scanner_tests.step);
-    test_step.dependOn(&run_source_provider_tests.step);
-    test_step.dependOn(&run_artifact_sink_tests.step);
-    test_step.dependOn(&run_parser_tests.step);
     test_step.dependOn(&run_parser_package_tests.step);
-    test_step.dependOn(&run_textile_tests.step);
-    test_step.dependOn(&run_cooklang_tests.step);
-    test_step.dependOn(&run_recipe_scale_tests.step);
     test_step.dependOn(&cooklang_incremental_run.step);
     test_step.dependOn(&init_run.step);
     test_step.dependOn(&reference_theme_run.step);
     test_step.dependOn(&version_pin_run.step);
     test_step.dependOn(&quiet_pass_run.step);
-    test_step.dependOn(&run_pipeline_tests.step);
-    test_step.dependOn(&run_embed_tests.step);
-    test_step.dependOn(&run_publication_profile_tests.step);
-    test_step.dependOn(&run_github_pages_tests.step);
     test_step.dependOn(&github_pages_artifact_run.step);
-    test_step.dependOn(&run_publication_plan_tests.step);
-    test_step.dependOn(&run_nostr_tests.step);
-    test_step.dependOn(&run_nostr_plan_tests.step);
-    test_step.dependOn(&run_nostr_emit_tests.step);
-    test_step.dependOn(&run_nostr_keys_tests.step);
-    test_step.dependOn(&run_nostr_sign_tests.step);
-    test_step.dependOn(&run_nostr_publish_tests.step);
     // The custody-launcher matrix only exists on platforms with the POSIX
     // auth channels (same predicate as its registration above).
     if (run_nostr_publish_matrix_tests) |matrix_run| {
         test_step.dependOn(&matrix_run.step);
     }
-    test_step.dependOn(&run_doctor_tests.step);
-    test_step.dependOn(&run_publication_checks_tests.step);
-    test_step.dependOn(&run_publication_claims_tests.step);
-    test_step.dependOn(&run_publication_touches_tests.step);
-    // Both roots already ran incidentally, because several aggregate members
-    // import them and `zig test` runs every test in the root module's import
-    // graph. Incidental coverage is not attributable coverage: a failure was
-    // reported against an unrelated suite, and it disappears the moment an
-    // importer drops the import. Depend on the named steps directly.
-    test_step.dependOn(&run_publication_proof_pack_tests.step);
-    test_step.dependOn(&run_artifact_inventory_tests.step);
     // Seeded-fixture publication harnesses: they launch the installed binary
     // against a deterministic poisoned fixture, covering the evidence chain end
     // to end rather than at unit scope.
@@ -1961,18 +1685,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_publication_claims_fixture_tests.step);
     test_step.dependOn(&run_publication_touches_fixture_tests.step);
     test_step.dependOn(&run_publication_proof_pack_fixture_tests.step);
-    test_step.dependOn(&run_graph_tests.step);
-    test_step.dependOn(&run_aside_tests.step);
-    test_step.dependOn(&run_rag_tests.step);
-    test_step.dependOn(&run_render_tests.step);
     test_step.dependOn(test_render_wasm_step);
     test_step.dependOn(test_embed_wasm_step);
-    test_step.dependOn(&run_assemble_tests.step);
-    test_step.dependOn(&run_theme_tests.step);
-    test_step.dependOn(&run_content_asset_tests.step);
-    test_step.dependOn(&run_svg_policy_tests.step);
-    test_step.dependOn(&run_layout_select_tests.step);
-    test_step.dependOn(&run_compile_tests.step);
     test_step.dependOn(&run_hardening_tests.step);
     test_step.dependOn(&run_ir_schema_tests.step);
     test_step.dependOn(&run_layout_hostile_tests.step);
@@ -1980,18 +1694,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_source_rag_tests.step);
     test_step.dependOn(&run_package_tests.step);
     test_step.dependOn(&run_job_runner_tests.step);
-    test_step.dependOn(&run_dependency_tests.step);
-    test_step.dependOn(&run_intelligence_tests.step);
-    test_step.dependOn(&run_cache_tests.step);
-    test_step.dependOn(&run_include_tests.step);
-    test_step.dependOn(&run_wikilink_tests.step);
-    test_step.dependOn(&run_unicode_policy_tests.step);
-    test_step.dependOn(&run_unicode_caseless_tests.step);
-    test_step.dependOn(&run_site_url_tests.step);
-    test_step.dependOn(&run_sitemap_tests.step);
-    test_step.dependOn(&run_encode_tests.step);
-    test_step.dependOn(&run_structured_out_tests.step);
-    test_step.dependOn(&run_invariants_tests.step);
     test_step.dependOn(&run_emitter_discipline_tests.step);
     test_step.dependOn(&run_emitter_hostile_tests.step);
     test_step.dependOn(&emitter_registry.step);
