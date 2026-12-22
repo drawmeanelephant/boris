@@ -16,10 +16,8 @@
 
 ## Expected dependency projection
 
-[`expected/edge-skeleton.json`](expected/edge-skeleton.json) remains the compact
-contract pin for the complete sorted `edges` and `reverseIndex` arrays.
-[`expected/graph.json`](expected/graph.json) is the executable full-artifact
-golden checked by the release gate.
+The release gate compares the entire [graph golden](expected/graph.json),
+including the sorted `edges` and `reverseIndex` arrays.
 
 The edge indices used by `reverseIndex` are positions in the final sorted
 `edges` array, not discovery order or hash-map order.
