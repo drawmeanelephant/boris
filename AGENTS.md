@@ -4,8 +4,8 @@ Binding for agents and human collaborators.
 
 ## Start and finish
 
-- Establish authority first. Review only allows no edits. Review plus guidance
-  permits agent/docs edits only. Change product code only for implementation.
+- Establish scope first. Review only is read-only. Review plus guidance
+  allows agent/docs edits only. Product edits require implementation authority.
 - Skim [status](docs/STATUS.md) and read the relevant normative
   [contract](docs/contracts/). For releases, compatibility or regressions,
   read the relevant version in the [changelog](CHANGELOG.md) or linked history.
@@ -22,7 +22,7 @@ Binding for agents and human collaborators.
 - Run `zig build test` before and after substantive changes. For IR work also
   run `./scripts/release-gate.sh` when scope permits. Finish all substantive
   work, even blocked work, with the full [evidence block](.github/PULL_REQUEST_TEMPLATE.md).
-- For setup, reviews, gates and recovery see the [playbook](docs/AGENT-PLAYBOOK.md).
+- For setup, reviews and recovery see the [playbook](docs/AGENT-PLAYBOOK.md).
   Use the official Zig download and verify its SHA-256. Respect the minimum
   in `build.zig.zon`. Never change a pin to bypass a fetch failure.
   CI requires Linux and macOS. Report Windows failures too.
@@ -59,9 +59,10 @@ Without an explicit user request, preserve these boundaries:
   subprocesses, shell architecture, frameworks, SSGs, Node dependencies,
   bundlers, hydration runtimes or web app in site compilation. Limit shell
   to unavoidable local debugging and C to pinned Oliver or explicitly
-  approved native libraries.
+  approved native libraries under `vendor/`.
 - Preserve concurrency, multiprocessing and graph semantics. No arbitrary
-  MDX, executable components, JS expressions or parallel pipelines.
+  MDX, executable components, JS expressions or parallel pipelines. Use
+  registered components.
   Migration labs and source-RAG stay standalone. Never widen author grammar
   from lab findings.
 - Improve the local editor on its existing Zig host and Svelte 5, Vite,

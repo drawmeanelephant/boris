@@ -57,17 +57,6 @@ source-RAG / search-index / docs-maintenance
 
 ## Documentation map
 
-Moved from [`docs/STATUS.md`](STATUS.md) per
-[#692](https://github.com/drawmeanelephant/boris/issues/692) — `STATUS.md` is
-now a phase banner + pointer table. The capability snapshot lives in
-[`docs/archived/capability-matrix-v0.8.md`](archived/capability-matrix-v0.8.md).
-`CHANGELOG.md` was slimmed per
-[#691](https://github.com/drawmeanelephant/boris/issues/691) — pre-0.8 history
-at [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md).
-Completed audits were archived per
-[#693](https://github.com/drawmeanelephant/boris/issues/693) — see
-[`docs/archived/audits/`](archived/audits/).
-
 | Document | Use it for |
 |---|---|
 | [`README.md`](../README.md) | Product outcomes and quick start |
@@ -75,9 +64,8 @@ Completed audits were archived per
 | [`docs/contracts/publication-model.md`](contracts/publication-model.md) | Canonical ownership of document facts, publication facts, migration provenance, projections, and verification claims |
 | [`docs/contracts/publication-platforms.md`](contracts/publication-platforms.md) | Target registry and verified-target adapter seam |
 | [Incremental publication design](plans/incremental-publication-evidence.md) | Measured costs, safe reuse boundaries and reasons to retain whole-site checks |
-| [`CHANGELOG.md`](../CHANGELOG.md) | Released-history record (`[Unreleased]` + `[0.8.0]`; pre-0.8 at [`CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md)) |
+| [Changelog](../CHANGELOG.md) | Latest release and links to earlier versions |
 | [`docs/changelog.d/`](changelog.d/) | Pending release fragments |
-| [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md) | Archived pre-0.8 history (pre-slim, not standing context) |
 | [`docs/authoring-spine.md`](authoring-spine.md) | Teaching path from `boris init` to publish + verify |
 | [`docs/profile-cookbook.md`](profile-cookbook.md) | Worked `boris.json` profiles: minimal, sitemap, RSS + head, `html4_strict` |
 | [`docs/watch-json-recipe.md`](watch-json-recipe.md) | Worked consumer recipe for `boris watch --watch-json` stderr NDJSON events |
@@ -94,8 +82,6 @@ Completed audits were archived per
 | [`content/`](../content/) | Compiled public documentation site (Oliver-rendered) |
 | [`docs/SOURCE-MAP.md`](SOURCE-MAP.md) | Where `src/` clusters live. Not a function catalog. |
 | [`docs/tools-registry.md`](tools-registry.md) | One-table map of every `tools/` member: wiring, coupling, CI lane, audience |
-| [`docs/archived/capability-matrix-v0.8.md`](archived/capability-matrix-v0.8.md) | Archived v0.8 capability snapshot (pre-slim) |
-| [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md) | Archived pre-0.8 changelog (pre-slim, not standing context) |
 | [`docs/archived/audits/`](archived/audits/) | Archived completed audits (see `archived/audits/README.md`; fixtures remain in `docs/audits/`) |
 
 ## Rules
@@ -104,13 +90,6 @@ Completed audits were archived per
   dossier trees were retired. Operator docs for the migration laboratory live
   in [its own repository](https://github.com/drawmeanelephant/boris-migration-lab)
   and for source-RAG in [`tools/source-rag/README.md`](../tools/source-rag/README.md).
-   Historical dogfood reports and retrospectives were retired; the v0.8
-   capability snapshot lives in
-   [`docs/archived/capability-matrix-v0.8.md`](archived/capability-matrix-v0.8.md)
-   and `STATUS.md` is now a phase banner + pointer table (see #692);
-   pre-0.8 history is at
-   [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md)
-   and `CHANGELOG.md` keeps only `[Unreleased]` + `[0.8.0]` (see #691).
 - A new module does not require a new Markdown file here. Add a row when
   the *job* is new.
 - If this page and a contract disagree, the contract wins. If this page

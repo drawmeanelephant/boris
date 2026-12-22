@@ -385,10 +385,7 @@ The migration lab is a standalone developer aid in its own repository
 It can inventory source trees, identify relationships and unsupported
 constructs, materialize reviewed themes, and produce manual-review reports. It
 does not add Astro, Node, or an MDX runtime to Boris core, and its guide
-(`MIGRATION.md`) and Contoso fixture ship there. Historical v0.8 capabilities
-are preserved in the frozen snapshot
-[`docs/archived/capability-matrix-v0.8.md`](docs/archived/capability-matrix-v0.8.md)
-(2026-08-21); current normative behavior lives in [`docs/contracts/`](docs/contracts/).
+(`MIGRATION.md`) and Contoso fixture ship there.
 
 ## AI and OpenAI Build Week
 
@@ -431,7 +428,7 @@ reviewed or uploaded to an LLM when useful.
 - [x] v2026.12.0 release cut (2026-12-04): small maintenance release packaging `boris scan`, the benchmark harness, init guidance, and the Oliver Cooklang fix; tagged `v2026.12.0` on `main`.
 - [x] v2026.12.1 release cut (2026-12-10): performance and correctness maintenance release packaging portable output-collision validation, section-scoped navigation, incremental-build optimizations, and benchmark/CI hardening; tagged `v2026.12.1` on `main`.
 
-Current phase and pointers live in [`docs/STATUS.md`](docs/STATUS.md) (phase banner + pointer table); capability details live in [`docs/contracts/`](docs/contracts/) and the archived [v0.8 snapshot](docs/archived/capability-matrix-v0.8.md).
+Current phase and pointers live in [`docs/STATUS.md`](docs/STATUS.md). See [contracts](docs/contracts/) for current capabilities.
 
 ## Honest limitations
 
@@ -464,7 +461,7 @@ Current phase and pointers live in [`docs/STATUS.md`](docs/STATUS.md) (phase ban
 - [`editor/`](editor/) — local compiler-backed editor
 - [`themes/`](themes/) — shipped first-class themes
 - [`examples/`](examples/) — sample sites and unfinished theme studies
-- [`CHANGELOG.md`](CHANGELOG.md) — release history (`[Unreleased]` + `[0.8.0]`; pre-0.8 at [`docs/archived/CHANGELOG-pre-0.8.md`](docs/archived/CHANGELOG-pre-0.8.md))
+- [`CHANGELOG.md`](CHANGELOG.md) — latest release, pending fragments and links to older versions
 
 ## License
 

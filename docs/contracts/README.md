@@ -6,10 +6,7 @@ implementations must match.
 
 ## Status note
 
-Normative contracts are in force. Current phase and pointers live in
-[`docs/STATUS.md`](../STATUS.md) (phase banner + pointer table, <80 lines);
-capability details live in this directory and the archived snapshot
-[`capability-matrix-v0.8.md`](../archived/capability-matrix-v0.8.md).
+Normative contracts are in force. See [status](../STATUS.md) for the current phase.
 Presence of a contract is **not** proof that every surface is the default CLI
 product.
 
@@ -172,8 +169,8 @@ Supporting / historical drafts may also remain in this tree. Prefer linking the
 | [acceptance.md](acceptance.md) | v0.1 acceptance checklist |
 | [v0.1-overview.md](v0.1-overview.md) | Orientation; points at canonical contracts |
 | [../authoring-spine.md](../authoring-spine.md) | Non-normative teaching path (init → publish → verify) that links into contracts |
-| [../STATUS.md](../STATUS.md) | Phase banner + pointer table (capability snapshot in [`../archived/capability-matrix-v0.8.md`](../archived/capability-matrix-v0.8.md)) |
-| [`../../CHANGELOG.md`](../../CHANGELOG.md) | Shipped history (`[Unreleased]` + `[0.8.0]`; pre-0.8 at [`../archived/CHANGELOG-pre-0.8.md`](../archived/CHANGELOG-pre-0.8.md)); removed campaign reviews are not normative |
+| [../STATUS.md](../STATUS.md) | Phase and pointers |
+| [Changelog](../../CHANGELOG.md) | Latest release and links to earlier versions |
 
 ## Fixture corpus
 

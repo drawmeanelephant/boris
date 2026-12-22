@@ -6,33 +6,24 @@ making them standing context for every task.
 
 ## Cold start
 
-Boris is one toolchain, three platforms. CI gates Linux (ubuntu-latest) and
-macOS (macos-latest) on Zig 0.17.0; Windows builds the same way but is not in
-the required CI matrix — a Windows failure is a finding, not a signal to work
-around it silently.
+CI gates Linux and macOS on Zig 0.17.0. Report Windows failures too.
 
-1. Install Zig at or above the `minimum_zig_version` in `build.zig.zon`, from
-   the official download index (`https://ziglang.org/download/index.json`),
-   verifying the SHA-256 it publishes. Unix convention: unpack under
-   `~/.local/opt/`, symlink `~/.local/bin/zig`. Windows: unzip anywhere and
-   put it on `PATH`.
-2. `zig build` — the first build fetches the pinned Oliver and secp256k1
-   packages named in `build.zig.zon`. Never edit a pin to make a fetch pass;
-   a `hash mismatch` means wrong bytes, not a stale pin.
-3. `zig build test` — the baseline gate (next section).
-4. Install the CLI where you need it: `cp zig-out/bin/boris ~/.local/bin/boris`
-   on Unix; on Windows copy `zig-out/bin/boris.exe` into a `PATH` directory.
-   The specialist tools stay in `zig-out/bin/`.
+1. Install at least the `build.zig.zon` minimum from the
+   [official Zig index](https://ziglang.org/download/index.json). Verify its
+   SHA-256. On Unix, unpack under `~/.local/opt/` and symlink `~/.local/bin/zig`.
+   On Windows, unzip and add the directory to `PATH`.
+2. Run `zig build` to fetch pinned Oliver and secp256k1, then `zig build test`.
+   Investigate hash mismatches without editing pins.
+3. Copy `zig-out/bin/boris` to `~/.local/bin/` or `boris.exe` to a Windows
+   `PATH` directory. Leave specialist tools in `zig-out/bin/`.
 
-Known Zig 0.17.0 traps (toolchain bugs, not Boris defects):
+For Zig 0.17.0 fetch failures:
 
-- Every network fetch fails with `ResolvConfParseFailed` when
-  `/etc/resolv.conf` lacks a trailing newline byte; curl and git still work.
-  Fix the file (one byte, needs root), or pre-seed the package cache.
-- Pre-seeding must run `zig fetch --save=<name> <tarball>` inside any scratch
-  `zig init` project: standalone `zig fetch` packs the cache tarball one
-  directory too deep, and later `zig build` runs then report `hash mismatch`
-  for packages whose content is actually correct.
+- `ResolvConfParseFailed` can mean `/etc/resolv.conf` lacks a final newline.
+  Restore it with administrator access or pre-seed the package cache.
+- To pre-seed, run `zig fetch --save=<name> <tarball>` inside a scratch
+  `zig init` project. Standalone fetch nests the tarball one level too deep
+  and causes a hash mismatch.
 
 ## Review and release procedure
 
