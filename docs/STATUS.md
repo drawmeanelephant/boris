@@ -26,9 +26,8 @@ Boris is a **graph-native publication compiler** ([publisher platform](https://g
 | Normative compiler behavior | [`docs/contracts/`](contracts/) — one file per topic; index in [`contracts/README.md`](contracts/README.md) |
 | Content model and publication boundary | [`publication-model.md`](contracts/publication-model.md) |
 | Target registry (verified targets) | [`publication-platforms.md`](contracts/publication-platforms.md) — `github-pages` and `standard-site` are verified |
-| Release history | [`CHANGELOG.md`](../CHANGELOG.md) (`[Unreleased]` + recent dated sections; pre-0.8 at [`CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md)) |
+| Release history | [Latest release and links to earlier versions](../CHANGELOG.md) |
 | Pending release fragments | [`docs/changelog.d/`](changelog.d/) (release-owner work; assembled at each cut) |
-| Capability snapshot (v0.8) | [`docs/archived/capability-matrix-v0.8.md`](archived/capability-matrix-v0.8.md) |
 | Capability details (what works) | Contracts above + [`docs/SOURCE-MAP.md`](SOURCE-MAP.md) |
 | Source locations | [`docs/SOURCE-MAP.md`](SOURCE-MAP.md) |
 | How to run and common commands | [`README.md`](../README.md) — `zig build && ./zig-out/bin/boris --quiet` → `dist/` |

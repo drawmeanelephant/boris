@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Black-box guard for the documentation's internal links (#394): every
-# relative Markdown link in README.md and the whole authored docs/ tree
-# (contracts, audits, dogfood, changelog.d, top-level docs) must resolve to
+# relative Markdown link in AGENTS.md, CHANGELOG.md, README.md and the
+# authored docs/ tree (including release archives) must resolve to
 # a real file or directory, and a heading anchor must match a GitHub-style
 # slug of a heading in the target Markdown. Also asserts the authoring
 # spine keeps its six-step shape, so the documentation cannot rot silently.
@@ -161,7 +161,9 @@ check_file() {
 
 load_exclusions
 
-note "walking internal links in README.md and the whole docs/ tree"
+note "walking internal links in AGENTS.md, CHANGELOG.md, README.md and the docs/ tree"
+check_file AGENTS.md
+check_file CHANGELOG.md
 check_file README.md
 while IFS= read -r file; do
   [ -n "$file" ] || continue

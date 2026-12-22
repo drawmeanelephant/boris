@@ -4,6 +4,27 @@ This is supporting operational guidance for the binding standing rules in
 [`AGENTS.md`](../AGENTS.md). It keeps detailed procedures available without
 making them standing context for every task.
 
+## Cold start
+
+CI gates Linux and macOS on Zig 0.17.0. Report Windows failures too.
+
+1. Install at least the `build.zig.zon` minimum from the
+   [official Zig index](https://ziglang.org/download/index.json). Verify its
+   SHA-256. On Unix, unpack under `~/.local/opt/` and symlink `~/.local/bin/zig`.
+   On Windows, unzip and add the directory to `PATH`.
+2. Run `zig build` to fetch pinned Oliver and secp256k1, then `zig build test`.
+   Investigate hash mismatches without editing pins.
+3. Copy `zig-out/bin/boris` to `~/.local/bin/` or `boris.exe` to a Windows
+   `PATH` directory. Leave specialist tools in `zig-out/bin/`.
+
+For Zig 0.17.0 fetch failures:
+
+- `ResolvConfParseFailed` can mean `/etc/resolv.conf` lacks a final newline.
+  Restore it with administrator access or pre-seed the package cache.
+- To pre-seed, run `zig fetch --save=<name> <tarball>` inside a scratch
+  `zig init` project. Standalone fetch nests the tarball one level too deep
+  and causes a hash mismatch.
+
 ## Review and release procedure
 
 For audits, release reviews, or external AI packets, first record the packet's
@@ -89,19 +110,14 @@ declares a frozen or retained staging line, apply the same controls to that ref,
 prevent its deletion, and remove or revise the temporary rule when the banner
 retires it.
 
-## Supporting repository map
+## Task-specific references
 
-- [`README.md`](../README.md): human outcomes and CLI.
-- [`docs/STATUS.md`](STATUS.md): phase banner + pointer table (capability snapshot in `archived/capability-matrix-v0.8.md`).
-- [`docs/contracts/`](contracts/): normative IR, frontmatter, graph,
-  diagnostics, and fixtures.
-- [`docs/RELEASE-GATE.md`](RELEASE-GATE.md): mechanical ship checks.
-- [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md): canonical completion-report evidence format. Before you open or edit a PR, check its body with `scripts/check-pr-issue-close.sh --body-file <path>`.
-- [`docs/COMPLETION-REPORT-TEMPLATE.md`](COMPLETION-REPORT-TEMPLATE.md): pointer to canonical template.
-- [`.github/ISSUE_TEMPLATE/completion-report.md`](../.github/ISSUE_TEMPLATE/completion-report.md): non-PR completion reports.
-- [`CHANGELOG.md`](../CHANGELOG.md) (`[Unreleased]` + `[0.8.0]`; pre-0.8 at
-  [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md)) and
-  [`docs/changelog.d/`](changelog.d/): release history and queued fragments.
-- [`docs/AGENT-BINARY-KITS.md`](AGENT-BINARY-KITS.md): reproducible native
-  handoffs; run `scripts/agent-pack.sh` from the target PR worktree and keep kits
-  outside tracked product files.
+Start with [status](STATUS.md) and the relevant [contract](contracts/).
+For release, compatibility or regression work, select the relevant version
+from the [changelog](../CHANGELOG.md) or its linked history. Check
+[pending fragments](changelog.d/) for unreleased changes.
+See the [release gate](RELEASE-GATE.md) for ship checks and
+[architecture direction](ARCHITECTURE-DIRECTION.md) for long-term plans.
+
+Before opening or editing a PR, validate its [completion report](../.github/PULL_REQUEST_TEMPLATE.md)
+with `scripts/check-pr-issue-close.sh --body-file <path>`.

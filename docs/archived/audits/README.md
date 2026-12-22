@@ -3,7 +3,7 @@
 > **Archived 2026-08-21 — issue [#693](https://github.com/drawmeanelephant/boris/issues/693).**
 > **Code-health campaign archived 2026-09-04 — issue [#809](https://github.com/drawmeanelephant/boris/issues/809)** (milestone [Code health pass](https://github.com/drawmeanelephant/boris/milestone/2), epic [#807](https://github.com/drawmeanelephant/boris/issues/807)).
 
-Completed audit reports were moved from `docs/audits/` to `docs/archived/audits/` as a historical record. They are **not standing agent context** — `docs/STATUS.md` no longer references them, and `docs/archived/*` is excluded from the live `zig build test-doc-links` guard. Git history preserves the originals.
+Completed audit reports were moved from `docs/audits/` to `docs/archived/audits/` as a historical record. They are **not standing agent context**. Git history preserves the originals.
 
 ## Code-health pass
 
@@ -29,6 +29,6 @@ The completed reports are available in [git history](https://github.com/drawmean
 
 ## Verification
 
-- `zig build test` (including `test-doc-links`) passes with `docs/archived/*` excluded.
+- `zig build test` (including `test-doc-links`) checks archived documentation links too.
 - `zig build test-publication-conformance` still passes (fixtures remain at the original path).
 - No active docs under `docs/` (outside `docs/archived/`) link to the archived audits as required navigation; one historical `README.md` benchmark note was retargeted to the archived path.

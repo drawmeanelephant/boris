@@ -27,8 +27,8 @@ contracts, or the Oliver pin as a documentation cleanup.
 
 ## Product truth
 
-Read `docs/STATUS.md`, the top of `CHANGELOG.md`, `AGENTS.md`, and the relevant
-normative contract before changing claims. The source frontmatter key is
+Read `AGENTS.md`, `docs/STATUS.md` and the relevant normative contract before
+changing claims. The source frontmatter key is
 `parent` only; `parentEntry` and `parent_entry` are unknown keys. The complete
 current author key set is:
 
