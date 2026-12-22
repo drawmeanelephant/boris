@@ -4,6 +4,36 @@ This is supporting operational guidance for the binding standing rules in
 [`AGENTS.md`](../AGENTS.md). It keeps detailed procedures available without
 making them standing context for every task.
 
+## Cold start
+
+Boris is one toolchain, three platforms. CI gates Linux (ubuntu-latest) and
+macOS (macos-latest) on Zig 0.17.0; Windows builds the same way but is not in
+the required CI matrix — a Windows failure is a finding, not a signal to work
+around it silently.
+
+1. Install Zig at or above the `minimum_zig_version` in `build.zig.zon`, from
+   the official download index (`https://ziglang.org/download/index.json`),
+   verifying the SHA-256 it publishes. Unix convention: unpack under
+   `~/.local/opt/`, symlink `~/.local/bin/zig`. Windows: unzip anywhere and
+   put it on `PATH`.
+2. `zig build` — the first build fetches the pinned Oliver and secp256k1
+   packages named in `build.zig.zon`. Never edit a pin to make a fetch pass;
+   a `hash mismatch` means wrong bytes, not a stale pin.
+3. `zig build test` — the baseline gate (next section).
+4. Install the CLI where you need it: `cp zig-out/bin/boris ~/.local/bin/boris`
+   on Unix; on Windows copy `zig-out/bin/boris.exe` into a `PATH` directory.
+   The specialist tools stay in `zig-out/bin/`.
+
+Known Zig 0.17.0 traps (toolchain bugs, not Boris defects):
+
+- Every network fetch fails with `ResolvConfParseFailed` when
+  `/etc/resolv.conf` lacks a trailing newline byte; curl and git still work.
+  Fix the file (one byte, needs root), or pre-seed the package cache.
+- Pre-seeding must run `zig fetch --save=<name> <tarball>` inside any scratch
+  `zig init` project: standalone `zig fetch` packs the cache tarball one
+  directory too deep, and later `zig build` runs then report `hash mismatch`
+  for packages whose content is actually correct.
+
 ## Review and release procedure
 
 For audits, release reviews, or external AI packets, first record the packet's
@@ -89,19 +119,14 @@ declares a frozen or retained staging line, apply the same controls to that ref,
 prevent its deletion, and remove or revise the temporary rule when the banner
 retires it.
 
-## Supporting repository map
+## Task-specific references
 
-- [`README.md`](../README.md): human outcomes and CLI.
-- [`docs/STATUS.md`](STATUS.md): phase banner + pointer table (capability snapshot in `archived/capability-matrix-v0.8.md`).
-- [`docs/contracts/`](contracts/): normative IR, frontmatter, graph,
-  diagnostics, and fixtures.
-- [`docs/RELEASE-GATE.md`](RELEASE-GATE.md): mechanical ship checks.
-- [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md): canonical completion-report evidence format. Before you open or edit a PR, check its body with `scripts/check-pr-issue-close.sh --body-file <path>`.
-- [`docs/COMPLETION-REPORT-TEMPLATE.md`](COMPLETION-REPORT-TEMPLATE.md): pointer to canonical template.
-- [`.github/ISSUE_TEMPLATE/completion-report.md`](../.github/ISSUE_TEMPLATE/completion-report.md): non-PR completion reports.
-- [`CHANGELOG.md`](../CHANGELOG.md) (`[Unreleased]` + `[0.8.0]`; pre-0.8 at
-  [`docs/archived/CHANGELOG-pre-0.8.md`](archived/CHANGELOG-pre-0.8.md)) and
-  [`docs/changelog.d/`](changelog.d/): release history and queued fragments.
-- [`docs/AGENT-BINARY-KITS.md`](AGENT-BINARY-KITS.md): reproducible native
-  handoffs; run `scripts/agent-pack.sh` from the target PR worktree and keep kits
-  outside tracked product files.
+Start with [status](STATUS.md) and the relevant [contract](contracts/).
+For release, compatibility or regression work, select the relevant version
+from the [changelog](../CHANGELOG.md) or its linked history. Check
+[pending fragments](changelog.d/) for unreleased changes.
+See the [release gate](RELEASE-GATE.md) for ship checks and
+[architecture direction](ARCHITECTURE-DIRECTION.md) for long-term plans.
+
+Before opening or editing a PR, validate its [completion report](../.github/PULL_REQUEST_TEMPLATE.md)
+with `scripts/check-pr-issue-close.sh --body-file <path>`.
