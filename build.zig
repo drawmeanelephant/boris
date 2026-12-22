@@ -1,10 +1,7 @@
 const std = @import("std");
 
 /// Boris build graph.
-/// Product CLI: typed options + IR pipeline (m6) + RAG export (m7) +
-/// scanner/parser (m4–m5). Milestone 9: HTML assemble/compile tests (not
-/// default CLI). Milestone 10: Aside tokenizer + hardening. Fixture
-/// inventory (m2). Separate tools: `boris-source-rag`, `boris-package`.
+/// The CLI builds HTML by default and supports explicit IR and RAG exports.
 /// Markdown → HTML rendering is delegated to the Oliver library (pinned in
 /// build.zig.zon; see docs/contracts/oliver-renderer.md).
 pub fn build(b: *std.Build) void {

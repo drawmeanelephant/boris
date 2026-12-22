@@ -5,8 +5,7 @@ invalid suites are exercised by `scripts/release-gate.sh`.
 
 Feature 8 is shipped under `graph-native-dependencies/`. Its full generated
 `graph.json` golden pins the IR 0.2 typed-edge and reverse-index semantics and is
-enforced by the release gate; `edge-skeleton.json` remains the compact contract
-pin for the same sorted arrays.
+enforced by the release gate.
 
 The `semantic-relations/` fixture pins the conditional IR 0.3 semantic-relations
 shape. Relation-free fixtures remain on IR 0.2.

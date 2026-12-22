@@ -82,7 +82,7 @@ source-RAG / search-index / docs-maintenance
 | [`content/`](../content/) | Compiled public documentation site (Oliver-rendered) |
 | [`docs/SOURCE-MAP.md`](SOURCE-MAP.md) | Where `src/` clusters live. Not a function catalog. |
 | [`docs/tools-registry.md`](tools-registry.md) | One-table map of every `tools/` member: wiring, coupling, CI lane, audience |
-| [`docs/archived/audits/`](archived/audits/) | Archived completed audits (see `archived/audits/README.md`; fixtures remain in `docs/audits/`) |
+| [`docs/audits/`](audits/) | Publication conformance fixtures, Proof Pack examples and Touch Atlas examples |
 
 ## Rules
 
