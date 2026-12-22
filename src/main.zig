@@ -4588,6 +4588,69 @@ test "readAppPasswordLine rejects empty input whether blank or at end of stream"
     try std.testing.expectError(error.EmptyPassword, readAppPasswordLine(std.testing.allocator, &empty));
 }
 
+// Keep native suites reachable even when the CLI stops importing a module.
+// The embed and artifact invariant suites run with their Wasm and hostile tests.
 test {
     _ = @import("watch.zig");
+
+    _ = @import("artifact_sink.zig");
+    _ = @import("aside.zig");
+    _ = @import("assemble.zig");
+    _ = @import("cache.zig");
+    _ = @import("compile.zig");
+    _ = @import("content_asset.zig");
+    _ = @import("cooklang_seam.zig");
+    _ = @import("dependency.zig");
+    _ = @import("encode.zig");
+    _ = @import("graph.zig");
+    _ = @import("include.zig");
+    _ = @import("intelligence.zig");
+    _ = @import("layout_select.zig");
+    _ = @import("parser.zig");
+    _ = @import("pipeline.zig");
+    _ = @import("rag.zig");
+    _ = @import("recipe_scale.zig");
+    _ = @import("render.zig");
+    _ = @import("scanner.zig");
+    _ = @import("site_url.zig");
+    _ = @import("sitemap.zig");
+    _ = @import("source_provider.zig");
+    _ = @import("structured_out.zig");
+    _ = @import("svg_policy.zig");
+    _ = @import("textile.zig");
+    _ = @import("theme.zig");
+    _ = @import("unicode_caseless.zig");
+    _ = @import("unicode_policy.zig");
+    _ = @import("wikilink.zig");
+
+    _ = @import("artifact_inventory.zig");
+    _ = @import("doctor.zig");
+    _ = @import("github_pages.zig");
+    _ = @import("publication_checks.zig");
+    _ = @import("publication_claims.zig");
+    _ = @import("publication_plan.zig");
+    _ = @import("publication_profile.zig");
+    _ = @import("publication_proof_pack.zig");
+    _ = @import("publication_touches.zig");
+
+    _ = @import("atproto_authorization.zig");
+    _ = @import("atproto_browser_std.zig");
+    _ = @import("atproto_dns_std.zig");
+    _ = @import("atproto_handle.zig");
+    _ = @import("atproto_identity.zig");
+    _ = @import("atproto_interactive_std.zig");
+    _ = @import("atproto_loopback_std.zig");
+    _ = @import("atproto_oauth.zig");
+    _ = @import("atproto_password.zig");
+    _ = @import("atproto_transport_std.zig");
+    _ = @import("atproto_xrpc.zig");
+    _ = @import("standard_site.zig");
+    _ = @import("standard_site_emit.zig");
+
+    _ = @import("nostr.zig");
+    _ = @import("nostr_emit.zig");
+    _ = @import("nostr_keys.zig");
+    _ = @import("nostr_plan.zig");
+    _ = @import("nostr_publish.zig");
+    _ = @import("nostr_sign.zig");
 }
